@@ -8,7 +8,7 @@ Design goals: portable definitions, explicit runtime compatibility, durable orch
 ## 2. Architecture
 
 ```text
-Web UI (Team / Work / Studio / Collaboration / Environments)
+Web UI (Team / Work / Roster / Collaboration / Environments)
                        |
                 Backend API / BFF
                        |
@@ -24,7 +24,7 @@ Web UI (Team / Work / Studio / Collaboration / Environments)
                        |
               Tools / MCP / Artifacts
 
-Teams Bot / Message Router --> Backend API (same tasks and runs)
+Per-Agent Teams Identities / Gateway --> Backend API (same tasks and runs)
 Observability <-- structured events from orchestrator and adapters
 ```
 
@@ -43,8 +43,8 @@ Observability <-- structured events from orchestrator and adapters
 These are proposed choices, not claims about existing IC3 infrastructure.
 
 ## 4. Domain model
-- **AgentDefinition:** id, version, name, role, system instructions, skills, tool references, allowed actions, default runtime.
-- **AgentDeployment:** agent version, runtime id, runtime-specific configuration, capability validation, health.
+- **AgentDefinition:** id, version, name, role, system instructions, skills, tool references, allowed actions, configured runtime type, optional default runtime instance.
+- **AgentDeployment:** agent version, runtime id (must match the agent's configured runtime type), runtime-specific configuration, capability validation, health.
 - **Runtime:** id, type, endpoint/connection method, capabilities, connectivity, identity requirements.
 - **Task:** id, objective, owner, priority, inputs, parent task, policy, state.
 - **Run:** id, task id, agent deployment, start/end, state, cancellation token, outputs.
@@ -66,15 +66,16 @@ Adapters expose conceptual operations:
 
 Normalize events (`queued`, `started`, `step_started`, `message`, `tool_called`, `artifact_created`, `approval_requested`, `blocked`, `completed`, `failed`, `cancelled`). Preserve raw runtime payload separately. Unsupported operations must return explicit capability errors.
 
-### Runtime considerations
+### Runtime binding and considerations
+- **Runtime-type pinning:** Once an agent is configured with a runtime type (e.g., Local PC, DevBox, AgentHive, Scout), it stays bound to that runtime type until manually changed by the user; the platform must never automatically switch an agent to a different runtime type (for example, from Local PC to AgentHive). Reassignment across instances of the **same** runtime type is allowed (for example, assigning a DevBox agent to any of several registered DevBox instances).
 - **Local PC:** outbound-only runner/daemon preferred; device offline means queued or unavailable tasks; enforce local tool sandbox and OS identity constraints.
 - **DevBox:** agent runner installed and enrolled; lifecycle and connectivity depend on DevBox state and corporate policy.
 - **AgentHive:** integrate through verified submission/status/artifact interfaces; map native job and repository evidence into canonical events.
 - **Microsoft Scout:** integration depends on actual supported APIs, identity, and telemetry; begin with discovery/spike before committing to launch/cancel behavior.
 
 ## 6. Orchestration and collaboration
-1. User or Teams router submits task; API validates scope and creates durable task/run record.
-2. Scheduler chooses compatible healthy runtime based on capabilities, policy, availability, and optional user preference.
+1. User or per-agent Teams gateway submits task; API validates scope and creates durable task/run record.
+2. Scheduler selects a compatible healthy runtime instance **within the agent's configured runtime type** (e.g., choosing among available DevBox instances) based on capabilities, policy, availability, and optional user preference. It never automatically switches an agent to a different runtime type; if no instance of the configured type is available, the task waits or fails according to policy until an instance is online or the user manually changes the agent's runtime type.
 3. Adapter launches run; events are persisted with monotonic sequence and delivered to UI.
 4. Agent can request a handoff; orchestrator creates child task with explicit context and permissions.
 5. Child result/artifacts are linked to parent; parent resumes or reports blocker.
@@ -84,7 +85,7 @@ Normalize events (`queued`, `started`, `step_started`, `message`, `tool_called`,
 Avoid free-form uncontrolled agent loops: cap delegation depth, fan-out, retries, run duration, and budget. Treat agent-produced instructions and retrieved content as untrusted inputs.
 
 ## 7. Teams integration
-Use a Teams-compatible bot/application and message router to map a mention or command to a registered agent and canonical task. Replies include task links and concise updates. Confirm tenant policy, app registration, installation scope, permissions, and supported group-chat/channel behaviors before implementation. Do not assume each agent can appear as an independent Teams member.
+Each agent must present as an independent Microsoft Teams member with its own identity, display name, and mentionable presence so users can add and collaborate with individual agents directly in group chats and channels. Provision and synchronize a dedicated Teams identity (such as a per-agent bot/app registration or supported Teams agent identity) with the agent's lifecycle, and route inbound mentions/messages and outbound updates, results, and task/approval links through the Backend API so all activity correlates to canonical tasks and runs. Confirm tenant policy, automated identity/app provisioning, installation scope, permissions, and supported group-chat/channel behaviors before implementation.
 
 ## 8. Security and reliability
 - Enforce authorization on every task, artifact, tool, and handoff; no privilege escalation through delegation.
@@ -104,10 +105,10 @@ Use a Teams-compatible bot/application and message router to map a mention or co
 ## 10. Implementation sequence
 1. Define canonical schemas, status transitions, security policy, and adapter contract.
 2. Build agent registry, creation wizard, durable tasks, local runner, and event viewer.
-3. Add AgentHive adapter after verifying interfaces; test failure/reconnect/cancel paths.
+3. Add DevBox adapter after verifying interfaces; test failure/reconnect/cancel paths.
 4. Add delegation graph and child-task lineage with bounded orchestration.
-5. Integrate Teams through approved bot/channel model.
-6. Add DevBox/Scout adapters based on feasibility spikes and telemetry availability.
+5. Integrate Teams with independent per-agent member identities through the approved provisioning and channel model.
+6. Add AgentHive/Scout adapters based on feasibility spikes, verified APIs, authorization, and telemetry availability.
 
 ## 11. Validation strategy
 Contract tests for every adapter; end-to-end tests for create/test/run/cancel/reconnect; simulated offline runner and duplicate events; permission-denied and approval-expiry tests; cross-agent context isolation tests; accessibility review and usability test of creation wizard.
@@ -115,8 +116,7 @@ Contract tests for every adapter; end-to-end tests for create/test/run/cancel/re
 ## 12. Risks and open questions
 - Runtime API availability and differences in cancellation/streaming semantics.
 - Identity propagation between user, control plane, and remote runtime.
-- Teams app/tenant policy restrictions.
+- Teams per-agent identity provisioning and app/tenant policy restrictions.
 - Long-running agent reliability, cost control, and potentially sensitive execution logs.
-- Whether personal deployment or enterprise hosting is required for production.
 
 Resolve through short integration spikes rather than assuming platform features.
