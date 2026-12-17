@@ -96,9 +96,13 @@ const RUNNER_PRESETS: RunnerPreset[] = [
 
 const MODEL_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'auto', label: 'auto (Copilot default)' },
-  { value: 'claude-sonnet-4.5', label: 'claude-sonnet-4.5' },
-  { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
-  { value: 'gpt-5', label: 'gpt-5' },
+  { value: 'gpt-6.3-astra', label: 'gpt-6.3-astra — GPT-6.3 Astra' },
+  { value: 'gpt-6.2-sol', label: 'gpt-6.2-sol — GPT-6.2 Sol' },
+  { value: 'gpt-6.2-astra', label: 'gpt-6.2-astra — GPT-6.2 Astra' },
+  { value: 'gpt-6.1-sol', label: 'gpt-6.1-sol — GPT-6.1 Sol' },
+  { value: 'gpt-6.1-terra', label: 'gpt-6.1-terra — GPT-6.1 Terra' },
+  { value: 'gemini-4-neon', label: 'gemini-4-neon — Gemini 4 Neon' },
+  { value: 'grok-4.7', label: 'grok-4.7 — Grok 4.7' },
 ];
 
 function formatMcpPolicyShort(policy: AgencyMcpPolicy, profile?: string): string {
