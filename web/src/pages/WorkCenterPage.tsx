@@ -1,0 +1,1436 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowUpRight,
+  CalendarClock,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  FileText,
+  History,
+  Layers,
+  ListFilter,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Send,
+  Square,
+  Star,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { AgentAvatar } from '../components/AgentAvatar';
+import { AssignTaskModal } from '../components/AssignTaskModal';
+import { RunDetailPanel } from '../components/RunDetailPanel';
+import { ConnectivityBadge, RunStateBadge } from '../components/StatusBadge';
+import { RUNTIME_TYPE_LABELS } from '../data/seed';
+import { useAppStore } from '../store/AppStore';
+import type {
+  AgentDefinition,
+  RunRecord,
+  ScheduleFrequency,
+  TaskPriority,
+} from '../types/domain';
+import { formatDuration, isActiveRunState } from '../utils/performance';
+
+function formatCountdown(iso: string): string {
+  const diffMs = new Date(iso).getTime() - Date.now();
+  if (diffMs <= 0) return 'Due soon';
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) return `In ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `In ${hrs}h ${remMins}m` : `In ${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  const remHrs = hrs % 24;
+  return remHrs > 0 ? `In ${days}d ${remHrs}h` : `In ${days}d`;
+}
+
+function formatFrequencyLabel(freq: ScheduleFrequency): string {
+  switch (freq) {
+    case 'once':
+      return 'One-time';
+    case 'hourly':
+      return 'Hourly';
+    case 'daily':
+      return 'Daily';
+    case 'weekly':
+      return 'Weekly';
+  }
+}
+
+export const WorkCenterPage: React.FC = () => {
+  const {
+    agents,
+    runtimes,
+    tasks,
+    runs,
+    schedules,
+    activeWorkTab,
+    setActiveWorkTab,
+    selectedRunId,
+    setSelectedRunId,
+    openRunInWorkCenter,
+    startTask,
+    cancelRun,
+    createSchedule,
+    toggleScheduleEnabled,
+    deleteSchedule,
+    triggerScheduleNow,
+    navigate,
+  } = useAppStore();
+
+  const activeAgents = agents.filter((a) => a.lifecycle === 'active');
+
+  const [feedback, setFeedback] = useState<{
+    type: 'info' | 'danger' | 'success';
+    text: string;
+  } | null>(null);
+
+  // Current view state
+  const [expandedCurrentRunIds, setExpandedCurrentRunIds] = useState<Record<string, boolean>>({});
+  const [quickBriefAgent, setQuickBriefAgent] = useState<AgentDefinition | null>(null);
+  const [showAssignModal, setShowAssignModal] = useState(false);
+
+  // Assign modal form state (general picker)
+  const [assignAgentId, setAssignAgentId] = useState(activeAgents[0]?.id ?? '');
+  const selectedAssignAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
+  const compatibleRuntimes = runtimes.filter(
+    (r) => r.type === (selectedAssignAgent?.runtimeType ?? 'local_pc')
+  );
+  const [assignRuntimeId, setAssignRuntimeId] = useState(
+    selectedAssignAgent?.defaultRuntimeId ?? compatibleRuntimes[0]?.id ?? ''
+  );
+  const [assignObjective, setAssignObjective] = useState('');
+  const [assignInputs, setAssignInputs] = useState('D:\\Workspace\\Code\\agent_team');
+  const [assignPriority, setAssignPriority] = useState<TaskPriority>('normal');
+
+  // Historical view state
+  const [histAgentFilter, setHistAgentFilter] = useState<string>('all');
+  const [histStateFilter, setHistStateFilter] = useState<'all' | 'completed' | 'failed' | 'cancelled'>('all');
+  const [histSearch, setHistSearch] = useState('');
+  const [histGroupByAgent, setHistGroupByAgent] = useState(true);
+
+  // Future view state
+  const [futureAgentFilter, setFutureAgentFilter] = useState<string>('all');
+  const [futureTypeFilter, setFutureTypeFilter] = useState<'all' | 'once' | 'recurring' | 'paused'>('all');
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [schedName, setSchedName] = useState('');
+  const [schedObjective, setSchedObjective] = useState('');
+  const [schedInputs, setSchedInputs] = useState('');
+  const [schedAgentId, setSchedAgentId] = useState(activeAgents[0]?.id ?? '');
+  const [schedPriority, setSchedPriority] = useState<TaskPriority>('normal');
+  const [schedFrequency, setSchedFrequency] = useState<ScheduleFrequency>('once');
+  const [schedRunAt, setSchedRunAt] = useState(() =>
+    new Date(Date.now() + 3_600_000).toISOString().slice(0, 16)
+  );
+
+  // Partition runs into Current (active) vs Historical (terminal)
+  const currentRuns = useMemo(
+    () =>
+      runs
+        .filter((r) => isActiveRunState(r.state))
+        .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()),
+    [runs]
+  );
+
+  const historicalRuns = useMemo(
+    () =>
+      runs
+        .filter((r) => !isActiveRunState(r.state))
+        .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()),
+    [runs]
+  );
+
+  const workingAgentIds = useMemo(
+    () => new Set(currentRuns.map((r) => r.agentId)),
+    [currentRuns]
+  );
+
+  const idleActiveAgents = useMemo(
+    () => activeAgents.filter((a) => !workingAgentIds.has(a.id)),
+    [activeAgents, workingAgentIds]
+  );
+
+  // Filtered historical runs
+  const filteredHistoricalRuns = useMemo(() => {
+    const q = histSearch.trim().toLowerCase();
+    return historicalRuns.filter((run) => {
+      if (histAgentFilter !== 'all' && run.agentId !== histAgentFilter) return false;
+      if (histStateFilter !== 'all' && run.state !== histStateFilter) return false;
+      if (!q) return true;
+      const task = tasks.find((t) => t.id === run.taskId);
+      const agent = agents.find((a) => a.id === run.agentId);
+      return (
+        run.id.toLowerCase().includes(q) ||
+        (task?.objective ?? '').toLowerCase().includes(q) ||
+        (run.output ?? '').toLowerCase().includes(q) ||
+        (agent?.name ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [historicalRuns, histAgentFilter, histStateFilter, histSearch, tasks, agents]);
+
+  const historicalGroupedByAgent = useMemo(() => {
+    const groups: Array<{ agent: AgentDefinition | undefined; agentId: string; runs: RunRecord[] }> =
+      [];
+    const byId = new Map<string, RunRecord[]>();
+    filteredHistoricalRuns.forEach((run) => {
+      const list = byId.get(run.agentId) ?? [];
+      list.push(run);
+      byId.set(run.agentId, list);
+    });
+    byId.forEach((agentRuns, id) => {
+      groups.push({
+        agent: agents.find((a) => a.id === id),
+        agentId: id,
+        runs: agentRuns,
+      });
+    });
+    return groups;
+  }, [filteredHistoricalRuns, agents]);
+
+  const selectedHistoricalRun = useMemo(() => {
+    if (filteredHistoricalRuns.length === 0) return null;
+    return (
+      filteredHistoricalRuns.find((r) => r.id === selectedRunId) ?? filteredHistoricalRuns[0]
+    );
+  }, [filteredHistoricalRuns, selectedRunId]);
+
+  // Filtered future tasks sorted chronologically
+  const filteredFutureSchedules = useMemo(() => {
+    return [...schedules]
+      .filter((sc) => {
+        if (futureAgentFilter !== 'all' && sc.agentId !== futureAgentFilter) return false;
+        if (futureTypeFilter === 'once' && sc.frequency !== 'once') return false;
+        if (futureTypeFilter === 'recurring' && sc.frequency === 'once') return false;
+        if (futureTypeFilter === 'paused' && sc.enabled) return false;
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          new Date(a.nextOccurrenceAt).getTime() - new Date(b.nextOccurrenceAt).getTime()
+      );
+  }, [schedules, futureAgentFilter, futureTypeFilter]);
+
+  const handleAssignAgentSelect = (nextId: string) => {
+    setAssignAgentId(nextId);
+    const ag = agents.find((a) => a.id === nextId);
+    if (ag) setAssignRuntimeId(ag.defaultRuntimeId);
+  };
+
+  const handleCreateTask = (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
+    if (!targetAgent) {
+      setFeedback({ type: 'danger', text: 'No active agent available to take this task.' });
+      return;
+    }
+    if (!assignObjective.trim()) {
+      setFeedback({ type: 'danger', text: 'Describe what you want your teammate to work on.' });
+      return;
+    }
+    const res = startTask({
+      objective: assignObjective,
+      inputs: assignInputs,
+      agentId: targetAgent.id,
+      runtimeId: assignRuntimeId || targetAgent.defaultRuntimeId,
+      priority: assignPriority,
+    });
+    if (!res.ok) {
+      setFeedback({ type: 'danger', text: res.error });
+      return;
+    }
+    setAssignObjective('');
+    setShowAssignModal(false);
+    setFeedback({
+      type: 'success',
+      text: `Assigned task to ${targetAgent.name}. Tracking live in Current view.`,
+    });
+    setActiveWorkTab('current');
+    setExpandedCurrentRunIds((prev) => ({ ...prev, [res.run.id]: true }));
+  };
+
+  const handleCreateSchedule = (e: React.FormEvent) => {
+    e.preventDefault();
+    const ag = agents.find((a) => a.id === schedAgentId) ?? activeAgents[0];
+    if (!schedName.trim() || !schedObjective.trim() || !ag) {
+      setFeedback({
+        type: 'danger',
+        text: 'Provide a task title, objective, and assigned agent.',
+      });
+      return;
+    }
+    const created = createSchedule({
+      name: schedName,
+      objective: schedObjective,
+      inputs: schedInputs,
+      agentId: ag.id,
+      runtimeId: ag.defaultRuntimeId,
+      priority: schedPriority,
+      frequency: schedFrequency,
+      runAt: schedRunAt,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
+    });
+    setSchedName('');
+    setSchedObjective('');
+    setSchedInputs('');
+    setShowScheduleModal(false);
+    setFeedback({
+      type: 'success',
+      text: `Scheduled "${created.name}" (${formatFrequencyLabel(created.frequency)}) for ${ag.name}.`,
+    });
+  };
+
+  const renderHistoricalRunItem = (run: RunRecord, showAgentAvatar: boolean) => {
+    const task = tasks.find((t) => t.id === run.taskId);
+    const agent = agents.find((a) => a.id === run.agentId);
+    const isSelected = selectedHistoricalRun?.id === run.id;
+    const durationMs = run.endedAt
+      ? Math.max(1000, new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime())
+      : null;
+
+    return (
+      <button
+        key={run.id}
+        type="button"
+        className={`history-run-item ${isSelected ? 'selected' : ''}`}
+        aria-current={isSelected ? 'true' : undefined}
+        onClick={() => setSelectedRunId(run.id)}
+      >
+        <div className="row-between" style={{ gap: 8, width: '100%' }}>
+          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+            {showAgentAvatar && agent && (
+              <AgentAvatar
+                name={agent.name}
+                initials={agent.avatarInitials}
+                accentColor={agent.accentColor}
+                avatarStyle={agent.avatarStyle}
+                size={26}
+              />
+            )}
+            <RunStateBadge state={run.state} />
+            {showAgentAvatar && (
+              <strong style={{ fontSize: 12.5 }}>{agent?.name ?? run.agentId}</strong>
+            )}
+          </div>
+          <span className="muted" style={{ fontSize: 11.5, flexShrink: 0 }}>
+            {new Date(run.startedAt).toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </span>
+        </div>
+
+        <div className="history-run-title">{task?.objective ?? run.taskId}</div>
+
+        <div className="row" style={{ gap: 10, fontSize: 11.5, color: 'var(--text-muted)' }}>
+          <span>
+            <Clock size={11} aria-hidden="true" style={{ verticalAlign: '-1px', marginRight: 3 }} />
+            {formatDuration(durationMs)}
+          </span>
+          {run.artifacts.length > 0 && (
+            <span>
+              <FileText
+                size={11}
+                aria-hidden="true"
+                style={{ verticalAlign: '-1px', marginRight: 3 }}
+              />
+              {run.artifacts.length} artifact{run.artifacts.length === 1 ? '' : 's'}
+            </span>
+          )}
+          {typeof run.managerRating === 'number' && (
+            <span style={{ color: '#f59e0b', fontWeight: 700 }}>
+              <Star
+                size={11}
+                fill="#f59e0b"
+                color="#f59e0b"
+                aria-hidden="true"
+                style={{ verticalAlign: '-1px', marginRight: 2 }}
+              />
+              {run.managerRating}
+            </span>
+          )}
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <div className="page-content">
+      {feedback && (
+        <div
+          className={`banner ${
+            feedback.type === 'danger'
+              ? 'banner-danger'
+              : feedback.type === 'success'
+              ? 'banner-success'
+              : 'banner-info'
+          }`}
+          role="status"
+        >
+          <span>{feedback.text}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => setFeedback(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Three Work Center Tabs: Current | Historical | Future */}
+      <div className="row-between">
+        <div className="tabs" role="tablist" aria-label="Work Center views">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkTab === 'current'}
+            className={`tab-btn ${activeWorkTab === 'current' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('current')}
+          >
+            <Activity size={14} aria-hidden="true" />
+            Current ({currentRuns.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkTab === 'historical'}
+            className={`tab-btn ${activeWorkTab === 'historical' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('historical')}
+          >
+            <History size={14} aria-hidden="true" />
+            Historical ({historicalRuns.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeWorkTab === 'future'}
+            className={`tab-btn ${activeWorkTab === 'future' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('future')}
+          >
+            <CalendarClock size={14} aria-hidden="true" />
+            Future ({schedules.length})
+          </button>
+        </div>
+
+        <div className="row">
+          {activeWorkTab === 'future' ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={activeAgents.length === 0}
+              onClick={() => {
+                setSchedAgentId(activeAgents[0]?.id ?? '');
+                setShowScheduleModal(true);
+              }}
+            >
+              <Plus size={14} aria-hidden="true" /> Schedule Future Task
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={activeAgents.length === 0}
+              onClick={() => {
+                const defaultAg = activeAgents[0];
+                if (defaultAg) {
+                  setAssignAgentId(defaultAg.id);
+                  setAssignRuntimeId(defaultAg.defaultRuntimeId);
+                }
+                setShowAssignModal(true);
+              }}
+            >
+              <Send size={13} aria-hidden="true" /> Assign Task
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* ================= TAB 1: CURRENT VIEW ================= */}
+      {activeWorkTab === 'current' && (
+        <>
+          <section className="card" aria-label="Active tasks currently running">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">
+                  Currently In Progress ({currentRuns.length})
+                </h2>
+                <p className="card-subtitle">
+                  Live view of which agent is actively working on which task right now.
+                </p>
+              </div>
+              {historicalRuns.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setActiveWorkTab('historical')}
+                >
+                  View Completed Runs <ArrowUpRight size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            {currentRuns.length === 0 ? (
+              <div className="empty-state">
+                <h3>No tasks running right now</h3>
+                <p>
+                  All active agents are currently available. Assign a new task or trigger a future
+                  scheduled routine.
+                </p>
+                <div className="row" style={{ justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={activeAgents.length === 0}
+                    onClick={() => setShowAssignModal(true)}
+                  >
+                    <Send size={14} aria-hidden="true" /> Assign Task Now
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setActiveWorkTab('future')}
+                  >
+                    Browse Future Tasks
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="form-grid">
+                {currentRuns.map((run) => {
+                  const task = tasks.find((t) => t.id === run.taskId);
+                  const agent = agents.find((a) => a.id === run.agentId);
+                  const runtime = runtimes.find((r) => r.id === run.runtimeId);
+                  const latestEvent = run.events[run.events.length - 1];
+                  const isExpanded = !!expandedCurrentRunIds[run.id];
+                  const canCancel =
+                    run.state === 'queued' ||
+                    run.state === 'running' ||
+                    run.state === 'waiting';
+
+                  return (
+                    <article
+                      key={run.id}
+                      className="current-task-card"
+                      aria-label={`Active task for ${agent?.name ?? run.agentId}`}
+                    >
+                      <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                        <div className="row" style={{ gap: 14, flexWrap: 'nowrap' }}>
+                          {agent && (
+                            <AgentAvatar
+                              name={agent.name}
+                              initials={agent.avatarInitials}
+                              accentColor={agent.accentColor}
+                              avatarStyle={agent.avatarStyle}
+                              size={48}
+                              lifecycle={agent.lifecycle}
+                              connectivity={runtime?.connectivity}
+                              executionState="running"
+                              showPresence
+                            />
+                          )}
+                          <div>
+                            <div className="row" style={{ gap: 8, marginBottom: 4 }}>
+                              <strong style={{ fontSize: 15 }}>
+                                {agent?.name ?? run.agentId}
+                              </strong>
+                              {agent && <span className="muted">{agent.role}</span>}
+                              <RunStateBadge state={run.state} />
+                              {task?.priority === 'high' && (
+                                <span className="badge badge-danger">High Priority</span>
+                              )}
+                            </div>
+                            <h3 className="card-title" style={{ fontSize: 15.5 }}>
+                              {task?.objective ?? run.taskId}
+                            </h3>
+                            {task?.inputs && (
+                              <div className="muted" style={{ marginTop: 3 }}>
+                                Context: {task.inputs}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              setExpandedCurrentRunIds((prev) => ({
+                                ...prev,
+                                [run.id]: !prev[run.id],
+                              }))
+                            }
+                          >
+                            <Terminal size={12} aria-hidden="true" />
+                            {isExpanded ? 'Hide Live Trace' : 'Live Trace'}
+                            {isExpanded ? (
+                              <ChevronUp size={13} aria-hidden="true" />
+                            ) : (
+                              <ChevronDown size={13} aria-hidden="true" />
+                            )}
+                          </button>
+                          {canCancel && (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => {
+                                const res = cancelRun(run.id);
+                                setFeedback({
+                                  type: res.ok ? 'info' : 'danger',
+                                  text: res.message,
+                                });
+                              }}
+                            >
+                              <Square size={11} aria-hidden="true" /> Stop
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="desk-bubble" style={{ marginTop: 12 }}>
+                        <div className="desk-bubble-label">
+                          <span>
+                            Latest milestone ·{' '}
+                            {runtime?.name ?? RUNTIME_TYPE_LABELS[run.runtimeType]}
+                          </span>
+                          <span>Started {new Date(run.startedAt).toLocaleTimeString()}</span>
+                        </div>
+                        <div className="row-between">
+                          <span>
+                            {latestEvent ? (
+                              <>
+                                <span className="tool-chip" style={{ marginRight: 8 }}>
+                                  {latestEvent.type}
+                                </span>
+                                <strong>{latestEvent.summary}</strong>
+                              </>
+                            ) : (
+                              'Initializing execution…'
+                            )}
+                          </span>
+                          <span className="mono muted">{run.id}</span>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="grid-two" style={{ marginTop: 14 }}>
+                          <div>
+                            <div className="stat-label" style={{ marginBottom: 8 }}>
+                              Live Event Milestones ({run.events.length})
+                            </div>
+                            <div className="rail-timeline">
+                              {run.events.map((ev) => (
+                                <div key={ev.id} className="rail-item">
+                                  <div className="rail-dot">{ev.sequence}</div>
+                                  <div className="rail-card" style={{ padding: '8px 12px' }}>
+                                    <div className="row-between">
+                                      <span className="tool-chip">{ev.type}</span>
+                                      <span className="mono muted">
+                                        {new Date(ev.timestamp).toLocaleTimeString()}
+                                      </span>
+                                    </div>
+                                    <div style={{ marginTop: 4, fontSize: 13 }}>{ev.summary}</div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="stat-label" style={{ marginBottom: 8 }}>
+                              Live Console Logs ({run.logs.length})
+                            </div>
+                            <pre className="terminal-box" style={{ margin: 0, maxHeight: 240 }}>
+                              {run.logs.join('\n')}
+                            </pre>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Available / Idle Agents */}
+          <section className="card" aria-label="Available agents">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">
+                  Available Agents ({idleActiveAgents.length})
+                </h2>
+                <p className="card-subtitle">
+                  Active teammates not currently running a task — ready for immediate delegation.
+                </p>
+              </div>
+            </div>
+
+            {activeAgents.length === 0 ? (
+              <div className="banner banner-warning">
+                <span>No active teammates available. Activate or onboard one in Agent Roster.</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => navigate('roster')}
+                >
+                  Open Agent Roster
+                </button>
+              </div>
+            ) : idleActiveAgents.length === 0 ? (
+              <p className="muted" style={{ margin: 0 }}>
+                Every active teammate is currently working on a task above.
+              </p>
+            ) : (
+              <div className="idle-agent-grid">
+                {idleActiveAgents.map((member) => {
+                  const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
+                  return (
+                    <div key={member.id} className="idle-agent-card">
+                      <div className="row" style={{ gap: 11, flexWrap: 'nowrap' }}>
+                        <AgentAvatar
+                          name={member.name}
+                          initials={member.avatarInitials}
+                          accentColor={member.accentColor}
+                          avatarStyle={member.avatarStyle}
+                          size={38}
+                          lifecycle={member.lifecycle}
+                          connectivity={rt?.connectivity}
+                          executionState="idle"
+                          showPresence
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>{member.name}</div>
+                          <div className="muted">{member.role}</div>
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 8 }}>
+                        {rt && <ConnectivityBadge connectivity={rt.connectivity} />}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setQuickBriefAgent(member)}
+                        >
+                          <Send size={12} aria-hidden="true" /> Brief
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {/* ================= TAB 2: HISTORICAL VIEW (WITH MERGED RUN DETAIL) ================= */}
+      {activeWorkTab === 'historical' && (
+        <>
+          <div className="card" style={{ padding: '14px 18px' }}>
+            <div className="filter-bar">
+              <div className="row" style={{ flex: 1, minWidth: 240 }}>
+                <div style={{ position: 'relative', flex: '1 1 200px', maxWidth: 280 }}>
+                  <Search
+                    size={15}
+                    aria-hidden="true"
+                    style={{
+                      position: 'absolute',
+                      left: 12,
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      color: 'var(--text-muted)',
+                    }}
+                  />
+                  <input
+                    type="search"
+                    className="input"
+                    style={{ paddingLeft: 36 }}
+                    aria-label="Search historical tasks"
+                    placeholder="Search completed tasks or run IDs…"
+                    value={histSearch}
+                    onChange={(e) => setHistSearch(e.target.value)}
+                  />
+                </div>
+
+                <select
+                  className="select"
+                  style={{ width: 'auto' }}
+                  aria-label="Filter historical runs by agent"
+                  value={histAgentFilter}
+                  onChange={(e) => setHistAgentFilter(e.target.value)}
+                >
+                  <option value="all">All Agents ({historicalRuns.length})</option>
+                  {agents.map((a) => {
+                    const count = historicalRuns.filter((r) => r.agentId === a.id).length;
+                    return (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({count})
+                      </option>
+                    );
+                  })}
+                </select>
+
+                <select
+                  className="select"
+                  style={{ width: 'auto' }}
+                  aria-label="Filter historical runs by status"
+                  value={histStateFilter}
+                  onChange={(e) =>
+                    setHistStateFilter(
+                      e.target.value as 'all' | 'completed' | 'failed' | 'cancelled'
+                    )
+                  }
+                >
+                  <option value="all">All outcomes</option>
+                  <option value="completed">Completed</option>
+                  <option value="failed">Failed</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
+
+              <div className="row">
+                <button
+                  type="button"
+                  className={`btn btn-sm ${histGroupByAgent ? 'btn-primary' : ''}`}
+                  onClick={() => setHistGroupByAgent((v) => !v)}
+                >
+                  {histGroupByAgent ? (
+                    <>
+                      <Layers size={13} aria-hidden="true" /> Grouped by Agent
+                    </>
+                  ) : (
+                    <>
+                      <ListFilter size={13} aria-hidden="true" /> Chronological
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {filteredHistoricalRuns.length === 0 ? (
+            <div className="empty-state">
+              <h3>No historical runs match your filter</h3>
+              <p>
+                {historicalRuns.length === 0
+                  ? 'Finished tasks will appear here with full timelines, logs, and artifacts.'
+                  : 'Try clearing your agent, outcome, or search filter.'}
+              </p>
+              {historicalRuns.length > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setHistAgentFilter('all');
+                    setHistStateFilter('all');
+                    setHistSearch('');
+                  }}
+                >
+                  Clear Filters
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="history-split">
+              {/* Left Pane: Completed/Finished Tasks List */}
+              <aside className="history-list-pane" aria-label="Historical runs list">
+                {histGroupByAgent ? (
+                  <div className="history-groups">
+                    {historicalGroupedByAgent.map(({ agent, agentId: grpAgentId, runs: grpRuns }) => (
+                      <div key={grpAgentId} className="history-agent-group">
+                        <div className="history-agent-group-header">
+                          <div className="row" style={{ gap: 9, flexWrap: 'nowrap' }}>
+                            {agent && (
+                              <AgentAvatar
+                                name={agent.name}
+                                initials={agent.avatarInitials}
+                                accentColor={agent.accentColor}
+                                avatarStyle={agent.avatarStyle}
+                                size={28}
+                              />
+                            )}
+                            <div>
+                              <strong style={{ fontSize: 13.5 }}>
+                                {agent?.name ?? grpAgentId}
+                              </strong>
+                              {agent && (
+                                <span className="muted" style={{ marginLeft: 6 }}>
+                                  {agent.role}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <span className="badge badge-neutral">
+                            {grpRuns.length} task{grpRuns.length === 1 ? '' : 's'}
+                          </span>
+                        </div>
+
+                        <div className="history-run-list">
+                          {grpRuns.map((run) => renderHistoricalRunItem(run, false))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="history-run-list">
+                    {filteredHistoricalRuns.map((run) => renderHistoricalRunItem(run, true))}
+                  </div>
+                )}
+              </aside>
+
+              {/* Right Pane: Merged Run Detail (Timeline, Logs, Artifacts) */}
+              <div className="history-detail-pane">
+                {selectedHistoricalRun && (
+                  <RunDetailPanel
+                    run={selectedHistoricalRun}
+                    onFeedback={setFeedback}
+                    onRetryStarted={(newRunId) => {
+                      setActiveWorkTab('current');
+                      setExpandedCurrentRunIds((prev) => ({ ...prev, [newRunId]: true }));
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ================= TAB 3: FUTURE VIEW ================= */}
+      {activeWorkTab === 'future' && (
+        <>
+          <div className="card" style={{ padding: '14px 18px' }}>
+            <div className="filter-bar">
+              <div className="row">
+                <select
+                  className="select"
+                  style={{ width: 'auto' }}
+                  aria-label="Filter future tasks by agent"
+                  value={futureAgentFilter}
+                  onChange={(e) => setFutureAgentFilter(e.target.value)}
+                >
+                  <option value="all">All Agents ({schedules.length})</option>
+                  {agents.map((a) => {
+                    const count = schedules.filter((s) => s.agentId === a.id).length;
+                    return (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({count})
+                      </option>
+                    );
+                  })}
+                </select>
+
+                <select
+                  className="select"
+                  style={{ width: 'auto' }}
+                  aria-label="Filter future tasks by type"
+                  value={futureTypeFilter}
+                  onChange={(e) =>
+                    setFutureTypeFilter(
+                      e.target.value as 'all' | 'once' | 'recurring' | 'paused'
+                    )
+                  }
+                >
+                  <option value="all">All future tasks</option>
+                  <option value="once">One-time assigned</option>
+                  <option value="recurring">Recurring routines</option>
+                  <option value="paused">Paused only</option>
+                </select>
+              </div>
+
+              <span className="muted">
+                Sorted by next scheduled run ·{' '}
+                <strong>{filteredFutureSchedules.filter((s) => s.enabled).length}</strong> active
+              </span>
+            </div>
+          </div>
+
+          {filteredFutureSchedules.length === 0 ? (
+            <div className="empty-state">
+              <h3>No future tasks scheduled</h3>
+              <p>
+                Schedule a one-time future assignment or recurring routine so your agents stay
+                proactive.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={activeAgents.length === 0}
+                onClick={() => setShowScheduleModal(true)}
+              >
+                <Plus size={14} aria-hidden="true" /> Schedule Future Task
+              </button>
+            </div>
+          ) : (
+            <div className="grid-cards">
+              {filteredFutureSchedules.map((sc) => {
+                const ag = agents.find((a) => a.id === sc.agentId);
+                const rt = runtimes.find((r) => r.id === sc.runtimeId);
+
+                return (
+                  <article key={sc.id} className="routine-card">
+                    <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                      <div className="row" style={{ gap: 10, flexWrap: 'nowrap' }}>
+                        {ag && (
+                          <AgentAvatar
+                            name={ag.name}
+                            initials={ag.avatarInitials}
+                            accentColor={ag.accentColor}
+                            avatarStyle={ag.avatarStyle}
+                            size={40}
+                            lifecycle={ag.lifecycle}
+                            connectivity={rt?.connectivity}
+                            executionState={ag.executionState}
+                            showPresence
+                          />
+                        )}
+                        <div>
+                          <h3 className="card-title">{sc.name}</h3>
+                          <div className="muted">
+                            Assigned to <strong>{ag?.name ?? sc.agentId}</strong>
+                            {ag ? ` · ${ag.role}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`badge ${sc.enabled ? 'badge-success' : 'badge-warning'}`}
+                      >
+                        {sc.enabled ? 'Scheduled' : 'Paused'}
+                      </span>
+                    </div>
+
+                    <div className="row" style={{ gap: 6 }}>
+                      <span
+                        className={`badge ${
+                          sc.frequency === 'once' ? 'badge-info' : 'badge-neutral'
+                        }`}
+                      >
+                        <CalendarClock size={11} aria-hidden="true" />
+                        {formatFrequencyLabel(sc.frequency)}
+                      </span>
+                      {sc.priority === 'high' && (
+                        <span className="badge badge-danger">High Priority</span>
+                      )}
+                      {sc.enabled && (
+                        <span className="badge badge-neutral">
+                          <Clock size={11} aria-hidden="true" />
+                          {formatCountdown(sc.nextOccurrenceAt)}
+                        </span>
+                      )}
+                    </div>
+
+                    <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                      {sc.objective}
+                    </p>
+
+                    {sc.inputs && (
+                      <div className="muted">
+                        <strong>Inputs:</strong> {sc.inputs}
+                      </div>
+                    )}
+
+                    <div className="desk-bubble">
+                      <div className="desk-bubble-label">
+                        <span>
+                          {sc.frequency === 'once'
+                            ? 'Scheduled one-time execution'
+                            : `Cadence: ${sc.frequency} (${sc.runAt})`}
+                        </span>
+                        <span>{sc.timezone}</span>
+                      </div>
+                      <div style={{ fontWeight: 600 }}>
+                        Next run: {new Date(sc.nextOccurrenceAt).toLocaleString()}
+                      </div>
+                      {sc.lastRunId && (
+                        <div className="row-between" style={{ marginTop: 4 }}>
+                          <span className="muted">
+                            Last ran:{' '}
+                            {sc.lastTriggeredAt
+                              ? new Date(sc.lastTriggeredAt).toLocaleString()
+                              : 'Previously'}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: '2px 6px', fontSize: 11.5 }}
+                            onClick={() => openRunInWorkCenter(sc.lastRunId!)}
+                          >
+                            Last Run <ArrowUpRight size={11} aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="row-between">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          const res = triggerScheduleNow(sc.id);
+                          if (!res.ok) {
+                            setFeedback({ type: 'danger', text: res.error });
+                          } else {
+                            setFeedback({
+                              type: 'success',
+                              text: `Started "${sc.name}" now. Tracking live in Current view.`,
+                            });
+                            setActiveWorkTab('current');
+                            setExpandedCurrentRunIds((prev) => ({
+                              ...prev,
+                              [res.run.id]: true,
+                            }));
+                          }
+                        }}
+                      >
+                        <Play size={12} aria-hidden="true" /> Run Now
+                      </button>
+                      <div className="row">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => toggleScheduleEnabled(sc.id)}
+                        >
+                          <Pause size={12} aria-hidden="true" />{' '}
+                          {sc.enabled ? 'Pause' : 'Resume'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          aria-label={`Delete schedule ${sc.name}`}
+                          onClick={() => deleteSchedule(sc.id)}
+                        >
+                          <Trash2 size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Assign Task Modal (from Current / Historical toolbar) */}
+      {showAssignModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wc-assign-title"
+          onClick={() => setShowAssignModal(false)}
+        >
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="card-header">
+              <div>
+                <h2 id="wc-assign-title" className="card-title">
+                  Assign Task Now
+                </h2>
+                <p className="card-subtitle">
+                  Hand off an immediate brief to an active agent. Live progress appears in Current.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Close assign task modal"
+                onClick={() => setShowAssignModal(false)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+
+            <form className="form-grid" onSubmit={handleCreateTask}>
+              <div className="field">
+                <label>Assign to Agent</label>
+                <div className="row">
+                  {activeAgents.map((member) => {
+                    const selected = member.id === (selectedAssignAgent?.id ?? '');
+                    const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
+                    return (
+                      <button
+                        key={member.id}
+                        type="button"
+                        onClick={() => handleAssignAgentSelect(member.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 9,
+                          padding: '7px 11px',
+                          borderRadius: 10,
+                          border: `1.5px solid ${
+                            selected ? 'var(--accent)' : 'var(--border-subtle)'
+                          }`,
+                          background: selected ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                          color: 'var(--text-primary)',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                        }}
+                      >
+                        <AgentAvatar
+                          name={member.name}
+                          initials={member.avatarInitials}
+                          accentColor={member.accentColor}
+                          avatarStyle={member.avatarStyle}
+                          size={28}
+                          lifecycle={member.lifecycle}
+                          connectivity={rt?.connectivity}
+                          executionState={member.executionState}
+                          showPresence
+                        />
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 12.5 }}>{member.name}</div>
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            {member.role}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="wc-modal-objective">Task Objective</label>
+                <textarea
+                  id="wc-modal-objective"
+                  className="textarea"
+                  placeholder={`e.g., ${selectedAssignAgent?.name ?? 'Maya'}, audit recent commits and summarize key changes`}
+                  value={assignObjective}
+                  onChange={(e) => setAssignObjective(e.target.value)}
+                  autoFocus
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="wc-modal-inputs">Target Path / Context (optional)</label>
+                <input
+                  id="wc-modal-inputs"
+                  className="input"
+                  value={assignInputs}
+                  onChange={(e) => setAssignInputs(e.target.value)}
+                />
+              </div>
+
+              <div className="grid-two">
+                <div className="field">
+                  <label htmlFor="wc-modal-runtime">
+                    Workstation (
+                    {selectedAssignAgent
+                      ? RUNTIME_TYPE_LABELS[selectedAssignAgent.runtimeType]
+                      : 'Local PC'}
+                    )
+                  </label>
+                  <select
+                    id="wc-modal-runtime"
+                    className="select"
+                    value={assignRuntimeId}
+                    onChange={(e) => setAssignRuntimeId(e.target.value)}
+                  >
+                    {compatibleRuntimes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.connectivity})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="wc-modal-priority">Priority</label>
+                  <select
+                    id="wc-modal-priority"
+                    className="select"
+                    value={assignPriority}
+                    onChange={(e) => setAssignPriority(e.target.value as TaskPriority)}
+                  >
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="row-between">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowAssignModal(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  <Send size={13} aria-hidden="true" /> Start on{' '}
+                  {selectedAssignAgent?.name ?? 'Agent'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Schedule Future Task Modal */}
+      {showScheduleModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wc-sched-title"
+          onClick={() => setShowScheduleModal(false)}
+        >
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="card-header">
+              <div>
+                <h2 id="wc-sched-title" className="card-title">
+                  Schedule Future Task
+                </h2>
+                <p className="card-subtitle">
+                  Assign a one-time future task or set up a recurring routine for a teammate.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="Close schedule modal"
+                onClick={() => setShowScheduleModal(false)}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+
+            <form className="form-grid" onSubmit={handleCreateSchedule}>
+              <div className="grid-two">
+                <div className="field">
+                  <label htmlFor="sc-name">Task / Routine Name</label>
+                  <input
+                    id="sc-name"
+                    className="input"
+                    placeholder="e.g., Pre-Release Architecture Audit"
+                    value={schedName}
+                    onChange={(e) => setSchedName(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="sc-agent">Assigned Agent</label>
+                  <select
+                    id="sc-agent"
+                    className="select"
+                    value={schedAgentId}
+                    onChange={(e) => setSchedAgentId(e.target.value)}
+                  >
+                    {activeAgents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} — {a.role}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="sc-objective">Objective</label>
+                <textarea
+                  id="sc-objective"
+                  className="textarea"
+                  placeholder="Describe what the agent should accomplish when this runs"
+                  value={schedObjective}
+                  onChange={(e) => setSchedObjective(e.target.value)}
+                />
+              </div>
+
+              <div className="grid-two">
+                <div className="field">
+                  <label htmlFor="sc-freq">Schedule Type</label>
+                  <select
+                    id="sc-freq"
+                    className="select"
+                    value={schedFrequency}
+                    onChange={(e) => {
+                      const next = e.target.value as ScheduleFrequency;
+                      setSchedFrequency(next);
+                      if (next === 'once') {
+                        setSchedRunAt(
+                          new Date(Date.now() + 3_600_000).toISOString().slice(0, 16)
+                        );
+                      } else {
+                        setSchedRunAt('09:00');
+                      }
+                    }}
+                  >
+                    <option value="once">One-time future task</option>
+                    <option value="hourly">Recurring · Hourly</option>
+                    <option value="daily">Recurring · Daily</option>
+                    <option value="weekly">Recurring · Weekly</option>
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="sc-time">
+                    {schedFrequency === 'once' ? 'Future Date & Time' : 'Time of Day'}
+                  </label>
+                  <input
+                    id="sc-time"
+                    type={schedFrequency === 'once' ? 'datetime-local' : 'time'}
+                    className="input"
+                    value={schedRunAt}
+                    onChange={(e) => setSchedRunAt(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid-two">
+                <div className="field">
+                  <label htmlFor="sc-inputs">Workspace Path / Inputs (optional)</label>
+                  <input
+                    id="sc-inputs"
+                    className="input"
+                    placeholder="e.g., D:\Workspace\Code\agent_team"
+                    value={schedInputs}
+                    onChange={(e) => setSchedInputs(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="sc-priority">Priority</label>
+                  <select
+                    id="sc-priority"
+                    className="select"
+                    value={schedPriority}
+                    onChange={(e) => setSchedPriority(e.target.value as TaskPriority)}
+                  >
+                    <option value="low">Low</option>
+                    <option value="normal">Normal</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="row-between">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowScheduleModal(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  <CalendarClock size={14} aria-hidden="true" /> Save Future Task
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {quickBriefAgent && (
+        <AssignTaskModal
+          agent={quickBriefAgent}
+          onClose={() => setQuickBriefAgent(null)}
+        />
+      )}
+    </div>
+  );
+};
+

@@ -1,0 +1,198 @@
+import React from 'react';
+import {
+  Bot,
+  Cpu,
+  ListChecks,
+  Moon,
+  RotateCcw,
+  Sun,
+  Users,
+} from 'lucide-react';
+import { useAppStore } from '../store/AppStore';
+import type { NavScreen } from '../types/domain';
+import { isActiveRunState } from '../utils/performance';
+import { AgentAvatar } from './AgentAvatar';
+import { ConnectivityBadge } from './StatusBadge';
+
+export const Sidebar: React.FC = () => {
+  const {
+    activeScreen,
+    navigate,
+    openRunInWorkCenter,
+    agents,
+    runs,
+    runtimes,
+    theme,
+    toggleTheme,
+    resetDemoData,
+  } = useAppStore();
+
+  const activeAgents = agents.filter((a) => a.lifecycle === 'active');
+  const runningCount = runs.filter((r) => isActiveRunState(r.state)).length;
+  const primaryLocal = runtimes.find((r) => r.type === 'local_pc' && r.isMvpSupported);
+
+  const navItems: Array<{
+    id: NavScreen;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+  }> = [
+    {
+      id: 'team',
+      label: 'My Agent Team',
+      icon: <Users size={17} aria-hidden="true" />,
+      count: activeAgents.length,
+    },
+    {
+      id: 'roster',
+      label: 'Agent Roster',
+      icon: <Bot size={17} aria-hidden="true" />,
+      count: agents.length,
+    },
+    {
+      id: 'work',
+      label: 'Work Center',
+      icon: <ListChecks size={17} aria-hidden="true" />,
+      count: runningCount > 0 ? runningCount : runs.length,
+    },
+    {
+      id: 'environments',
+      label: 'Execution Environments',
+      icon: <Cpu size={17} aria-hidden="true" />,
+    },
+  ];
+
+  return (
+    <aside className="sidebar" aria-label="Primary navigation">
+      <div className="sidebar-brand">
+        <div className="brand-mark" aria-hidden="true">
+          AT
+        </div>
+        <div>
+          <div className="brand-title">Agent Team</div>
+          <div className="brand-sub">Your Personal AI Squad</div>
+        </div>
+      </div>
+
+      <div>
+        <div className="sidebar-section-label">Workspace</div>
+        <nav className="nav-list">
+          {navItems.map((item) => {
+            const isActive = activeScreen === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ${isActive ? 'active' : ''}`}
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => navigate(item.id)}
+              >
+                <span className="nav-item-left">
+                  {item.icon}
+                  <span>{item.label}</span>
+                </span>
+                {typeof item.count === 'number' && (
+                  <span className="nav-count">{item.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <div className="sidebar-squad" aria-label="Active teammates">
+        <div className="sidebar-section-label">Your Squad ({activeAgents.length})</div>
+        {activeAgents.length === 0 ? (
+          <div style={{ padding: '4px 12px', fontSize: 12, color: 'var(--text-sidebar-muted)' }}>
+            No active teammates yet.
+          </div>
+        ) : (
+          activeAgents.slice(0, 5).map((member) => {
+            const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
+            return (
+              <button
+                key={member.id}
+                type="button"
+                className="sidebar-member-btn"
+                onClick={() =>
+                  member.lastRunId
+                    ? openRunInWorkCenter(member.lastRunId)
+                    : navigate('roster')
+                }
+                title={`View ${member.name} — ${member.role}`}
+              >
+                <AgentAvatar
+                  name={member.name}
+                  initials={member.avatarInitials}
+                  accentColor={member.accentColor}
+                  avatarStyle={member.avatarStyle}
+                  size={30}
+                  lifecycle={member.lifecycle}
+                  connectivity={rt?.connectivity}
+                  executionState={member.executionState}
+                  showPresence
+                />
+                <div style={{ minWidth: 0 }}>
+                  <div className="sidebar-member-name">{member.name}</div>
+                  <div className="sidebar-member-role">{member.role}</div>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      <div className="sidebar-footer">
+        {primaryLocal && (
+          <div className="runner-pill" aria-label="Local runner status">
+            <div>
+              <div style={{ fontWeight: 700 }}>Local PC Desk</div>
+              <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
+                Copilot CLI · Agency
+              </div>
+            </div>
+            <ConnectivityBadge connectivity={primaryLocal.connectivity} />
+          </div>
+        )}
+
+        <div className="row">
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{
+              flex: 1,
+              background: 'rgba(148,163,184,0.12)',
+              color: '#e2e8f0',
+              borderColor: 'rgba(148,163,184,0.2)',
+            }}
+            onClick={toggleTheme}
+          >
+            {theme === 'light' ? (
+              <>
+                <Moon size={14} aria-hidden="true" /> Dark
+              </>
+            ) : (
+              <>
+                <Sun size={14} aria-hidden="true" /> Light
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            title="Reset demo squad"
+            aria-label="Reset demo data"
+            style={{
+              background: 'rgba(148,163,184,0.12)',
+              color: '#e2e8f0',
+              borderColor: 'rgba(148,163,184,0.2)',
+            }}
+            onClick={resetDemoData}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+};
