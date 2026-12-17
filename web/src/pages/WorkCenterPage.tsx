@@ -91,6 +91,8 @@ export const WorkCenterPage: React.FC = () => {
 
   // Current view state
   const [expandedCurrentRunIds, setExpandedCurrentRunIds] = useState<Record<string, boolean>>({});
+  const [liveTraceMode, setLiveTraceMode] = useState<'split' | 'console' | 'milestones'>('split');
+  const [showAllLiveEvents, setShowAllLiveEvents] = useState(false);
   const [quickBriefAgent, setQuickBriefAgent] = useState<AgentDefinition | null>(null);
   const [showAssignModal, setShowAssignModal] = useState(false);
 
@@ -616,40 +618,100 @@ export const WorkCenterPage: React.FC = () => {
                         </div>
                       </div>
 
-                      {isExpanded && (
-                        <div className="grid-two" style={{ marginTop: 14 }}>
-                          <div>
-                            <div className="stat-label" style={{ marginBottom: 8 }}>
-                              Live Event Milestones ({run.events.length})
+                      {isExpanded && (() => {
+                        const keyEvents = run.events.filter((ev) => ev.type !== 'tool_called');
+                        const toolEventCount = run.events.length - keyEvents.length;
+                        const visibleLiveEvents = showAllLiveEvents ? run.events : keyEvents;
+
+                        return (
+                          <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            <div className="row-between">
+                              <div className="tabs" role="tablist" aria-label="Live trace layout">
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={liveTraceMode === 'split'}
+                                  className={`tab-btn ${liveTraceMode === 'split' ? 'active' : ''}`}
+                                  onClick={() => setLiveTraceMode('split')}
+                                >
+                                  Split View
+                                </button>
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={liveTraceMode === 'console'}
+                                  className={`tab-btn ${liveTraceMode === 'console' ? 'active' : ''}`}
+                                  onClick={() => setLiveTraceMode('console')}
+                                >
+                                  <Terminal size={12} aria-hidden="true" /> Full Console ({run.logs.length})
+                                </button>
+                                <button
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={liveTraceMode === 'milestones'}
+                                  className={`tab-btn ${liveTraceMode === 'milestones' ? 'active' : ''}`}
+                                  onClick={() => setLiveTraceMode('milestones')}
+                                >
+                                  Milestones ({run.events.length})
+                                </button>
+                              </div>
+
+                              {liveTraceMode !== 'console' && toolEventCount > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => setShowAllLiveEvents((v) => !v)}
+                                >
+                                  {showAllLiveEvents
+                                    ? `Key Milestones Only (${keyEvents.length})`
+                                    : `Show All + ${toolEventCount} Tool Calls`}
+                                </button>
+                              )}
                             </div>
-                            <div className="rail-timeline">
-                              {run.events.map((ev) => (
-                                <div key={ev.id} className="rail-item">
-                                  <div className="rail-dot">{ev.sequence}</div>
-                                  <div className="rail-card" style={{ padding: '8px 12px' }}>
-                                    <div className="row-between">
-                                      <span className="tool-chip">{ev.type}</span>
-                                      <span className="mono muted">
-                                        {new Date(ev.timestamp).toLocaleTimeString()}
-                                      </span>
+
+                            <div className={liveTraceMode === 'split' ? 'live-trace-grid' : ''}>
+                              {liveTraceMode !== 'console' && (
+                                <div>
+                                  <div className="stat-label" style={{ marginBottom: 8 }}>
+                                    {showAllLiveEvents
+                                      ? `All Live Events (${run.events.length})`
+                                      : `Key Milestones (${keyEvents.length} · ${toolEventCount} tool calls hidden)`}
+                                  </div>
+                                  <div className="scrollable-timeline">
+                                    <div className="rail-timeline rail-timeline-compact">
+                                      {visibleLiveEvents.map((ev) => (
+                                        <div key={ev.id} className="rail-item">
+                                          <div className="rail-dot">{ev.sequence}</div>
+                                          <div className="rail-card compact-rail-card">
+                                            <div className="row-between">
+                                              <span className="tool-chip">{ev.type}</span>
+                                              <span className="mono muted">
+                                                {new Date(ev.timestamp).toLocaleTimeString()}
+                                              </span>
+                                            </div>
+                                            <div style={{ marginTop: 4, fontSize: 12.5 }}>{ev.summary}</div>
+                                          </div>
+                                        </div>
+                                      ))}
                                     </div>
-                                    <div style={{ marginTop: 4, fontSize: 13 }}>{ev.summary}</div>
                                   </div>
                                 </div>
-                              ))}
-                            </div>
-                          </div>
+                              )}
 
-                          <div>
-                            <div className="stat-label" style={{ marginBottom: 8 }}>
-                              Live Console Logs ({run.logs.length})
+                              {liveTraceMode !== 'milestones' && (
+                                <div>
+                                  <div className="stat-label" style={{ marginBottom: 8 }}>
+                                    Live Console Output ({run.logs.length} lines)
+                                  </div>
+                                  <pre className="terminal-box live-console-box">
+                                    {run.logs.join('\n')}
+                                  </pre>
+                                </div>
+                              )}
                             </div>
-                            <pre className="terminal-box" style={{ margin: 0, maxHeight: 240 }}>
-                              {run.logs.join('\n')}
-                            </pre>
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
                     </article>
                   );
                 })}

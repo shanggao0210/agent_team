@@ -4,6 +4,7 @@ namespace AgentTeam.Core.Contracts;
 
 public sealed record RunProgressUpdate
 {
+    public string? RunId { get; init; }
     public RunEvent? Event { get; init; }
     public string? LogLine { get; init; }
     public string? NextRunState { get; init; }

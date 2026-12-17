@@ -461,7 +461,6 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         psi.ArgumentList.Add(runId);
         psi.ArgumentList.Add("-C");
         psi.ArgumentList.Add(workingDir);
-        psi.ArgumentList.Add("--trust-folder");
 
         if (ctx.Runtime.DisableAutoUpdate != false) psi.ArgumentList.Add("--no-auto-update");
         if (ctx.Runtime.SandboxShell == true) psi.ArgumentList.Add("--sandbox");
@@ -526,7 +525,8 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         process.Start();
         handle.AttachProcess(process);
 
-        var lastAssistantText = new StringBuilder();
+        var finalAssistantMessage = new StringBuilder();
+        string? taskCompleteSummary = null;
         var stderrLines = new List<string>();
 
         var stdoutTask = Task.Run(async () =>
@@ -534,7 +534,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                await HandleJsonlLineAsync(ctx, line, lastAssistantText, ct);
+                var completedText = await HandleJsonlLineAsync(ctx, line, finalAssistantMessage, ct);
+                if (!string.IsNullOrWhiteSpace(completedText))
+                {
+                    taskCompleteSummary = completedText;
+                }
             }
         }, ct);
 
@@ -544,54 +548,80 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 stderrLines.Add(line);
-                await ctx.OnProgressAsync(new RunProgressUpdate { LogLine = $"[stderr] {line}" }, ct);
+                await ctx.OnProgressAsync(new RunProgressUpdate
+                {
+                    RunId = runId,
+                    LogLine = $"[stderr] {line}"
+                }, ct);
             }
         }, ct);
 
         await process.WaitForExitAsync(ct);
         await Task.WhenAll(stdoutTask, stderrTask);
 
-        // Capture any artifacts written to stagingDir (--share transcript, --usage-output-file, agent deliverables)
-        if (Directory.Exists(stagingDir))
-        {
-            foreach (var filePath in Directory.EnumerateFiles(stagingDir, "*", SearchOption.TopDirectoryOnly))
-            {
-                var fileNameOnly = Path.GetFileName(filePath);
-                var content = await File.ReadAllTextAsync(filePath, ct);
-                var mime = fileNameOnly.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                    ? "application/json"
-                    : "text/markdown";
-                var artId = $"art-{Guid.NewGuid().ToString("N")[..8]}";
+        // Determine the primary standalone deliverable content (prefer task_complete summary over earlier narration)
+        var standaloneOutput = ChoosePrimaryOutput(taskCompleteSummary, finalAssistantMessage.ToString());
 
-                await ctx.OnProgressAsync(new RunProgressUpdate
-                {
-                    LogLine = $"[artifact] Captured {fileNameOnly} ({Encoding.UTF8.GetByteCount(content)} bytes)",
-                    Event = NewEvent(runId, "artifact_created", rtId,
-                        $"Captured artifact {fileNameOnly}",
-                        new() { ["artifactId"] = artId, ["name"] = fileNameOnly }),
-                    NewArtifact = new ArtifactRecord
-                    {
-                        Id = artId,
-                        RunId = runId,
-                        Name = fileNameOnly,
-                        MimeType = mime,
-                        SizeBytes = Encoding.UTF8.GetByteCount(content),
-                        CreatedAt = UtcNow(),
-                        Content = content
-                    }
-                }, ct);
-            }
+        // Capture deliverables FIRST (custom files written to stagingDir + standalone output.md),
+        // then diagnostic files (transcript.md and usage.json) so primary output is separate and prominent.
+        var stagingFiles = Directory.Exists(stagingDir)
+            ? Directory.EnumerateFiles(stagingDir, "*", SearchOption.TopDirectoryOnly).ToList()
+            : [];
+
+        var customDeliverables = stagingFiles
+            .Where(p => !string.Equals(p, sharePath, StringComparison.OrdinalIgnoreCase)
+                     && !string.Equals(p, usagePath, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var filePath in customDeliverables)
+        {
+            await EmitArtifactFromFileAsync(ctx, filePath, isPrimaryDeliverable: true, ct);
         }
 
-        if (process.ExitCode == 0)
+        // Always persist a standalone Markdown output artifact when the run succeeded with substantive output
+        // and no custom deliverable file was already written into stagingDir
+        if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(standaloneOutput) && customDeliverables.Count == 0)
         {
-            var outputSummary = lastAssistantText.Length > 0
-                ? lastAssistantText.ToString().Trim()
-                : $"Completed \"{ctx.Task.Objective}\" cleanly via agency copilot (exit code 0).";
-            if (outputSummary.Length > 1200) outputSummary = outputSummary[..1200] + "…";
+            var outputFileName = InferStandaloneOutputFileName(ctx.Task);
+            var outputArtId = $"art-{Guid.NewGuid().ToString("N")[..8]}";
+            var outputBytes = Encoding.UTF8.GetByteCount(standaloneOutput);
 
             await ctx.OnProgressAsync(new RunProgressUpdate
             {
+                RunId = runId,
+                LogLine = $"[artifact] Saved primary deliverable {outputFileName} ({outputBytes} bytes)",
+                Event = NewEvent(runId, "artifact_created", rtId,
+                    $"Saved primary output artifact {outputFileName}",
+                    new() { ["artifactId"] = outputArtId, ["name"] = outputFileName, ["kind"] = "deliverable", ["sizeBytes"] = outputBytes }),
+                NewArtifact = new ArtifactRecord
+                {
+                    Id = outputArtId,
+                    RunId = runId,
+                    Name = outputFileName,
+                    MimeType = "text/markdown",
+                    SizeBytes = outputBytes,
+                    CreatedAt = UtcNow(),
+                    Content = standaloneOutput
+                }
+            }, ct);
+        }
+
+        // Capture diagnostic artifacts (transcript + usage) after primary deliverables
+        if (File.Exists(sharePath))
+            await EmitArtifactFromFileAsync(ctx, sharePath, isPrimaryDeliverable: false, ct);
+        if (File.Exists(usagePath))
+            await EmitArtifactFromFileAsync(ctx, usagePath, isPrimaryDeliverable: false, ct);
+
+        if (process.ExitCode == 0)
+        {
+            var outputSummary = !string.IsNullOrWhiteSpace(standaloneOutput)
+                ? BuildConciseSummary(standaloneOutput, 900)
+                : $"Completed \"{ctx.Task.Objective}\" cleanly via agency copilot (exit code 0).";
+
+            await ctx.OnProgressAsync(new RunProgressUpdate
+            {
+                RunId = runId,
                 NextRunState = "completed",
                 NextAgentExecutionState = "idle",
                 EndedAt = UtcNow(),
@@ -622,68 +652,267 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         }
     }
 
-    private async Task HandleJsonlLineAsync(
+    private async Task<string?> HandleJsonlLineAsync(
         RuntimeExecutionContext ctx,
         string line,
-        StringBuilder assistantText,
+        StringBuilder finalAssistantMessage,
         CancellationToken ct)
     {
+        var runId = ctx.Run.Id;
+        var rtId = ctx.Runtime.Id;
+
+        if (!line.TrimStart().StartsWith('{'))
+        {
+            // Non-JSON Agency banner / status lines go straight to console logs
+            await ctx.OnProgressAsync(new RunProgressUpdate
+            {
+                RunId = runId,
+                LogLine = $"[agency] {line}"
+            }, ct);
+            return null;
+        }
+
         try
         {
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
-            var rawType = root.TryGetProperty("type", out var tProp) ? tProp.GetString() ?? "message" : "message";
+            var rawType = root.TryGetProperty("type", out var tProp) ? tProp.GetString() ?? "" : "";
+            var hasData = root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object;
 
-            var canonicalType = rawType switch
-            {
-                var t when t.Contains("tool", StringComparison.OrdinalIgnoreCase) => "tool_called",
-                var t when t.Contains("error", StringComparison.OrdinalIgnoreCase) => "failed",
-                _ => "message"
-            };
+            static string? GetStr(JsonElement el, string prop)
+                => el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
 
-            string? summary = null;
-            if (root.TryGetProperty("content", out var cProp) && cProp.ValueKind == JsonValueKind.String)
+            switch (rawType)
             {
-                summary = cProp.GetString();
-                if (canonicalType == "message" && !string.IsNullOrEmpty(summary))
-                    assistantText.AppendLine(summary);
+                case "session.start":
+                {
+                    var model = hasData ? GetStr(data, "selectedModel") : null;
+                    var cliVer = hasData ? GetStr(data, "copilotVersion") : null;
+                    var summary = $"Copilot CLI session initialized{(model is not null ? $" (model: {model})" : "")}";
+                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    {
+                        RunId = runId,
+                        LogLine = $"[session.start] {summary}{(cliVer is not null ? $" · CLI {cliVer}" : "")}",
+                        Event = NewEvent(runId, "step_started", rtId, summary,
+                            new() { ["selectedModel"] = model, ["copilotVersion"] = cliVer })
+                    }, ct);
+                    break;
+                }
+
+                case "session.model_change":
+                {
+                    var newModel = hasData ? GetStr(data, "newModel") : null;
+                    if (!string.IsNullOrWhiteSpace(newModel))
+                    {
+                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        {
+                            RunId = runId,
+                            LogLine = $"[model] Active model: {newModel}"
+                        }, ct);
+                    }
+                    break;
+                }
+
+                case "session.info":
+                {
+                    var msg = hasData ? GetStr(data, "message") : null;
+                    if (!string.IsNullOrWhiteSpace(msg))
+                    {
+                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        {
+                            RunId = runId,
+                            LogLine = $"[info] {msg}"
+                        }, ct);
+                    }
+                    break;
+                }
+
+                case "tool.execution_start":
+                {
+                    var toolName = hasData ? GetStr(data, "toolName") : null;
+                    var toolTitle = hasData ? GetStr(data, "toolTitle") : null;
+                    if (string.Equals(toolName, "task_complete", StringComparison.OrdinalIgnoreCase))
+                        break;
+
+                    var label = !string.IsNullOrWhiteSpace(toolTitle)
+                        ? $"{toolTitle} ({toolName})"
+                        : $"Invoked tool {toolName ?? "unknown"}";
+                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    {
+                        RunId = runId,
+                        LogLine = $"[tool:start] {label}",
+                        Event = NewEvent(runId, "tool_called", ctx.Agent.Id, label,
+                            new() { ["toolName"] = toolName, ["toolTitle"] = toolTitle })
+                    }, ct);
+                    break;
+                }
+
+                case "tool.execution_complete":
+                {
+                    var success = hasData && data.TryGetProperty("success", out var sProp) && sProp.ValueKind == JsonValueKind.True;
+                    var toolCallId = hasData ? GetStr(data, "toolCallId") : null;
+                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    {
+                        RunId = runId,
+                        LogLine = $"[tool:complete] {toolCallId ?? "call"} -> {(success ? "success" : "failed")}"
+                    }, ct);
+                    break;
+                }
+
+                case "assistant.message":
+                {
+                    var content = hasData ? GetStr(data, "content") : null;
+                    if (!string.IsNullOrWhiteSpace(content))
+                    {
+                        // Keep the latest assistant message as the candidate standalone deliverable
+                        // (replaces earlier progress chatter like "I'll inspect the repo...")
+                        finalAssistantMessage.Clear();
+                        finalAssistantMessage.Append(content.Trim());
+
+                        var preview = content.Trim();
+                        if (preview.Length > 260) preview = preview[..260] + "…";
+                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        {
+                            RunId = runId,
+                            LogLine = $"[assistant] {preview}",
+                            Event = NewEvent(runId, "message", ctx.Agent.Id, preview,
+                                new() { ["model"] = hasData ? GetStr(data, "model") : null, ["length"] = content.Length })
+                        }, ct);
+                    }
+                    break;
+                }
+
+                case "session.task_complete":
+                {
+                    var summary = hasData ? GetStr(data, "summary") : null;
+                    if (!string.IsNullOrWhiteSpace(summary))
+                    {
+                        var trimmed = summary.Trim();
+                        var preview = trimmed.Length > 260 ? trimmed[..260] + "…" : trimmed;
+                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        {
+                            RunId = runId,
+                            LogLine = $"[task_complete] {preview}"
+                        }, ct);
+                        return trimmed;
+                    }
+                    break;
+                }
+
+                case "result":
+                {
+                    var exitCode = root.TryGetProperty("exitCode", out var ec) && ec.ValueKind == JsonValueKind.Number
+                        ? ec.GetInt32()
+                        : 0;
+                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    {
+                        RunId = runId,
+                        LogLine = $"[result] Session finished (exitCode={exitCode})"
+                    }, ct);
+                    break;
+                }
+
+                default:
+                    // Ignore high-frequency streaming deltas and noisy setup events to keep the timeline readable
+                    break;
             }
-            else if (root.TryGetProperty("message", out var mProp) && mProp.ValueKind == JsonValueKind.String)
-            {
-                summary = mProp.GetString();
-            }
-            else if (root.TryGetProperty("toolName", out var toolProp) && toolProp.ValueKind == JsonValueKind.String)
-            {
-                summary = $"Invoked tool {toolProp.GetString()}";
-            }
-
-            summary ??= $"Event: {rawType}";
-            if (summary.Length > 280) summary = summary[..280] + "…";
-
-            await ctx.OnProgressAsync(new RunProgressUpdate
-            {
-                LogLine = $"[jsonl:{rawType}] {summary}",
-                Event = NewEvent(ctx.Run.Id, canonicalType, ctx.Agent.Id, summary,
-                    new() { ["rawType"] = rawType })
-            }, ct);
         }
         catch (JsonException)
         {
             _logger.LogDebug("Non-JSON stdout line from agency copilot: {Line}", line);
-            await ctx.OnProgressAsync(new RunProgressUpdate { LogLine = line }, ct);
+            await ctx.OnProgressAsync(new RunProgressUpdate
+            {
+                RunId = runId,
+                LogLine = line
+            }, ct);
         }
+
+        return null;
+    }
+
+    private static async Task EmitArtifactFromFileAsync(
+        RuntimeExecutionContext ctx,
+        string filePath,
+        bool isPrimaryDeliverable,
+        CancellationToken ct)
+    {
+        var fileNameOnly = Path.GetFileName(filePath);
+        var content = await File.ReadAllTextAsync(filePath, ct);
+        var mime = fileNameOnly.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+            ? "application/json"
+            : fileNameOnly.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
+                ? "text/markdown"
+                : "text/plain";
+        var artId = $"art-{Guid.NewGuid().ToString("N")[..8]}";
+        var byteLen = Encoding.UTF8.GetByteCount(content);
+
+        await ctx.OnProgressAsync(new RunProgressUpdate
+        {
+            RunId = ctx.Run.Id,
+            LogLine = $"[artifact] Captured {(isPrimaryDeliverable ? "deliverable" : "diagnostic")} {fileNameOnly} ({byteLen} bytes)",
+            Event = NewEvent(ctx.Run.Id, "artifact_created", ctx.Runtime.Id,
+                $"Captured {(isPrimaryDeliverable ? "primary output" : "diagnostic")} artifact {fileNameOnly}",
+                new() { ["artifactId"] = artId, ["name"] = fileNameOnly, ["kind"] = isPrimaryDeliverable ? "deliverable" : "diagnostic" }),
+            NewArtifact = new ArtifactRecord
+            {
+                Id = artId,
+                RunId = ctx.Run.Id,
+                Name = fileNameOnly,
+                MimeType = mime,
+                SizeBytes = byteLen,
+                CreatedAt = UtcNow(),
+                Content = content
+            }
+        }, ct);
+    }
+
+    private static string ChoosePrimaryOutput(string? taskCompleteSummary, string lastAssistantMessage)
+    {
+        var tc = taskCompleteSummary?.Trim() ?? "";
+        var msg = lastAssistantMessage.Trim();
+        if (string.IsNullOrEmpty(tc)) return msg;
+        if (string.IsNullOrEmpty(msg)) return tc;
+        // Prefer whichever carries the fuller standalone deliverable (e.g., autopilot places full report in task_complete)
+        return tc.Length >= msg.Length ? tc : msg;
+    }
+
+    private static string BuildConciseSummary(string fullOutput, int maxLen)
+    {
+        var trimmed = fullOutput.Trim();
+        if (trimmed.Length <= maxLen) return trimmed;
+        return trimmed[..maxLen].TrimEnd() + "\n\n… *(Full standalone output saved in the Deliverables / Artifacts tab)*";
+    }
+
+    private static string InferStandaloneOutputFileName(TaskRecord task)
+    {
+        // If the task explicitly requested a filename (e.g., "report.md" or "architecture.md"), preserve that name
+        var match = ExplicitMarkdownFilePattern().Match(task.Objective);
+        if (match.Success)
+        {
+            var requested = Path.GetFileName(match.Value);
+            if (!string.IsNullOrWhiteSpace(requested)) return requested;
+        }
+        return $"{task.Id}-output.md";
     }
 
     private static string BuildAgentPrompt(AgentDefinition agent, TaskRecord task, string stagingDir)
-        => $"""
+    {
+        var canWrite = agent.AllowedTools.Contains("fs_write", StringComparer.OrdinalIgnoreCase);
+        var deliveryGuidance = canWrite
+            ? $"If you create standalone deliverable files (such as a Markdown report), save them inside `{stagingDir}` and also summarize your findings in your final response."
+            : "This agent runs in read-only mode (do not attempt to write files to disk). Provide the complete, standalone Markdown deliverable directly as your final output/summary so the platform automatically captures it as a standalone deliverable artifact.";
+
+        return $"""
             You are {agent.Name} ({agent.Role}).
             Instructions: {agent.Instructions}
 
             Task Objective: {task.Objective}
             Inputs / Context: {(string.IsNullOrWhiteSpace(task.Inputs) ? "None" : task.Inputs)}
 
-            If you generate report artifacts, save them inside: {stagingDir}
+            Deliverable Output Rule:
+            {deliveryGuidance}
             """;
+    }
 
     private static IEnumerable<string> MapToolAllowFlags(IEnumerable<string> allowedTools)
     {
@@ -713,8 +942,10 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
     private static string ResolveWorkingDirectory(string? configuredDir, string? inputs)
     {
-        if (!string.IsNullOrWhiteSpace(configuredDir) && Directory.Exists(configuredDir))
-            return configuredDir;
+        if (!string.IsNullOrWhiteSpace(inputs) && Directory.Exists(inputs.Trim()))
+            return inputs.Trim();
+        if (!string.IsNullOrWhiteSpace(configuredDir) && Directory.Exists(configuredDir.Trim()))
+            return configuredDir.Trim();
         return Directory.GetCurrentDirectory();
     }
 
@@ -786,6 +1017,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
     [GeneratedRegex(@"\d+\.\d+\.\d+(?:\.\d+)?")]
     private static partial Regex VersionPattern();
+
+    [GeneratedRegex(@"\b[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}\.md\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ExplicitMarkdownFilePattern();
 
     private sealed class ActiveExecutionHandle(CancellationTokenSource cts)
     {

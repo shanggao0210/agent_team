@@ -485,7 +485,7 @@ public sealed class TaskOrchestratorService
 
     private async Task ApplyRunProgressAsync(RunProgressUpdate update, CancellationToken ct)
     {
-        var runId = update.Event?.RunId ?? update.NewArtifact?.RunId;
+        var runId = update.RunId ?? update.Event?.RunId ?? update.NewArtifact?.RunId;
         if (string.IsNullOrEmpty(runId)) return;
 
         var gate = _runLocks.GetOrAdd(runId, _ => new SemaphoreSlim(1, 1));

@@ -223,7 +223,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     } else {
       parts.push('-p "<task-objective>"', '--output-format json', '--stream on', '--no-ask-user');
     }
-    parts.push('--session-id "<run-uuid>"', `-C "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`, '--trust-folder');
+    parts.push('--session-id "<run-uuid>"', `-C "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`);
     if (disableAutoUpdate) parts.push('--no-auto-update');
     if (mcpPolicy === 'explicit_only') {
       parts.push('--no-default-mcps');

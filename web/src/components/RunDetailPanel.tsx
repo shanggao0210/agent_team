@@ -1,8 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Copy,
   Download,
+  FileCheck2,
   FileText,
   RefreshCw,
   Star,
@@ -14,6 +19,18 @@ import type { ArtifactRecord, RunRecord } from '../types/domain';
 import { formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
+
+function isDiagnosticArtifact(art: ArtifactRecord): boolean {
+  const lower = art.name.toLowerCase();
+  return lower.endsWith('-transcript.md') || lower.endsWith('-usage.json') || lower === 'transcript.md' || lower === 'usage.json';
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
 
 function downloadArtifact(
   artifact: ArtifactRecord,
@@ -61,12 +78,47 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     backendConnected,
     getArtifactDownloadUrl,
   } = useAppStore();
-  const [activeTab, setActiveTab] = useState<'timeline' | 'logs' | 'artifacts'>('timeline');
+  const [activeTab, setActiveTab] = useState<'artifacts' | 'timeline' | 'logs'>('artifacts');
+  const [timelineFilter, setTimelineFilter] = useState<'milestones' | 'tools' | 'all'>('milestones');
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
+  const [expandedDiagnosticIds, setExpandedDiagnosticIds] = useState<Record<string, boolean>>({});
+  const [copiedArtId, setCopiedArtId] = useState<string | null>(null);
 
   const task = tasks.find((t) => t.id === run.taskId);
   const agent = agents.find((a) => a.id === run.agentId);
   const runtime = runtimes.find((r) => r.id === run.runtimeId);
+
+  const { deliverableArtifacts, diagnosticArtifacts } = useMemo(() => {
+    const deliverables: ArtifactRecord[] = [];
+    const diagnostics: ArtifactRecord[] = [];
+    for (const art of run.artifacts) {
+      if (isDiagnosticArtifact(art)) diagnostics.push(art);
+      else deliverables.push(art);
+    }
+    return { deliverableArtifacts: deliverables, diagnosticArtifacts: diagnostics };
+  }, [run.artifacts]);
+
+  const { milestoneEvents, toolEvents, visibleEvents } = useMemo(() => {
+    const milestones = run.events.filter((ev) => ev.type !== 'tool_called');
+    const tools = run.events.filter((ev) => ev.type === 'tool_called');
+    const visible =
+      timelineFilter === 'milestones'
+        ? milestones
+        : timelineFilter === 'tools'
+        ? tools
+        : run.events;
+    return { milestoneEvents: milestones, toolEvents: tools, visibleEvents: visible };
+  }, [run.events, timelineFilter]);
+
+  const handleCopyArtifact = async (art: ArtifactRecord) => {
+    try {
+      await navigator.clipboard.writeText(art.content);
+      setCopiedArtId(art.id);
+      window.setTimeout(() => setCopiedArtId(null), 1800);
+    } catch {
+      // clipboard unavailable
+    }
+  };
 
   const durationMs = run.endedAt
     ? Math.max(1000, new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime())
@@ -214,17 +266,38 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
 
         {run.output && (
           <div className="banner banner-success" style={{ marginTop: 12 }}>
-            <div>
+            <div style={{ flex: 1 }}>
               <strong>Output Summary</strong>
-              <div style={{ marginTop: 4 }}>{run.output}</div>
+              <div style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>{run.output}</div>
             </div>
+            {deliverableArtifacts.length > 0 && activeTab !== 'artifacts' && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setActiveTab('artifacts')}
+              >
+                <FileCheck2 size={13} aria-hidden="true" /> View Standalone Output
+              </button>
+            )}
           </div>
         )}
       </div>
 
-      {/* Sub-tabs: Event Timeline, Logs, Artifacts */}
+      {/* Sub-tabs: Deliverables & Artifacts, Event Timeline, Logs */}
       <div className="card">
         <div className="tabs" role="tablist" aria-label="Run inspection details">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'artifacts'}
+            className={`tab-btn ${activeTab === 'artifacts' ? 'active' : ''}`}
+            onClick={() => setActiveTab('artifacts')}
+          >
+            <FileCheck2 size={13} aria-hidden="true" />
+            Outputs &amp; Artifacts ({deliverableArtifacts.length} output
+            {deliverableArtifacts.length === 1 ? '' : 's'}
+            {diagnosticArtifacts.length > 0 ? ` · ${diagnosticArtifacts.length} diag` : ''})
+          </button>
           <button
             type="button"
             role="tab"
@@ -232,7 +305,8 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             className={`tab-btn ${activeTab === 'timeline' ? 'active' : ''}`}
             onClick={() => setActiveTab('timeline')}
           >
-            Event Timeline ({run.events.length})
+            Event Timeline ({milestoneEvents.length}
+            {toolEvents.length > 0 ? ` + ${toolEvents.length} tools` : ''})
           </button>
           <button
             type="button"
@@ -244,65 +318,9 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             <Terminal size={13} aria-hidden="true" />
             Logs ({run.logs.length})
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'artifacts'}
-            className={`tab-btn ${activeTab === 'artifacts' ? 'active' : ''}`}
-            onClick={() => setActiveTab('artifacts')}
-          >
-            <FileText size={13} aria-hidden="true" />
-            Artifacts ({run.artifacts.length})
-          </button>
         </div>
 
         <div style={{ marginTop: 16 }}>
-          {activeTab === 'timeline' && (
-            <div className="rail-timeline">
-              {run.events.map((ev) => {
-                const isExpanded = expandedEventId === ev.id;
-                const isTerminal = ev.type === 'completed';
-                return (
-                  <div key={ev.id} className="rail-item">
-                    <div className={`rail-dot ${isTerminal ? 'done' : ''}`}>{ev.sequence}</div>
-                    <div className="rail-card">
-                      <div className="row-between">
-                        <div className="row">
-                          <span className="tool-chip">{ev.type}</span>
-                          <strong>{ev.summary}</strong>
-                        </div>
-                        <span className="mono muted">
-                          {new Date(ev.timestamp).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <div className="row-between" style={{ marginTop: 6 }}>
-                        <span className="muted">Actor: {ev.actor}</span>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setExpandedEventId(isExpanded ? null : ev.id)}
-                        >
-                          {isExpanded ? 'Hide Raw Payload' : 'Inspect Payload'}
-                        </button>
-                      </div>
-                      {isExpanded && (
-                        <pre className="code-block" style={{ marginTop: 8 }}>
-                          {JSON.stringify(ev.rawPayload, null, 2)}
-                        </pre>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {activeTab === 'logs' && (
-            <pre className="terminal-box" aria-label="Execution logs">
-              {run.logs.length > 0 ? run.logs.join('\n') : 'No console logs captured for this run.'}
-            </pre>
-          )}
-
           {activeTab === 'artifacts' && (
             <>
               {run.artifacts.length === 0 ? (
@@ -313,44 +331,260 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="form-grid">
-                  {run.artifacts.map((art) => (
-                    <div
-                      key={art.id}
-                      style={{
-                        border: '1px solid var(--border-subtle)',
-                        borderRadius: 10,
-                        padding: 14,
-                      }}
-                    >
-                      <div className="row-between" style={{ marginBottom: 10 }}>
-                        <div>
-                          <strong className="mono">{art.name}</strong>
-                          <div className="muted">
-                            {art.mimeType} · {art.sizeBytes} bytes ·{' '}
-                            {new Date(art.createdAt).toLocaleString()}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() =>
-                            downloadArtifact(
-                              art,
-                              appMode !== 'simulate' && backendConnected,
-                              getArtifactDownloadUrl
-                            )
-                          }
-                        >
-                          <Download size={13} aria-hidden="true" /> Download
-                        </button>
-                      </div>
-                      <pre className="code-block">{art.content}</pre>
+                <div className="form-grid" style={{ gap: 18 }}>
+                  {/* 1. Primary Standalone Deliverable Outputs */}
+                  <div>
+                    <div className="row-between" style={{ marginBottom: 10 }}>
+                      <span className="stat-label" style={{ color: 'var(--success)' }}>
+                        Primary Deliverable Outputs ({deliverableArtifacts.length})
+                      </span>
+                      <span className="muted">Standalone agent deliverables separate from raw transcript</span>
                     </div>
-                  ))}
+
+                    {deliverableArtifacts.length === 0 ? (
+                      <div className="banner banner-info">
+                        <span>
+                          No standalone deliverable artifact was captured for this older run. Re-run
+                          the task to automatically generate a standalone <code>-output.md</code>{' '}
+                          artifact alongside transcript &amp; usage.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="form-grid">
+                        {deliverableArtifacts.map((art) => (
+                          <div key={art.id} className="artifact-card artifact-card-primary">
+                            <div className="row-between" style={{ marginBottom: 10 }}>
+                              <div>
+                                <div className="row" style={{ gap: 8 }}>
+                                  <span className="badge badge-success">
+                                    <FileCheck2 size={11} aria-hidden="true" /> Primary Output
+                                  </span>
+                                  <strong className="mono">{art.name}</strong>
+                                </div>
+                                <div className="muted" style={{ marginTop: 3 }}>
+                                  {art.mimeType} · {formatBytes(art.sizeBytes)} ·{' '}
+                                  {new Date(art.createdAt).toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="row">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => void handleCopyArtifact(art)}
+                                >
+                                  {copiedArtId === art.id ? (
+                                    <>
+                                      <Check size={13} aria-hidden="true" /> Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy size={13} aria-hidden="true" /> Copy
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() =>
+                                    downloadArtifact(
+                                      art,
+                                      appMode !== 'simulate' && backendConnected,
+                                      getArtifactDownloadUrl
+                                    )
+                                  }
+                                >
+                                  <Download size={13} aria-hidden="true" /> Download
+                                </button>
+                              </div>
+                            </div>
+                            <pre className="code-block artifact-preview-box">{art.content}</pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2. Diagnostics: Transcript & Usage (collapsed by default) */}
+                  {diagnosticArtifacts.length > 0 && (
+                    <div>
+                      <div className="row-between" style={{ marginBottom: 10 }}>
+                        <span className="stat-label">
+                          Run Diagnostics — Transcript &amp; Usage ({diagnosticArtifacts.length})
+                        </span>
+                        <span className="muted">Collapsed by default for readability</span>
+                      </div>
+                      <div className="form-grid" style={{ gap: 10 }}>
+                        {diagnosticArtifacts.map((art) => {
+                          const isExpanded = !!expandedDiagnosticIds[art.id];
+                          const isTranscript = art.name.toLowerCase().includes('transcript');
+                          return (
+                            <div key={art.id} className="artifact-card artifact-card-diagnostic">
+                              <div className="row-between">
+                                <div className="row" style={{ gap: 8 }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    style={{ padding: '4px 6px' }}
+                                    aria-expanded={isExpanded}
+                                    onClick={() =>
+                                      setExpandedDiagnosticIds((prev) => ({
+                                        ...prev,
+                                        [art.id]: !prev[art.id],
+                                      }))
+                                    }
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronDown size={14} aria-hidden="true" />
+                                    ) : (
+                                      <ChevronRight size={14} aria-hidden="true" />
+                                    )}
+                                  </button>
+                                  <div>
+                                    <div className="row" style={{ gap: 8 }}>
+                                      <span className="badge badge-neutral">
+                                        <FileText size={11} aria-hidden="true" />
+                                        {isTranscript ? 'Transcript' : 'Usage Telemetry'}
+                                      </span>
+                                      <strong className="mono" style={{ fontSize: 13 }}>
+                                        {art.name}
+                                      </strong>
+                                    </div>
+                                    <div className="muted" style={{ marginTop: 2 }}>
+                                      {art.mimeType} · {formatBytes(art.sizeBytes)}
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="row">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() =>
+                                      setExpandedDiagnosticIds((prev) => ({
+                                        ...prev,
+                                        [art.id]: !prev[art.id],
+                                      }))
+                                    }
+                                  >
+                                    {isExpanded ? 'Hide Preview' : 'Preview'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() =>
+                                      downloadArtifact(
+                                        art,
+                                        appMode !== 'simulate' && backendConnected,
+                                        getArtifactDownloadUrl
+                                      )
+                                    }
+                                  >
+                                    <Download size={13} aria-hidden="true" /> Download
+                                  </button>
+                                </div>
+                              </div>
+                              {isExpanded && (
+                                <pre
+                                  className="code-block artifact-preview-box"
+                                  style={{ marginTop: 10 }}
+                                >
+                                  {art.content.length > 25_000
+                                    ? `${art.content.slice(0, 25_000)}\n\n… (Preview truncated at 25 KB of ${formatBytes(art.sizeBytes)} — click Download for full file)`
+                                    : art.content}
+                                </pre>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </>
+          )}
+
+          {activeTab === 'timeline' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="row-between">
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${timelineFilter === 'milestones' ? 'btn-primary' : ''}`}
+                    onClick={() => setTimelineFilter('milestones')}
+                  >
+                    Key Milestones ({milestoneEvents.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${timelineFilter === 'tools' ? 'btn-primary' : ''}`}
+                    onClick={() => setTimelineFilter('tools')}
+                  >
+                    Tool Calls ({toolEvents.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${timelineFilter === 'all' ? 'btn-primary' : ''}`}
+                    onClick={() => setTimelineFilter('all')}
+                  >
+                    All Events ({run.events.length})
+                  </button>
+                </div>
+
+                {timelineFilter === 'milestones' && toolEvents.length > 0 && (
+                  <span className="muted">
+                    {toolEvents.length} tool call{toolEvents.length === 1 ? '' : 's'} collapsed
+                  </span>
+                )}
+              </div>
+
+              <div className="scrollable-timeline scrollable-timeline-lg">
+                <div className="rail-timeline rail-timeline-compact">
+                  {visibleEvents.map((ev) => {
+                    const isExpanded = expandedEventId === ev.id;
+                    const isTerminal = ev.type === 'completed';
+                    return (
+                      <div key={ev.id} className="rail-item">
+                        <div className={`rail-dot ${isTerminal ? 'done' : ''}`}>{ev.sequence}</div>
+                        <div className="rail-card compact-rail-card">
+                          <div className="row-between">
+                            <div className="row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                              <span className="tool-chip">{ev.type}</span>
+                              <strong style={{ fontSize: 13, wordBreak: 'break-word' }}>
+                                {ev.summary}
+                              </strong>
+                            </div>
+                            <div className="row" style={{ flexShrink: 0 }}>
+                              <span className="mono muted">
+                                {new Date(ev.timestamp).toLocaleTimeString()}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ padding: '2px 6px', fontSize: 11.5 }}
+                                onClick={() => setExpandedEventId(isExpanded ? null : ev.id)}
+                              >
+                                {isExpanded ? 'Hide' : 'Payload'}
+                              </button>
+                            </div>
+                          </div>
+                          {isExpanded && (
+                            <pre className="code-block" style={{ marginTop: 8 }}>
+                              {JSON.stringify(ev.rawPayload, null, 2)}
+                            </pre>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'logs' && (
+            <pre className="terminal-box live-console-box" aria-label="Execution logs">
+              {run.logs.length > 0 ? run.logs.join('\n') : 'No console logs captured for this run.'}
+            </pre>
           )}
         </div>
       </div>
