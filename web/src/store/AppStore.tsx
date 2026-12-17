@@ -18,6 +18,9 @@ import type {
   NavScreen,
   RunEvent,
   RunRecord,
+  RunnerConnectionMode,
+  RunnerHostMetadata,
+  RunnerProfileMode,
   RuntimeConnectivity,
   RuntimeInstance,
   RuntimeType,
@@ -28,7 +31,7 @@ import type {
   WorkCenterTab,
 } from '../types/domain';
 
-const STORAGE_KEY = 'agent-team-mvp-state-v4';
+const STORAGE_KEY = 'agent-team-mvp-state-v5';
 const THEME_KEY = 'agent-team-mvp-theme';
 
 interface PersistedState {
@@ -91,6 +94,22 @@ export interface TestAgentResult {
   details: string[];
 }
 
+export interface RegisterLocalRunnerInput {
+  name: string;
+  connectionMode: RunnerConnectionMode;
+  localBffUrl?: string;
+  launcherCommand: string;
+  defaultWorkingDir: string;
+  artifactDir: string;
+  filesystemScope: string;
+  defaultModel: string;
+  profileMode: RunnerProfileMode;
+  maxConcurrentRuns: number;
+  runTimeoutMinutes: number;
+  labels: string[];
+  hostMetadata?: RunnerHostMetadata;
+}
+
 export interface NavigateOptions {
   runId?: string;
   workTab?: WorkCenterTab;
@@ -135,7 +154,7 @@ interface AppContextValue {
     scheduleId: string
   ) => { ok: true; run: RunRecord } | { ok: false; error: string };
   setRuntimeConnectivity: (runtimeId: string, connectivity: RuntimeConnectivity) => void;
-  registerLocalRunner: (name: string, endpoint: string) => RuntimeInstance;
+  registerLocalRunner: (input: RegisterLocalRunnerInput) => RuntimeInstance;
   rateRun: (runId: string, rating: number) => void;
   addCoachingNote: (agentId: string, category: CoachingNote['category'], text: string) => void;
   resetDemoData: () => void;
@@ -1005,18 +1024,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
-  const registerLocalRunner = (name: string, endpoint: string): RuntimeInstance => {
+  const registerLocalRunner = (input: RegisterLocalRunnerInput): RuntimeInstance => {
     const ts = new Date().toISOString();
+    const endpoint =
+      input.connectionMode === 'outbound_pairing'
+        ? 'Outbound pairing (WebSocket / SSE)'
+        : input.localBffUrl?.trim() || 'http://127.0.0.1:4173';
     const runner: RuntimeInstance = {
       id: uid('rt-local'),
-      name: name.trim(),
+      name: input.name.trim(),
       type: 'local_pc',
       engine: 'Copilot CLI wrapped by Agency',
       isMvpSupported: true,
       availabilityLabel: 'MVP Supported',
       connectivity: 'online',
-      endpoint: endpoint.trim() || 'local://agency-copilot-runner',
-      filesystemScope: 'Anywhere on local PC (subject to agent tool allowlist)',
+      endpoint,
+      connectionMode: input.connectionMode,
+      launcherCommand: input.launcherCommand.trim() || 'agency copilot',
+      defaultWorkingDir: input.defaultWorkingDir.trim() || 'D:\\Workspace\\Code',
+      artifactDir: input.artifactDir.trim() || '%LOCALAPPDATA%\\AgentTeam\\artifacts',
+      defaultModel: input.defaultModel.trim() || 'Copilot CLI default',
+      profileMode: input.profileMode,
+      maxConcurrentRuns: Math.max(1, Math.min(8, Math.round(input.maxConcurrentRuns))),
+      runTimeoutMinutes: Math.max(1, Math.round(input.runTimeoutMinutes)),
+      labels: input.labels.map((l) => l.trim()).filter(Boolean),
+      hostMetadata: input.hostMetadata,
+      filesystemScope:
+        input.filesystemScope.trim() || 'Anywhere on local PC (subject to agent tool allowlist)',
       capabilities: [
         'Real task execution',
         'Event streaming',
@@ -1035,7 +1069,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'runtime.registered',
         'runtime',
         runner.id,
-        `Registered Local PC runner "${runner.name}"`
+        `Registered Local PC runner "${runner.name}" (${runner.connectionMode}, ${runner.launcherCommand})`
       ),
     }));
     return runner;

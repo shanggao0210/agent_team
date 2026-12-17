@@ -83,6 +83,18 @@ export interface AgentDefinition {
   updatedAt: string;
 }
 
+export type RunnerConnectionMode = 'outbound_pairing' | 'local_bff';
+
+export type RunnerProfileMode = 'inherit_local' | 'isolated';
+
+export interface RunnerHostMetadata {
+  hostname: string;
+  os: string;
+  agencyVersion: string;
+  copilotCliVersion: string;
+  authStatus: 'authenticated' | 'unauthenticated';
+}
+
 export interface RuntimeInstance {
   id: string;
   name: string;
@@ -92,6 +104,16 @@ export interface RuntimeInstance {
   availabilityLabel: string;
   connectivity: RuntimeConnectivity;
   endpoint: string;
+  connectionMode?: RunnerConnectionMode;
+  launcherCommand?: string;
+  defaultWorkingDir?: string;
+  artifactDir?: string;
+  defaultModel?: string;
+  profileMode?: RunnerProfileMode;
+  maxConcurrentRuns?: number;
+  runTimeoutMinutes?: number;
+  labels?: string[];
+  hostMetadata?: RunnerHostMetadata;
   filesystemScope: string;
   capabilities: string[];
   unsupportedCapabilities: string[];

@@ -84,18 +84,65 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                   <ConnectivityBadge connectivity={rt.connectivity} />
                 </div>
 
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  <div>
-                    <strong>Endpoint:</strong> <span className="mono">{rt.endpoint}</span>
+                <div className="runner-spec-grid">
+                  <div className="runner-spec-cell">
+                    <span className="roster-config-key">Connection</span>
+                    <div className="roster-config-val">
+                      {rt.connectionMode === 'local_bff' ? (
+                        <span className="mono">{rt.endpoint}</span>
+                      ) : (
+                        rt.endpoint
+                      )}
+                    </div>
+                    <div className="muted">
+                      Heartbeat:{' '}
+                      {rt.lastHeartbeatAt
+                        ? new Date(rt.lastHeartbeatAt).toLocaleTimeString()
+                        : 'Never'}
+                    </div>
                   </div>
-                  <div style={{ marginTop: 4 }}>
-                    <strong>Filesystem scope:</strong> {rt.filesystemScope}
+
+                  <div className="runner-spec-cell">
+                    <span className="roster-config-key">CLI &amp; Model</span>
+                    <div className="roster-config-val mono">
+                      {rt.launcherCommand ?? 'agency copilot'}
+                    </div>
+                    <div className="muted">
+                      {rt.defaultModel ?? 'Copilot CLI default'} ·{' '}
+                      {rt.profileMode === 'isolated' ? 'Isolated' : 'Local MCPs'}
+                    </div>
                   </div>
-                  <div style={{ marginTop: 4 }}>
-                    <strong>Last heartbeat:</strong>{' '}
-                    {rt.lastHeartbeatAt ? new Date(rt.lastHeartbeatAt).toLocaleTimeString() : 'Never'}
+
+                  <div className="runner-spec-cell">
+                    <span className="roster-config-key">Workspace &amp; Scope</span>
+                    <div className="roster-config-val mono" style={{ wordBreak: 'break-all' }}>
+                      {rt.defaultWorkingDir ?? 'D:\\Workspace\\Code'}
+                    </div>
+                    <div className="muted">{rt.filesystemScope}</div>
+                  </div>
+
+                  <div className="runner-spec-cell">
+                    <span className="roster-config-key">Guardrails &amp; Host</span>
+                    <div className="roster-config-val">
+                      Max {rt.maxConcurrentRuns ?? 2} concurrent · {rt.runTimeoutMinutes ?? 30}m
+                    </div>
+                    <div className="muted">
+                      {rt.hostMetadata
+                        ? `${rt.hostMetadata.hostname} · Agency v${rt.hostMetadata.agencyVersion} · Copilot v${rt.hostMetadata.copilotCliVersion}`
+                        : 'Host telemetry pending'}
+                    </div>
                   </div>
                 </div>
+
+                {rt.labels && rt.labels.length > 0 && (
+                  <div className="chip-list">
+                    {rt.labels.map((lbl) => (
+                      <span key={lbl} className="tool-chip">
+                        #{lbl}
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 <div className="desk-bubble">
                   <div className="desk-bubble-label">
