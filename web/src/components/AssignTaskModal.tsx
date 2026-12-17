@@ -35,13 +35,13 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
 
   const selectedRuntime = compatibleRuntimes.find((r) => r.id === runtimeId);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!objective.trim()) {
       setError(`Tell ${agent.name} what you'd like them to work on.`);
       return;
     }
-    const res = startTask({
+    const res = await startTask({
       objective,
       inputs,
       agentId: agent.id,

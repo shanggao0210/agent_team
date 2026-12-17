@@ -358,9 +358,9 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     });
   };
 
-  const handleRegister = () => {
+  const handleRegister = async () => {
     if (!trimmedName) return;
-    const created = registerLocalRunner({
+    const created = await registerLocalRunner({
       name: trimmedName,
       connectionMode,
       localBffUrl: connectionMode === 'local_bff' ? trimmedBffUrl : undefined,

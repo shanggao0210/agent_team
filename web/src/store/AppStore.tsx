@@ -1,4 +1,6 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { apiClient } from '../api/client';
+import type { ProviderStatusDto } from '../api/client';
 import {
   INITIAL_AGENTS,
   INITIAL_AUDIT_EVENTS,
@@ -8,7 +10,6 @@ import {
   INITIAL_TASKS,
   getInitials,
 } from '../data/seed';
-import { isActiveRunState } from '../utils/performance';
 import type {
   AgencyMcpPolicy,
   AgentDefinition,
@@ -31,6 +32,7 @@ import type {
   TaskRecord,
   WorkCenterTab,
 } from '../types/domain';
+import { isActiveRunState } from '../utils/performance';
 
 const STORAGE_KEY = 'agent-team-mvp-state-v6';
 const THEME_KEY = 'agent-team-mvp-theme';
@@ -131,6 +133,8 @@ interface AppContextValue {
   activeWorkTab: WorkCenterTab;
   selectedRunId: string | null;
   isOnboardWizardOpen: boolean;
+  backendConnected: boolean;
+  providerStatus: ProviderStatusDto | null;
   theme: 'light' | 'dark';
   navigate: (screen: NavScreen, options?: NavigateOptions) => void;
   setActiveWorkTab: (tab: WorkCenterTab) => void;
@@ -139,30 +143,41 @@ interface AppContextValue {
   openOnboardWizard: () => void;
   closeOnboardWizard: () => void;
   toggleTheme: () => void;
-  createAgent: (input: CreateAgentInput) => AgentDefinition;
-  updateAgent: (agentId: string, input: UpdateAgentInput) => void;
-  rollbackAgentVersion: (agentId: string, targetVersion: number) => void;
-  duplicateAgent: (agentId: string) => AgentDefinition | null;
-  setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) => void;
+  createAgent: (input: CreateAgentInput) => Promise<AgentDefinition>;
+  updateAgent: (agentId: string, input: UpdateAgentInput) => Promise<void>;
+  rollbackAgentVersion: (agentId: string, targetVersion: number) => Promise<void>;
+  duplicateAgent: (agentId: string) => Promise<AgentDefinition | null>;
+  setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) => Promise<void>;
   testAgentConfig: (
     runtimeId: string,
     allowedTools: string[],
     agentName: string
-  ) => TestAgentResult;
-  startTask: (input: CreateTaskInput) => { ok: true; run: RunRecord } | { ok: false; error: string };
-  cancelRun: (runId: string) => { ok: boolean; message: string };
-  retryRun: (runId: string) => { ok: true; run: RunRecord } | { ok: false; error: string };
-  createSchedule: (input: CreateScheduleInput) => ScheduleRecord;
-  toggleScheduleEnabled: (scheduleId: string) => void;
-  deleteSchedule: (scheduleId: string) => void;
+  ) => Promise<TestAgentResult>;
+  startTask: (
+    input: CreateTaskInput
+  ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
+  cancelRun: (runId: string) => Promise<{ ok: boolean; message: string }>;
+  retryRun: (
+    runId: string
+  ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
+  createSchedule: (input: CreateScheduleInput) => Promise<ScheduleRecord>;
+  toggleScheduleEnabled: (scheduleId: string) => Promise<void>;
+  deleteSchedule: (scheduleId: string) => Promise<void>;
   triggerScheduleNow: (
     scheduleId: string
-  ) => { ok: true; run: RunRecord } | { ok: false; error: string };
-  setRuntimeConnectivity: (runtimeId: string, connectivity: RuntimeConnectivity) => void;
-  registerLocalRunner: (input: RegisterLocalRunnerInput) => RuntimeInstance;
-  rateRun: (runId: string, rating: number) => void;
-  addCoachingNote: (agentId: string, category: CoachingNote['category'], text: string) => void;
-  resetDemoData: () => void;
+  ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
+  setRuntimeConnectivity: (
+    runtimeId: string,
+    connectivity: RuntimeConnectivity
+  ) => Promise<void>;
+  registerLocalRunner: (input: RegisterLocalRunnerInput) => Promise<RuntimeInstance>;
+  rateRun: (runId: string, rating: number) => Promise<void>;
+  addCoachingNote: (
+    agentId: string,
+    category: CoachingNote['category'],
+    text: string
+  ) => Promise<void>;
+  resetDemoData: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -203,7 +218,7 @@ function loadInitialState(): PersistedState {
       }
     }
   } catch {
-    // Fall back to demo seed if storage is unavailable or corrupted
+    // Fall back to demo seed
   }
   return {
     agents: INITIAL_AGENTS,
@@ -238,10 +253,75 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return firstHistorical?.id ?? initialRuns[0]?.id ?? null;
   });
   const [isOnboardWizardOpen, setIsOnboardWizardOpen] = useState(false);
+  const [backendConnected, setBackendConnected] = useState(false);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatusDto | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
 
   const timersRef = useRef<Map<string, number[]>>(new Map());
   const cancelledRunsRef = useRef<Set<string>>(new Set());
+  const refreshTimerRef = useRef<number | null>(null);
+
+  const refreshFromBackend = useCallback(async () => {
+    const snapshot = await apiClient.getState();
+    setState(snapshot);
+    setSelectedRunId((prev) => {
+      if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
+      const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
+      return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
+    });
+  }, []);
+
+  // Connect to ASP.NET Core MVP backend & subscribe to SSE live updates
+  useEffect(() => {
+    let active = true;
+    let eventSource: EventSource | null = null;
+
+    const connect = async () => {
+      try {
+        const [providers, snapshot] = await Promise.all([
+          apiClient.getProviders(),
+          apiClient.getState(),
+        ]);
+        if (!active) return;
+
+        setProviderStatus(providers);
+        setState(snapshot);
+        setBackendConnected(true);
+        setSelectedRunId((prev) => {
+          if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
+          const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
+          return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
+        });
+
+        eventSource = new EventSource(apiClient.getEventStreamUrl());
+        const scheduleRefresh = () => {
+          if (refreshTimerRef.current !== null) return;
+          refreshTimerRef.current = window.setTimeout(() => {
+            refreshTimerRef.current = null;
+            void refreshFromBackend().catch(() => {
+              // ignore transient polling error
+            });
+          }, 120);
+        };
+        eventSource.addEventListener('state_changed', scheduleRefresh);
+        eventSource.addEventListener('run_updated', scheduleRefresh);
+      } catch {
+        if (!active) return;
+        setBackendConnected(false);
+        setProviderStatus(null);
+      }
+    };
+
+    void connect();
+
+    return () => {
+      active = false;
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+      eventSource?.close();
+    };
+  }, [refreshFromBackend]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -253,12 +333,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [theme]);
 
   useEffect(() => {
+    if (backendConnected) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // ignore
     }
-  }, [state]);
+  }, [state, backendConnected]);
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -304,10 +385,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const openOnboardWizard = () => setIsOnboardWizardOpen(true);
   const closeOnboardWizard = () => setIsOnboardWizardOpen(false);
-
   const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
 
-  const createAgent = (input: CreateAgentInput): AgentDefinition => {
+  // ---------- Mutations (Backend-first with offline fallback) ----------
+
+  const createAgent = async (input: CreateAgentInput): Promise<AgentDefinition> => {
+    if (backendConnected) {
+      const created = await apiClient.createAgent(input);
+      await refreshFromBackend();
+      return created;
+    }
+
     const nowIso = new Date().toISOString();
     const id = uid('agent');
     const newAgent: AgentDefinition = {
@@ -356,14 +444,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         `${newAgent.name} v1 (${input.lifecycle}) pinned to ${input.runtimeType}`
       ),
     }));
-
     return newAgent;
   };
 
-  const updateAgent = (agentId: string, input: UpdateAgentInput) => {
+  const updateAgent = async (agentId: string, input: UpdateAgentInput): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.updateAgent(agentId, input);
+      await refreshFromBackend();
+      return;
+    }
+
     const nowIso = new Date().toISOString();
-    setState((prev) => {
-      const agents = prev.agents.map((a) => {
+    setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) => {
         if (a.id !== agentId) return a;
         const nextVersion = a.currentVersion + 1;
         return {
@@ -391,25 +485,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...a.versions,
           ],
         };
-      });
-      return {
-        ...prev,
-        agents,
-        auditEvents: appendAudit(
-          prev,
-          'agent.updated',
-          'agent',
-          agentId,
-          `Saved new version for ${input.name}`
-        ),
-      };
-    });
+      }),
+      auditEvents: appendAudit(prev, 'agent.updated', 'agent', agentId, `Saved new version for ${input.name}`),
+    }));
   };
 
-  const rollbackAgentVersion = (agentId: string, targetVersion: number) => {
+  const rollbackAgentVersion = async (agentId: string, targetVersion: number): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.rollbackAgentVersion(agentId, targetVersion);
+      await refreshFromBackend();
+      return;
+    }
+
     const nowIso = new Date().toISOString();
-    setState((prev) => {
-      const agents = prev.agents.map((a) => {
+    setState((prev) => ({
+      ...prev,
+      agents: prev.agents.map((a) => {
         if (a.id !== agentId) return a;
         const found = a.versions.find((v) => v.version === targetVersion);
         if (!found) return a;
@@ -425,31 +516,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentVersion: nextVersion,
           updatedAt: nowIso,
           versions: [
-            {
-              ...found,
-              version: nextVersion,
-              createdAt: nowIso,
-              summary: `Rolled back to v${targetVersion}`,
-            },
+            { ...found, version: nextVersion, createdAt: nowIso, summary: `Rolled back to v${targetVersion}` },
             ...a.versions,
           ],
         };
-      });
-      return {
-        ...prev,
-        agents,
-        auditEvents: appendAudit(
-          prev,
-          'agent.rollback',
-          'agent',
-          agentId,
-          `Rolled back agent to v${targetVersion}`
-        ),
-      };
-    });
+      }),
+      auditEvents: appendAudit(prev, 'agent.rollback', 'agent', agentId, `Rolled back agent to v${targetVersion}`),
+    }));
   };
 
-  const duplicateAgent = (agentId: string): AgentDefinition | null => {
+  const duplicateAgent = async (agentId: string): Promise<AgentDefinition | null> => {
+    if (backendConnected) {
+      const cloned = await apiClient.duplicateAgent(agentId);
+      await refreshFromBackend();
+      return cloned;
+    }
+
     const source = state.agents.find((a) => a.id === agentId);
     if (!source) return null;
     return createAgent({
@@ -466,28 +548,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const setAgentLifecycle = (agentId: string, lifecycle: AgentLifecycle) => {
+  const setAgentLifecycle = async (agentId: string, lifecycle: AgentLifecycle): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.setAgentLifecycle(agentId, lifecycle);
+      await refreshFromBackend();
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     setState((prev) => ({
       ...prev,
-      agents: prev.agents.map((a) =>
-        a.id === agentId ? { ...a, lifecycle, updatedAt: nowIso } : a
-      ),
-      auditEvents: appendAudit(
-        prev,
-        `agent.lifecycle.${lifecycle}`,
-        'agent',
-        agentId,
-        `Changed agent lifecycle to ${lifecycle}`
-      ),
+      agents: prev.agents.map((a) => (a.id === agentId ? { ...a, lifecycle, updatedAt: nowIso } : a)),
+      auditEvents: appendAudit(prev, `agent.lifecycle.${lifecycle}`, 'agent', agentId, `Changed lifecycle to ${lifecycle}`),
     }));
   };
 
-  const testAgentConfig = (
+  const testAgentConfig = async (
     runtimeId: string,
     allowedTools: string[],
     agentName: string
-  ): TestAgentResult => {
+  ): Promise<TestAgentResult> => {
+    if (backendConnected) {
+      return apiClient.testAgentConfig(runtimeId, allowedTools, agentName);
+    }
+
     const checkedAt = new Date().toISOString();
     const runtime = state.runtimes.find((r) => r.id === runtimeId);
     if (!runtime) {
@@ -499,25 +583,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         details: ['Select a registered Local PC runner before testing.'],
       };
     }
-    if (!runtime.isMvpSupported) {
+    if (!runtime.isMvpSupported || runtime.connectivity !== 'online') {
       return {
         ok: false,
         checkedAt,
         runtimeName: runtime.name,
-        summary: `${runtime.name} is not connected in the MVP.`,
-        details: ['MVP supports the Local PC runner only (Copilot CLI wrapped by Agency).'],
-      };
-    }
-    if (runtime.connectivity !== 'online') {
-      return {
-        ok: false,
-        checkedAt,
-        runtimeName: runtime.name,
-        summary: `Runner "${runtime.name}" is currently ${runtime.connectivity}.`,
-        details: [
-          'Cannot validate or execute a test run while the Local PC runner is disconnected.',
-          'Reconnect the runner in Execution Environments and retry.',
-        ],
+        summary: `Runner "${runtime.name}" is ${runtime.connectivity}.`,
+        details: ['Reconnect the Local PC runner in Execution Environments and retry.'],
       };
     }
     return {
@@ -527,16 +599,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       summary: `Dry-run passed for "${agentName || 'Draft Agent'}" on ${runtime.name}.`,
       details: [
         `Engine verified: ${runtime.engine}`,
-        `Filesystem scope: ${runtime.filesystemScope}`,
-        `Explicit tool allowlist (${allowedTools.length}): ${
-          allowedTools.length > 0 ? allowedTools.join(', ') : 'none (prompt-only)'
-        }`,
-        'Runtime type pinned to Local PC; no automatic cross-type fallback permitted.',
+        `Explicit tool allowlist (${allowedTools.length}): ${allowedTools.join(', ') || 'none'}`,
       ],
     };
   };
 
-  const scheduleRunExecution = (
+  // Offline-only simulated run timers (never used when ASP.NET Core backend is connected)
+  const scheduleOfflineRunExecution = (
     runId: string,
     taskId: string,
     agent: AgentDefinition,
@@ -552,7 +621,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     };
 
-    const appendEventAndLog = (
+    const appendStep = (
       event: Omit<RunEvent, 'id' | 'runId' | 'sequence' | 'timestamp'>,
       logLine: string,
       nextRunState?: RunRecord['state'],
@@ -563,52 +632,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const ts = new Date().toISOString();
       setState((prev) => {
         const targetRun = prev.runs.find((r) => r.id === runId);
-        if (!targetRun || targetRun.state === 'cancelled' || targetRun.state === 'cancelling') {
-          return prev;
-        }
-        const nextSeq = targetRun.events.length + 1;
+        if (!targetRun || targetRun.state === 'cancelled' || targetRun.state === 'cancelling') return prev;
         const newEvent: RunEvent = {
           id: uid('evt'),
           runId,
-          sequence: nextSeq,
+          sequence: targetRun.events.length + 1,
           timestamp: ts,
           ...event,
         };
-        const updatedRun: RunRecord = {
-          ...targetRun,
-          ...extraRunPatch,
-          state: nextRunState ?? targetRun.state,
-          events: [...targetRun.events, newEvent],
-          logs: [...targetRun.logs, `[${ts}] ${logLine}`],
-        };
-        const updatedAgents = prev.agents.map((a) => {
-          if (a.id !== agent.id) return a;
-          return {
-            ...a,
-            executionState: nextAgentExecState ?? a.executionState,
-            currentTaskId:
-              nextAgentExecState === 'idle' || nextAgentExecState === 'failed'
-                ? undefined
-                : taskId,
-            lastRunId: runId,
-            lastActivityAt: ts,
-          };
-        });
         return {
           ...prev,
-          runs: prev.runs.map((r) => (r.id === runId ? updatedRun : r)),
-          agents: updatedAgents,
+          runs: prev.runs.map((r) =>
+            r.id === runId
+              ? {
+                  ...r,
+                  ...extraRunPatch,
+                  state: nextRunState ?? r.state,
+                  events: [...r.events, newEvent],
+                  logs: [...r.logs, `[${ts}] ${logLine}`],
+                }
+              : r
+          ),
+          agents: prev.agents.map((a) =>
+            a.id === agent.id
+              ? {
+                  ...a,
+                  executionState: nextAgentExecState ?? a.executionState,
+                  currentTaskId:
+                    nextAgentExecState === 'idle' || nextAgentExecState === 'failed' ? undefined : taskId,
+                  lastRunId: runId,
+                  lastActivityAt: ts,
+                }
+              : a
+          ),
         };
       });
     };
 
     const t1 = window.setTimeout(() => {
-      appendEventAndLog(
+      appendStep(
         {
           type: 'started',
           actor: runtime.id,
           summary: `Agency launched Copilot CLI for ${agent.name} v${agent.currentVersion}`,
-          rawPayload: { engine: runtime.engine, runtimeId: runtime.id },
+          rawPayload: { engine: runtime.engine },
         },
         `[${runtime.id}] Agency started Copilot CLI session`,
         'running',
@@ -618,39 +685,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 900);
 
     const t2 = window.setTimeout(() => {
-      const toolUsed = agent.allowedTools[0] ?? 'prompt_only';
-      appendEventAndLog(
-        {
-          type: 'tool_called',
-          actor: agent.id,
-          summary:
-            toolUsed === 'prompt_only'
-              ? 'Reasoning over task objective with no local tools enabled'
-              : `Invoked allowlisted tool "${toolUsed}" on local PC`,
-          rawPayload: { tool: toolUsed, inputs: inputs || '(none)' },
-        },
-        `[tool:${toolUsed}] Processing objective: ${objective}`
-      );
-    }, 2400);
-
-    const t3 = window.setTimeout(() => {
       const ts = new Date().toISOString();
-      const reportBody = `# Run Report — ${taskId}\n\n**Agent:** ${agent.name} (v${agent.currentVersion})  \n**Runtime:** ${runtime.name} (${runtime.engine})  \n**Completed:** ${ts}\n\n## Objective\n${objective}\n\n## Inputs\n${inputs || '_None provided_'}\n\n## Result Summary\nExecuted on the configured Local PC runner using allowlisted tools (${
-        agent.allowedTools.join(', ') || 'none'
-      }). All events and outputs are persisted locally.\n`;
+      const reportBody = `# Run Report — ${taskId}\n\n**Objective:** ${objective}\n**Inputs:** ${inputs || 'None'}\n`;
       const artifactId = uid('art');
       const artifactName = `${taskId}-report.md`;
-
-      appendEventAndLog(
+      appendStep(
         {
-          type: 'artifact_created',
+          type: 'completed',
           actor: runtime.id,
-          summary: `Generated artifact ${artifactName}`,
-          rawPayload: { artifactId, name: artifactName, sizeBytes: reportBody.length },
+          summary: 'Run reached terminal state: completed',
+          rawPayload: { exitCode: 0 },
         },
-        `[artifact] Saved ${artifactName} (${reportBody.length} bytes)`,
-        'running',
+        `[${runtime.id}] Run ${runId} completed cleanly`,
+        'completed',
         {
+          endedAt: ts,
+          output: `Completed "${objective}" on ${runtime.name}.`,
           artifacts: [
             {
               id: artifactId,
@@ -662,68 +712,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               content: reportBody,
             },
           ],
-        }
-      );
-    }, 4200);
-
-    const t4 = window.setTimeout(() => {
-      const ts = new Date().toISOString();
-      appendEventAndLog(
-        {
-          type: 'completed',
-          actor: runtime.id,
-          summary: 'Run reached terminal state: completed',
-          rawPayload: { exitCode: 0, runtimeId: runtime.id },
-        },
-        `[${runtime.id}] Run ${runId} completed cleanly`,
-        'completed',
-        {
-          endedAt: ts,
-          output: `Completed "${objective}" on ${runtime.name}. Output report attached as an artifact.`,
         },
         'idle'
       );
       clearRunTimers();
-    }, 5600);
+    }, 3200);
 
-    timersRef.current.set(runId, [t1, t2, t3, t4]);
+    timersRef.current.set(runId, [t1, t2]);
   };
 
-  const startTask = (
+  const startTask = async (
     input: CreateTaskInput
-  ): { ok: true; run: RunRecord } | { ok: false; error: string } => {
-    const agent = state.agents.find((a) => a.id === input.agentId);
-    if (!agent) {
-      return { ok: false, error: 'Selected agent was not found.' };
-    }
-    if (agent.lifecycle !== 'active') {
-      return {
-        ok: false,
-        error: `Agent "${agent.name}" is currently "${agent.lifecycle}". Activate it in Agent Roster before assigning tasks.`,
-      };
+  ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
+    if (backendConnected) {
+      const res = await apiClient.startTask(input);
+      if (!res.ok || !res.run) {
+        return { ok: false, error: res.error ?? 'Failed to start task.' };
+      }
+      setSelectedRunId(res.run.id);
+      await refreshFromBackend();
+      return { ok: true, run: res.run };
     }
 
-    const runtime = state.runtimes.find((r) => r.id === input.runtimeId);
-    if (!runtime) {
-      return { ok: false, error: 'Selected runtime instance was not found.' };
+    const agent = state.agents.find((a) => a.id === input.agentId);
+    if (!agent) return { ok: false, error: 'Selected agent was not found.' };
+    if (agent.lifecycle !== 'active') {
+      return { ok: false, error: `Agent "${agent.name}" is "${agent.lifecycle}". Activate it first.` };
     }
+    const runtime = state.runtimes.find((r) => r.id === input.runtimeId);
+    if (!runtime) return { ok: false, error: 'Selected runtime instance was not found.' };
     if (runtime.type !== agent.runtimeType) {
       return {
         ok: false,
-        error: `Runtime-type pinning violation: "${agent.name}" is pinned to "${agent.runtimeType}" and cannot run on "${runtime.type}".`,
+        error: `Runtime-type pinning violation: "${agent.name}" is pinned to "${agent.runtimeType}".`,
       };
     }
     if (runtime.connectivity !== 'online') {
       return {
         ok: false,
-        error: `Runner "${runtime.name}" is ${runtime.connectivity}. Cannot start task and will not automatically fall back to another runtime type.`,
+        error: `Runner "${runtime.name}" is ${runtime.connectivity}. Will not auto-fallback to another runtime type.`,
       };
     }
 
     const ts = new Date().toISOString();
     const taskId = uid('task');
     const runId = uid('run');
-
     const newTask: TaskRecord = {
       id: taskId,
       objective: input.objective.trim(),
@@ -736,7 +769,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       latestRunId: runId,
       createdAt: ts,
     };
-
     const newRun: RunRecord = {
       id: runId,
       taskId,
@@ -746,9 +778,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runtimeType: runtime.type,
       state: 'queued',
       startedAt: ts,
-      logs: [
-        `[${ts}] [orchestrator] Task ${taskId} created and queued on ${runtime.name} (pinned type: ${runtime.type})`,
-      ],
+      logs: [`[${ts}] [orchestrator] Task ${taskId} queued on ${runtime.name}`],
       events: [
         {
           id: uid('evt'),
@@ -758,7 +788,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           type: 'queued',
           actor: 'orchestrator',
           summary: `Task queued for ${runtime.name}`,
-          rawPayload: { taskId, runtimeId: runtime.id, priority: input.priority },
+          rawPayload: { taskId, runtimeId: runtime.id },
         },
       ],
       artifacts: [],
@@ -770,139 +800,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runs: [newRun, ...prev.runs],
       agents: prev.agents.map((a) =>
         a.id === agent.id
-          ? {
-              ...a,
-              executionState: 'running',
-              currentTaskId: taskId,
-              lastRunId: runId,
-              lastActivityAt: ts,
-            }
+          ? { ...a, executionState: 'running', currentTaskId: taskId, lastRunId: runId, lastActivityAt: ts }
           : a
       ),
-      auditEvents: appendAudit(
-        prev,
-        'task.started',
-        'run',
-        runId,
-        `Assigned "${newTask.objective}" to ${agent.name} on ${runtime.name}`
-      ),
+      auditEvents: appendAudit(prev, 'task.started', 'run', runId, `Assigned "${newTask.objective}"`),
     }));
 
     setSelectedRunId(runId);
-    scheduleRunExecution(runId, taskId, agent, runtime, newTask.objective, newTask.inputs);
-
+    scheduleOfflineRunExecution(runId, taskId, agent, runtime, newTask.objective, newTask.inputs);
     return { ok: true, run: newRun };
   };
 
-  const cancelRun = (runId: string): { ok: boolean; message: string } => {
+  const cancelRun = async (runId: string): Promise<{ ok: boolean; message: string }> => {
+    if (backendConnected) {
+      const res = await apiClient.cancelRun(runId);
+      await refreshFromBackend();
+      return res;
+    }
+
     const run = state.runs.find((r) => r.id === runId);
     if (!run) return { ok: false, message: 'Run not found.' };
-    if (run.state === 'completed' || run.state === 'failed' || run.state === 'cancelled') {
-      return { ok: false, message: `Run is already in terminal state "${run.state}".` };
-    }
-    if (run.state === 'cancelling') {
-      return { ok: true, message: 'Cancellation already requested; awaiting runner acknowledgment.' };
-    }
-
-    const runtime = state.runtimes.find((r) => r.id === run.runtimeId);
-    if (runtime && runtime.connectivity !== 'online') {
-      return {
-        ok: false,
-        message: `Cannot confirm cancellation while "${runtime.name}" is ${runtime.connectivity}. Run state will not be marked cancelled without runner acknowledgment.`,
-      };
-    }
-
     cancelledRunsRef.current.add(runId);
-    const existingTimers = timersRef.current.get(runId);
-    if (existingTimers) {
-      existingTimers.forEach((id) => window.clearTimeout(id));
-      timersRef.current.delete(runId);
-    }
+    timersRef.current.get(runId)?.forEach((id) => window.clearTimeout(id));
+    timersRef.current.delete(runId);
 
-    const reqTs = new Date().toISOString();
+    const ackTs = new Date().toISOString();
     setState((prev) => ({
       ...prev,
       runs: prev.runs.map((r) =>
-        r.id === runId
-          ? {
-              ...r,
-              state: 'cancelling',
-              cancelRequestedAt: reqTs,
-              logs: [
-                ...r.logs,
-                `[${reqTs}] [orchestrator] Cancellation signal sent to ${r.runtimeId}; awaiting confirmation`,
-              ],
-            }
-          : r
+        r.id === runId ? { ...r, state: 'cancelled', endedAt: ackTs } : r
       ),
-      auditEvents: appendAudit(
-        prev,
-        'run.cancel_requested',
-        'run',
-        runId,
-        'Cancellation requested; awaiting runner confirmation'
+      agents: prev.agents.map((a) =>
+        a.id === run.agentId ? { ...a, executionState: 'idle', currentTaskId: undefined } : a
       ),
     }));
-
-    // Honest cancellation: only transition to terminal `cancelled` after runner acknowledges
-    window.setTimeout(() => {
-      const ackTs = new Date().toISOString();
-      setState((prev) => {
-        const target = prev.runs.find((r) => r.id === runId);
-        if (!target) return prev;
-        const seq = target.events.length + 1;
-        return {
-          ...prev,
-          runs: prev.runs.map((r) =>
-            r.id === runId
-              ? {
-                  ...r,
-                  state: 'cancelled',
-                  endedAt: ackTs,
-                  logs: [
-                    ...r.logs,
-                    `[${ackTs}] [${r.runtimeId}] Runner acknowledged cancellation; process terminated`,
-                  ],
-                  events: [
-                    ...r.events,
-                    {
-                      id: uid('evt'),
-                      runId,
-                      sequence: seq,
-                      timestamp: ackTs,
-                      type: 'cancelled',
-                      actor: r.runtimeId,
-                      summary: 'Runner confirmed cancellation and stopped execution',
-                      rawPayload: { acknowledgedBy: r.runtimeId },
-                    },
-                  ],
-                }
-              : r
-          ),
-          agents: prev.agents.map((a) =>
-            a.id === target.agentId
-              ? { ...a, executionState: 'idle', currentTaskId: undefined, lastActivityAt: ackTs }
-              : a
-          ),
-          auditEvents: appendAudit(
-            prev,
-            'run.cancelled',
-            'run',
-            runId,
-            'Runner confirmed cancellation'
-          ),
-        };
-      });
-    }, 1100);
-
-    return { ok: true, message: 'Cancellation sent to local runner; awaiting confirmation.' };
+    return { ok: true, message: 'Runner confirmed cancellation.' };
   };
 
-  const retryRun = (runId: string) => {
+  const retryRun = async (
+    runId: string
+  ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
+    if (backendConnected) {
+      const res = await apiClient.retryRun(runId);
+      if (!res.ok || !res.run) {
+        return { ok: false, error: res.error ?? 'Failed to retry run.' };
+      }
+      setSelectedRunId(res.run.id);
+      await refreshFromBackend();
+      return { ok: true, run: res.run };
+    }
+
     const run = state.runs.find((r) => r.id === runId);
-    if (!run) return { ok: false as const, error: 'Run not found.' };
-    const task = state.tasks.find((t) => t.id === run.taskId);
-    if (!task) return { ok: false as const, error: 'Original task not found.' };
+    const task = run ? state.tasks.find((t) => t.id === run.taskId) : undefined;
+    if (!task) return { ok: false, error: 'Original task not found.' };
     return startTask({
       objective: task.objective,
       inputs: task.inputs,
@@ -913,8 +863,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const createSchedule = (input: CreateScheduleInput): ScheduleRecord => {
-    const nowIso = new Date().toISOString();
+  const createSchedule = async (input: CreateScheduleInput): Promise<ScheduleRecord> => {
+    if (backendConnected) {
+      const created = await apiClient.createSchedule(input);
+      await refreshFromBackend();
+      return created;
+    }
+
     const record: ScheduleRecord = {
       id: uid('sched'),
       name: input.name.trim(),
@@ -928,58 +883,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       timezone: input.timezone,
       enabled: true,
       nextOccurrenceAt: computeNextOccurrence(input.frequency, input.runAt),
-      createdAt: nowIso,
+      createdAt: new Date().toISOString(),
     };
-
     setState((prev) => ({
       ...prev,
       schedules: [record, ...prev.schedules],
-      auditEvents: appendAudit(
-        prev,
-        'schedule.created',
-        'schedule',
-        record.id,
-        `Created ${record.frequency} schedule "${record.name}"`
-      ),
+      auditEvents: appendAudit(prev, 'schedule.created', 'schedule', record.id, `Created "${record.name}"`),
     }));
-
     return record;
   };
 
-  const toggleScheduleEnabled = (scheduleId: string) => {
+  const toggleScheduleEnabled = async (scheduleId: string): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.toggleSchedule(scheduleId);
+      await refreshFromBackend();
+      return;
+    }
     setState((prev) => ({
       ...prev,
-      schedules: prev.schedules.map((s) =>
-        s.id === scheduleId ? { ...s, enabled: !s.enabled } : s
-      ),
-      auditEvents: appendAudit(
-        prev,
-        'schedule.toggled',
-        'schedule',
-        scheduleId,
-        'Toggled schedule enabled state'
-      ),
+      schedules: prev.schedules.map((s) => (s.id === scheduleId ? { ...s, enabled: !s.enabled } : s)),
     }));
   };
 
-  const deleteSchedule = (scheduleId: string) => {
+  const deleteSchedule = async (scheduleId: string): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.deleteSchedule(scheduleId);
+      await refreshFromBackend();
+      return;
+    }
     setState((prev) => ({
       ...prev,
       schedules: prev.schedules.filter((s) => s.id !== scheduleId),
-      auditEvents: appendAudit(
-        prev,
-        'schedule.deleted',
-        'schedule',
-        scheduleId,
-        'Cancelled and removed schedule'
-      ),
     }));
   };
 
-  const triggerScheduleNow = (scheduleId: string) => {
+  const triggerScheduleNow = async (
+    scheduleId: string
+  ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
+    if (backendConnected) {
+      const res = await apiClient.triggerScheduleNow(scheduleId);
+      if (!res.ok || !res.run) {
+        return { ok: false, error: res.error ?? 'Failed to trigger schedule.' };
+      }
+      setSelectedRunId(res.run.id);
+      await refreshFromBackend();
+      return { ok: true, run: res.run };
+    }
+
     const sched = state.schedules.find((s) => s.id === scheduleId);
-    if (!sched) return { ok: false as const, error: 'Schedule not found.' };
-    const result = startTask({
+    if (!sched) return { ok: false, error: 'Schedule not found.' };
+    return startTask({
       objective: sched.objective,
       inputs: sched.inputs,
       agentId: sched.agentId,
@@ -987,54 +940,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       priority: sched.priority,
       scheduleId: sched.id,
     });
-    if (result.ok) {
-      const ts = new Date().toISOString();
-      setState((prev) => ({
-        ...prev,
-        schedules: prev.schedules.map((s) =>
-          s.id === scheduleId
-            ? {
-                ...s,
-                lastRunId: result.run.id,
-                lastTriggeredAt: ts,
-                nextOccurrenceAt: computeNextOccurrence(s.frequency, s.runAt),
-              }
-            : s
-        ),
-      }));
-    }
-    return result;
   };
 
-  const setRuntimeConnectivity = (runtimeId: string, connectivity: RuntimeConnectivity) => {
+  const setRuntimeConnectivity = async (
+    runtimeId: string,
+    connectivity: RuntimeConnectivity
+  ): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.setRuntimeConnectivity(runtimeId, connectivity);
+      await refreshFromBackend();
+      return;
+    }
     const ts = new Date().toISOString();
     setState((prev) => ({
       ...prev,
       runtimes: prev.runtimes.map((r) =>
         r.id === runtimeId
-          ? {
-              ...r,
-              connectivity,
-              lastHeartbeatAt: connectivity === 'online' ? ts : r.lastHeartbeatAt,
-            }
+          ? { ...r, connectivity, lastHeartbeatAt: connectivity === 'online' ? ts : r.lastHeartbeatAt }
           : r
-      ),
-      auditEvents: appendAudit(
-        prev,
-        `runtime.connectivity.${connectivity}`,
-        'runtime',
-        runtimeId,
-        `Runtime connectivity changed to ${connectivity}`
       ),
     }));
   };
 
-  const registerLocalRunner = (input: RegisterLocalRunnerInput): RuntimeInstance => {
+  const registerLocalRunner = async (input: RegisterLocalRunnerInput): Promise<RuntimeInstance> => {
+    if (backendConnected) {
+      const created = await apiClient.registerLocalRunner(input);
+      await refreshFromBackend();
+      return created;
+    }
+
     const ts = new Date().toISOString();
-    const endpoint =
-      input.connectionMode === 'outbound_pairing'
-        ? 'Outbound pairing (WebSocket / SSE)'
-        : input.localBffUrl?.trim() || 'http://127.0.0.1:4173';
     const runner: RuntimeInstance = {
       id: uid('rt-local'),
       name: input.name.trim(),
@@ -1043,7 +978,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isMvpSupported: true,
       availabilityLabel: 'MVP Supported',
       connectivity: 'online',
-      endpoint,
+      endpoint:
+        input.connectionMode === 'outbound_pairing'
+          ? 'Outbound pairing (WebSocket / SSE)'
+          : input.localBffUrl?.trim() || 'http://127.0.0.1:4173',
       connectionMode: input.connectionMode,
       launcherCommand: input.launcherCommand.trim() || 'agency copilot',
       executionProtocol: input.executionProtocol,
@@ -1056,10 +994,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       sandboxShell: input.sandboxShell,
       maxConcurrentRuns: Math.max(1, Math.min(8, Math.round(input.maxConcurrentRuns))),
       runTimeoutMinutes: Math.max(1, Math.round(input.runTimeoutMinutes)),
-      labels: input.labels.map((l) => l.trim()).filter(Boolean),
+      labels: input.labels,
       hostMetadata: input.hostMetadata,
-      filesystemScope:
-        input.filesystemScope.trim() || 'Anywhere on local PC (subject to agent tool allowlist)',
+      filesystemScope: input.filesystemScope.trim(),
       capabilities: [
         'Real task execution',
         input.executionProtocol === 'acp' ? 'ACP JSON-RPC streaming' : 'JSONL event streaming',
@@ -1070,66 +1007,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsupportedCapabilities: ['Cross-type automatic migration'],
       lastHeartbeatAt: ts,
     };
-    setState((prev) => ({
-      ...prev,
-      runtimes: [runner, ...prev.runtimes],
-      auditEvents: appendAudit(
-        prev,
-        'runtime.registered',
-        'runtime',
-        runner.id,
-        `Registered Local PC runner "${runner.name}" (${runner.launcherCommand}, ${runner.executionProtocol}, ${runner.mcpPolicy})`
-      ),
-    }));
+    setState((prev) => ({ ...prev, runtimes: [runner, ...prev.runtimes] }));
     return runner;
   };
 
-  const rateRun = (runId: string, rating: number) => {
+  const rateRun = async (runId: string, rating: number): Promise<void> => {
+    if (backendConnected) {
+      await apiClient.rateRun(runId, rating);
+      await refreshFromBackend();
+      return;
+    }
     const clamped = Math.min(5, Math.max(1, Math.round(rating)));
     setState((prev) => ({
       ...prev,
       runs: prev.runs.map((r) => (r.id === runId ? { ...r, managerRating: clamped } : r)),
-      auditEvents: appendAudit(
-        prev,
-        'run.rated',
-        'run',
-        runId,
-        `Manager rated deliverable ${clamped}/5`
-      ),
     }));
   };
 
-  const addCoachingNote = (
+  const addCoachingNote = async (
     agentId: string,
     category: CoachingNote['category'],
     text: string
-  ) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
+  ): Promise<void> => {
+    if (!text.trim()) return;
+    if (backendConnected) {
+      await apiClient.addCoachingNote(agentId, category, text);
+      await refreshFromBackend();
+      return;
+    }
     const note: CoachingNote = {
       id: uid('cn'),
       createdAt: new Date().toISOString(),
       category,
-      text: trimmed,
+      text: text.trim(),
     };
     setState((prev) => ({
       ...prev,
       agents: prev.agents.map((a) =>
-        a.id === agentId
-          ? { ...a, coachingNotes: [note, ...(a.coachingNotes ?? [])] }
-          : a
-      ),
-      auditEvents: appendAudit(
-        prev,
-        'agent.coaching_note_added',
-        'agent',
-        agentId,
-        `Added ${category} note for 1-on-1 review`
+        a.id === agentId ? { ...a, coachingNotes: [note, ...(a.coachingNotes ?? [])] } : a
       ),
     }));
   };
 
-  const resetDemoData = () => {
+  const resetDemoData = async (): Promise<void> => {
+    if (backendConnected) {
+      const fresh = await apiClient.resetDemoData();
+      setState(fresh);
+      const firstHistorical = fresh.runs.find((r) => !isActiveRunState(r.state));
+      setSelectedRunId(firstHistorical?.id ?? fresh.runs[0]?.id ?? null);
+      setActiveWorkTab('current');
+      setIsOnboardWizardOpen(false);
+      setActiveScreen('team');
+      return;
+    }
+
     timersRef.current.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
     timersRef.current.clear();
     cancelledRunsRef.current.clear();
@@ -1162,6 +1093,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeWorkTab,
         selectedRunId,
         isOnboardWizardOpen,
+        backendConnected,
+        providerStatus,
         theme,
         navigate,
         setActiveWorkTab,

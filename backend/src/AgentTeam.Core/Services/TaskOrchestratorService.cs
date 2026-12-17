@@ -1,0 +1,894 @@
+using System.Collections.Concurrent;
+using AgentTeam.Core.Contracts;
+using AgentTeam.Core.Models;
+using AgentTeam.Core.Options;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AgentTeam.Core.Services;
+
+/// <summary>
+/// Provider-agnostic orchestrator enforcing runtime-type pinning, durable state transitions,
+/// honest cancellation, versioning/rollback, schedules, and artifact storage across Local and Azure providers.
+/// </summary>
+public sealed class TaskOrchestratorService
+{
+    private readonly IDataStore _dataStore;
+    private readonly IArtifactStorage _artifactStorage;
+    private readonly IEventBus _eventBus;
+    private readonly ISecretProvider _secretProvider;
+    private readonly IReadOnlyDictionary<string, IRuntimeAdapter> _adapters;
+    private readonly ResourceProviderOptions _providerOptions;
+    private readonly RunnerOptions _runnerOptions;
+    private readonly ILogger<TaskOrchestratorService> _logger;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _runLocks = new();
+
+    public TaskOrchestratorService(
+        IDataStore dataStore,
+        IArtifactStorage artifactStorage,
+        IEventBus eventBus,
+        ISecretProvider secretProvider,
+        IEnumerable<IRuntimeAdapter> adapters,
+        IOptions<ResourceProviderOptions> providerOptions,
+        IOptions<RunnerOptions> runnerOptions,
+        ILogger<TaskOrchestratorService> logger)
+    {
+        _dataStore = dataStore;
+        _artifactStorage = artifactStorage;
+        _eventBus = eventBus;
+        _secretProvider = secretProvider;
+        _adapters = adapters.ToDictionary(a => a.RuntimeType, StringComparer.OrdinalIgnoreCase);
+        _providerOptions = providerOptions.Value;
+        _runnerOptions = runnerOptions.Value;
+        _logger = logger;
+    }
+
+    public ProviderStatusInfo GetProviderStatus() => new()
+    {
+        DefaultMode = _providerOptions.Mode.ToString(),
+        Database = _dataStore.ProviderName,
+        Storage = _artifactStorage.ProviderName,
+        Secrets = _secretProvider.ProviderName,
+        EventBus = _eventBus.ProviderName,
+        RunnerExecutionMode = _runnerOptions.ExecutionMode.ToString()
+    };
+
+    public async Task InitializeAndSeedAsync(CancellationToken ct = default)
+    {
+        await _dataStore.InitializeAsync(ct);
+        var existingAgents = await _dataStore.GetAgentsAsync(ct);
+        var existingRuntimes = await _dataStore.GetRuntimesAsync(ct);
+        if (existingAgents.Count == 0 && existingRuntimes.Count == 0)
+        {
+            await ResetDemoDataAsync(ct);
+        }
+    }
+
+    public Task<WorkspaceSnapshot> GetSnapshotAsync(CancellationToken ct = default)
+        => _dataStore.GetSnapshotAsync(ct);
+
+    public async Task<WorkspaceSnapshot> ResetDemoDataAsync(CancellationToken ct = default)
+    {
+        var seed = SeedDataFactory.CreateDefaultSeed();
+
+        // Persist seeded artifacts into the active IArtifactStorage (Local filesystem or Azure Blob)
+        var runsWithStoredArtifacts = new List<RunRecord>(seed.Runs.Count);
+        foreach (var run in seed.Runs)
+        {
+            var storedArts = new List<ArtifactRecord>(run.Artifacts.Count);
+            foreach (var art in run.Artifacts)
+            {
+                var info = await _artifactStorage.PutTextAsync(
+                    run.Id, art.Id, art.Name, art.MimeType, art.Content, ct);
+                storedArts.Add(art with
+                {
+                    StorageKey = info.StorageKey,
+                    SizeBytes = info.SizeBytes
+                });
+            }
+            runsWithStoredArtifacts.Add(run with { Artifacts = storedArts });
+        }
+
+        var normalizedSeed = seed with { Runs = runsWithStoredArtifacts };
+        await _dataStore.ResetAllAsync(normalizedSeed, ct);
+        await NotifyAsync("state_changed", null, ct);
+        return normalizedSeed;
+    }
+
+    // ---------- Agents ----------
+
+    public async Task<AgentDefinition> CreateAgentAsync(CreateAgentRequest req, CancellationToken ct = default)
+    {
+        var nowIso = UtcNow();
+        var id = Uid("agent");
+        var name = req.Name.Trim();
+        var role = req.Role.Trim();
+        var instructions = req.Instructions.Trim();
+        var lifecycle = req.Lifecycle is "active" or "draft" ? req.Lifecycle : "draft";
+
+        var agent = new AgentDefinition
+        {
+            Id = id,
+            Name = name,
+            AvatarInitials = SeedDataFactory.GetInitials(name),
+            AvatarStyle = req.AvatarStyle ?? "analyst",
+            AccentColor = req.AccentColor,
+            Role = role,
+            TeamGroup = req.TeamGroup?.Trim(),
+            Tagline = req.Tagline?.Trim(),
+            Instructions = instructions,
+            AllowedTools = [.. req.AllowedTools],
+            RuntimeType = req.RuntimeType,
+            DefaultRuntimeId = req.DefaultRuntimeId,
+            Lifecycle = lifecycle,
+            ExecutionState = "idle",
+            CurrentVersion = 1,
+            CoachingNotes = [],
+            Versions =
+            [
+                new AgentVersion
+                {
+                    Version = 1,
+                    CreatedAt = nowIso,
+                    Summary = lifecycle == "active"
+                        ? "Created and activated via Agent Roster wizard"
+                        : "Saved as draft via Agent Roster wizard",
+                    Name = name,
+                    Role = role,
+                    Instructions = instructions,
+                    AllowedTools = [.. req.AllowedTools],
+                    RuntimeType = req.RuntimeType,
+                    DefaultRuntimeId = req.DefaultRuntimeId
+                }
+            ],
+            CreatedAt = nowIso,
+            UpdatedAt = nowIso
+        };
+
+        await _dataStore.UpsertAgentAsync(agent, ct);
+        await AuditAsync(
+            lifecycle == "active" ? "agent.activated" : "agent.draft_saved",
+            "agent", id, $"{agent.Name} v1 ({lifecycle}) pinned to {agent.RuntimeType}", ct);
+        await NotifyAsync("state_changed", id, ct);
+        return agent;
+    }
+
+    public async Task<AgentDefinition?> UpdateAgentAsync(string agentId, UpdateAgentRequest req, CancellationToken ct = default)
+    {
+        var existing = await _dataStore.GetAgentAsync(agentId, ct);
+        if (existing is null) return null;
+
+        var nowIso = UtcNow();
+        var nextVersion = existing.CurrentVersion + 1;
+        var name = req.Name.Trim();
+        var role = req.Role.Trim();
+        var instructions = req.Instructions.Trim();
+
+        var newVer = new AgentVersion
+        {
+            Version = nextVersion,
+            CreatedAt = nowIso,
+            Summary = string.IsNullOrWhiteSpace(req.Summary)
+                ? $"Updated configuration (v{nextVersion})"
+                : req.Summary.Trim(),
+            Name = name,
+            Role = role,
+            Instructions = instructions,
+            AllowedTools = [.. req.AllowedTools],
+            RuntimeType = existing.RuntimeType,
+            DefaultRuntimeId = req.DefaultRuntimeId
+        };
+
+        var updated = existing with
+        {
+            Name = name,
+            AvatarInitials = SeedDataFactory.GetInitials(name),
+            Role = role,
+            Instructions = instructions,
+            AllowedTools = [.. req.AllowedTools],
+            DefaultRuntimeId = req.DefaultRuntimeId,
+            CurrentVersion = nextVersion,
+            UpdatedAt = nowIso,
+            Versions = [newVer, .. existing.Versions]
+        };
+
+        await _dataStore.UpsertAgentAsync(updated, ct);
+        await AuditAsync("agent.updated", "agent", agentId, $"Saved v{nextVersion} for {updated.Name}", ct);
+        await NotifyAsync("state_changed", agentId, ct);
+        return updated;
+    }
+
+    public async Task<AgentDefinition?> RollbackAgentVersionAsync(string agentId, int targetVersion, CancellationToken ct = default)
+    {
+        var existing = await _dataStore.GetAgentAsync(agentId, ct);
+        var found = existing?.Versions.FirstOrDefault(v => v.Version == targetVersion);
+        if (existing is null || found is null) return null;
+
+        var nowIso = UtcNow();
+        var nextVersion = existing.CurrentVersion + 1;
+        var rollbackEntry = found with
+        {
+            Version = nextVersion,
+            CreatedAt = nowIso,
+            Summary = $"Rolled back to v{targetVersion}"
+        };
+
+        var updated = existing with
+        {
+            Name = found.Name,
+            AvatarInitials = SeedDataFactory.GetInitials(found.Name),
+            Role = found.Role,
+            Instructions = found.Instructions,
+            AllowedTools = [.. found.AllowedTools],
+            DefaultRuntimeId = found.DefaultRuntimeId ?? existing.DefaultRuntimeId,
+            CurrentVersion = nextVersion,
+            UpdatedAt = nowIso,
+            Versions = [rollbackEntry, .. existing.Versions]
+        };
+
+        await _dataStore.UpsertAgentAsync(updated, ct);
+        await AuditAsync("agent.rollback", "agent", agentId, $"Rolled back agent to v{targetVersion}", ct);
+        await NotifyAsync("state_changed", agentId, ct);
+        return updated;
+    }
+
+    public async Task<AgentDefinition?> DuplicateAgentAsync(string agentId, CancellationToken ct = default)
+    {
+        var source = await _dataStore.GetAgentAsync(agentId, ct);
+        if (source is null) return null;
+
+        return await CreateAgentAsync(new CreateAgentRequest
+        {
+            Name = $"{source.Name} (Copy)",
+            Role = source.Role,
+            TeamGroup = source.TeamGroup,
+            Tagline = source.Tagline,
+            Instructions = source.Instructions,
+            AllowedTools = [.. source.AllowedTools],
+            RuntimeType = source.RuntimeType,
+            DefaultRuntimeId = source.DefaultRuntimeId,
+            AccentColor = source.AccentColor,
+            AvatarStyle = source.AvatarStyle,
+            Lifecycle = "draft"
+        }, ct);
+    }
+
+    public async Task<AgentDefinition?> SetAgentLifecycleAsync(string agentId, string lifecycle, CancellationToken ct = default)
+    {
+        var existing = await _dataStore.GetAgentAsync(agentId, ct);
+        if (existing is null) return null;
+
+        var updated = existing with { Lifecycle = lifecycle, UpdatedAt = UtcNow() };
+        await _dataStore.UpsertAgentAsync(updated, ct);
+        await AuditAsync($"agent.lifecycle.{lifecycle}", "agent", agentId, $"Changed agent lifecycle to {lifecycle}", ct);
+        await NotifyAsync("state_changed", agentId, ct);
+        return updated;
+    }
+
+    public async Task<AgentDefinition?> AddCoachingNoteAsync(string agentId, AddCoachingNoteRequest req, CancellationToken ct = default)
+    {
+        var existing = await _dataStore.GetAgentAsync(agentId, ct);
+        if (existing is null || string.IsNullOrWhiteSpace(req.Text)) return null;
+
+        var note = new CoachingNote
+        {
+            Id = Uid("cn"),
+            CreatedAt = UtcNow(),
+            Category = req.Category,
+            Text = req.Text.Trim()
+        };
+
+        var notes = new List<CoachingNote> { note };
+        if (existing.CoachingNotes is not null) notes.AddRange(existing.CoachingNotes);
+
+        var updated = existing with { CoachingNotes = notes, UpdatedAt = UtcNow() };
+        await _dataStore.UpsertAgentAsync(updated, ct);
+        await AuditAsync("agent.coaching_note_added", "agent", agentId, $"Added {req.Category} note for 1-on-1 review", ct);
+        await NotifyAsync("state_changed", agentId, ct);
+        return updated;
+    }
+
+    public async Task<TestAgentConfigResult> TestAgentConfigAsync(TestAgentConfigRequest req, CancellationToken ct = default)
+    {
+        var runtime = await _dataStore.GetRuntimeAsync(req.RuntimeId, ct);
+        if (runtime is null)
+        {
+            return new TestAgentConfigResult
+            {
+                Ok = false,
+                CheckedAt = UtcNow(),
+                RuntimeName = "Unknown runtime",
+                Summary = "Selected runtime instance was not found.",
+                Details = ["Select a registered Local PC runner before testing."]
+            };
+        }
+
+        if (_adapters.TryGetValue(runtime.Type, out var adapter))
+        {
+            return await adapter.ValidateAsync(runtime, req.AllowedTools, req.AgentName, ct);
+        }
+
+        return new TestAgentConfigResult
+        {
+            Ok = false,
+            CheckedAt = UtcNow(),
+            RuntimeName = runtime.Name,
+            Summary = $"{runtime.Name} ({runtime.Type}) adapter is not connected in the MVP.",
+            Details = ["MVP supports the Local PC runner only (Copilot CLI wrapped by Agency)."]
+        };
+    }
+
+    // ---------- Tasks & Runs ----------
+
+    public async Task<StartTaskResult> StartTaskAsync(CreateTaskRequest req, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(req.Objective))
+        {
+            return new StartTaskResult { Ok = false, Error = "Task objective is required." };
+        }
+
+        var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
+        if (agent is null)
+        {
+            return new StartTaskResult { Ok = false, Error = "Selected agent was not found." };
+        }
+        if (agent.Lifecycle != "active")
+        {
+            return new StartTaskResult
+            {
+                Ok = false,
+                Error = $"Agent \"{agent.Name}\" is currently \"{agent.Lifecycle}\". Activate it in Agent Roster before assigning tasks."
+            };
+        }
+
+        var runtime = await _dataStore.GetRuntimeAsync(req.RuntimeId, ct);
+        if (runtime is null)
+        {
+            return new StartTaskResult { Ok = false, Error = "Selected runtime instance was not found." };
+        }
+
+        // Strict runtime-type pinning enforcement (never auto-switch across runtime types)
+        if (!string.Equals(runtime.Type, agent.RuntimeType, StringComparison.OrdinalIgnoreCase))
+        {
+            return new StartTaskResult
+            {
+                Ok = false,
+                Error = $"Runtime-type pinning violation: \"{agent.Name}\" is pinned to \"{agent.RuntimeType}\" and cannot run on \"{runtime.Type}\"."
+            };
+        }
+
+        if (runtime.Connectivity != "online")
+        {
+            return new StartTaskResult
+            {
+                Ok = false,
+                Error = $"Runner \"{runtime.Name}\" is {runtime.Connectivity}. Cannot start task and will not automatically fall back to another runtime type."
+            };
+        }
+
+        if (!_adapters.TryGetValue(runtime.Type, out var adapter))
+        {
+            return new StartTaskResult
+            {
+                Ok = false,
+                Error = $"No execution adapter registered for runtime type \"{runtime.Type}\"."
+            };
+        }
+
+        var ts = UtcNow();
+        var taskId = Uid("task");
+        var runId = Guid.NewGuid().ToString(); // UUID v4 so --session-id <UUID> maps 1:1 in agency copilot
+
+        var task = new TaskRecord
+        {
+            Id = taskId,
+            Objective = req.Objective.Trim(),
+            Inputs = req.Inputs.Trim(),
+            AgentId = agent.Id,
+            RuntimeId = runtime.Id,
+            RuntimeType = runtime.Type,
+            Priority = req.Priority,
+            ScheduleId = req.ScheduleId,
+            LatestRunId = runId,
+            CreatedAt = ts
+        };
+
+        var run = new RunRecord
+        {
+            Id = runId,
+            TaskId = taskId,
+            AgentId = agent.Id,
+            AgentVersion = agent.CurrentVersion,
+            RuntimeId = runtime.Id,
+            RuntimeType = runtime.Type,
+            State = "queued",
+            StartedAt = ts,
+            Logs =
+            [
+                $"[{ts}] [orchestrator] Task {taskId} created and queued on {runtime.Name} (pinned type: {runtime.Type})"
+            ],
+            Events =
+            [
+                new RunEvent
+                {
+                    Id = Uid("evt"),
+                    RunId = runId,
+                    Sequence = 1,
+                    Timestamp = ts,
+                    Type = "queued",
+                    Actor = "orchestrator",
+                    Summary = $"Task queued for {runtime.Name}",
+                    RawPayload = new()
+                    {
+                        ["taskId"] = taskId,
+                        ["runtimeId"] = runtime.Id,
+                        ["priority"] = req.Priority
+                    }
+                }
+            ],
+            Artifacts = []
+        };
+
+        var runningAgent = agent with
+        {
+            ExecutionState = "running",
+            CurrentTaskId = taskId,
+            LastRunId = runId,
+            LastActivityAt = ts
+        };
+
+        await _dataStore.UpsertTaskAsync(task, ct);
+        await _dataStore.UpsertRunAsync(run, ct);
+        await _dataStore.UpsertAgentAsync(runningAgent, ct);
+        await AuditAsync("task.started", "run", runId, $"Assigned \"{task.Objective}\" to {agent.Name} on {runtime.Name}", ct);
+        await NotifyAsync("run_updated", runId, ct);
+
+        // Execute asynchronously through the runtime adapter
+        var ctx = new RuntimeExecutionContext(run, task, runningAgent, runtime, ApplyRunProgressAsync);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await adapter.StartRunAsync(ctx, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unhandled error executing run {RunId}", runId);
+                await ApplyRunProgressAsync(new RunProgressUpdate
+                {
+                    NextRunState = "failed",
+                    NextAgentExecutionState = "failed",
+                    ErrorMessage = ex.Message,
+                    EndedAt = UtcNow(),
+                    LogLine = $"[error] Unhandled runner exception: {ex.Message}",
+                    Event = new RunEvent
+                    {
+                        Id = Uid("evt"),
+                        RunId = runId,
+                        Sequence = 0, // assigned atomically inside ApplyRunProgressAsync
+                        Timestamp = UtcNow(),
+                        Type = "failed",
+                        Actor = runtime.Id,
+                        Summary = $"Run failed: {ex.Message}",
+                        RawPayload = new() { ["exception"] = ex.GetType().Name, ["message"] = ex.Message }
+                    }
+                }, CancellationToken.None);
+            }
+        }, CancellationToken.None);
+
+        return new StartTaskResult { Ok = true, Run = run, Task = task };
+    }
+
+    private async Task ApplyRunProgressAsync(RunProgressUpdate update, CancellationToken ct)
+    {
+        var runId = update.Event?.RunId ?? update.NewArtifact?.RunId;
+        if (string.IsNullOrEmpty(runId)) return;
+
+        var gate = _runLocks.GetOrAdd(runId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try
+        {
+            var run = await _dataStore.GetRunAsync(runId, ct);
+            if (run is null) return;
+
+            // Never overwrite a terminal run unless this is the runner's confirmed cancellation transition
+            var isAlreadyTerminal = run.State is "completed" or "failed" or "cancelled";
+            if (isAlreadyTerminal) return;
+
+            // If cancellation was requested, ignore non-cancellation progress updates
+            if (run.State == "cancelling" && update.NextRunState != "cancelled")
+            {
+                return;
+            }
+
+            var logs = new List<string>(run.Logs);
+            if (!string.IsNullOrWhiteSpace(update.LogLine))
+            {
+                logs.Add($"[{UtcNow()}] {update.LogLine}");
+            }
+
+            var events = new List<RunEvent>(run.Events);
+            if (update.Event is not null)
+            {
+                var nextSeq = events.Count + 1;
+                events.Add(update.Event with { Sequence = nextSeq });
+            }
+
+            var artifacts = new List<ArtifactRecord>(run.Artifacts);
+            if (update.NewArtifact is not null)
+            {
+                var stored = await _artifactStorage.PutTextAsync(
+                    run.Id,
+                    update.NewArtifact.Id,
+                    update.NewArtifact.Name,
+                    update.NewArtifact.MimeType,
+                    update.NewArtifact.Content,
+                    ct);
+                artifacts.Add(update.NewArtifact with
+                {
+                    StorageKey = stored.StorageKey,
+                    SizeBytes = stored.SizeBytes
+                });
+            }
+
+            var updatedRun = run with
+            {
+                State = update.NextRunState ?? run.State,
+                EndedAt = update.EndedAt ?? run.EndedAt,
+                Output = update.Output ?? run.Output,
+                ErrorMessage = update.ErrorMessage ?? run.ErrorMessage,
+                AttentionNote = update.AttentionNote ?? run.AttentionNote,
+                Logs = logs,
+                Events = events,
+                Artifacts = artifacts
+            };
+
+            await _dataStore.UpsertRunAsync(updatedRun, ct);
+
+            if (update.NextAgentExecutionState is not null)
+            {
+                var agent = await _dataStore.GetAgentAsync(run.AgentId, ct);
+                if (agent is not null)
+                {
+                    var clearTask = update.NextAgentExecutionState is "idle" or "failed";
+                    var updatedAgent = agent with
+                    {
+                        ExecutionState = update.NextAgentExecutionState,
+                        CurrentTaskId = clearTask ? null : run.TaskId,
+                        LastRunId = run.Id,
+                        LastActivityAt = UtcNow()
+                    };
+                    await _dataStore.UpsertAgentAsync(updatedAgent, ct);
+                }
+            }
+
+            await NotifyAsync("run_updated", runId, ct);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task<CancelRunResult> CancelRunAsync(string runId, CancellationToken ct = default)
+    {
+        var run = await _dataStore.GetRunAsync(runId, ct);
+        if (run is null) return new CancelRunResult { Ok = false, Message = "Run not found." };
+
+        if (run.State is "completed" or "failed" or "cancelled")
+        {
+            return new CancelRunResult { Ok = false, Message = $"Run is already in terminal state \"{run.State}\"." };
+        }
+        if (run.State == "cancelling")
+        {
+            return new CancelRunResult { Ok = true, Message = "Cancellation already requested; awaiting runner acknowledgment." };
+        }
+
+        var runtime = await _dataStore.GetRuntimeAsync(run.RuntimeId, ct);
+        if (runtime is null)
+        {
+            return new CancelRunResult { Ok = false, Message = "Associated runtime not found." };
+        }
+        if (runtime.Connectivity != "online")
+        {
+            return new CancelRunResult
+            {
+                Ok = false,
+                Message = $"Cannot confirm cancellation while \"{runtime.Name}\" is {runtime.Connectivity}. Run state will not be marked cancelled without runner acknowledgment."
+            };
+        }
+
+        if (!_adapters.TryGetValue(runtime.Type, out var adapter))
+        {
+            return new CancelRunResult { Ok = false, Message = $"No runtime adapter available for \"{runtime.Type}\"." };
+        }
+
+        // Transition to `cancelling` first (honest cancellation)
+        var reqTs = UtcNow();
+        var cancellingRun = run with
+        {
+            State = "cancelling",
+            CancelRequestedAt = reqTs,
+            Logs = [.. run.Logs, $"[{reqTs}] [orchestrator] Cancellation signal sent to {run.RuntimeId}; awaiting runner confirmation"]
+        };
+        await _dataStore.UpsertRunAsync(cancellingRun, ct);
+        await AuditAsync("run.cancel_requested", "run", runId, "Cancellation requested; awaiting runner confirmation", ct);
+        await NotifyAsync("run_updated", runId, ct);
+
+        var result = await adapter.CancelRunAsync(cancellingRun, runtime, ct);
+        if (result.Ok)
+        {
+            // Runner confirmed termination -> commit terminal `cancelled` state
+            await ApplyRunProgressAsync(new RunProgressUpdate
+            {
+                NextRunState = "cancelled",
+                NextAgentExecutionState = "idle",
+                EndedAt = UtcNow(),
+                LogLine = $"[{runtime.Id}] Runner acknowledged cancellation; process tree terminated",
+                Event = new RunEvent
+                {
+                    Id = Uid("evt"),
+                    RunId = runId,
+                    Sequence = 0,
+                    Timestamp = UtcNow(),
+                    Type = "cancelled",
+                    Actor = runtime.Id,
+                    Summary = "Runner confirmed cancellation and stopped execution",
+                    RawPayload = new() { ["acknowledgedBy"] = runtime.Id }
+                }
+            }, ct);
+            await AuditAsync("run.cancelled", "run", runId, "Runner confirmed cancellation", ct);
+        }
+
+        return result;
+    }
+
+    public async Task<StartTaskResult> RetryRunAsync(string runId, CancellationToken ct = default)
+    {
+        var run = await _dataStore.GetRunAsync(runId, ct);
+        if (run is null) return new StartTaskResult { Ok = false, Error = "Run not found." };
+        var task = await _dataStore.GetTaskAsync(run.TaskId, ct);
+        if (task is null) return new StartTaskResult { Ok = false, Error = "Original task not found." };
+
+        return await StartTaskAsync(new CreateTaskRequest
+        {
+            Objective = task.Objective,
+            Inputs = task.Inputs,
+            AgentId = task.AgentId,
+            RuntimeId = task.RuntimeId,
+            Priority = task.Priority,
+            ScheduleId = task.ScheduleId
+        }, ct);
+    }
+
+    public async Task<RunRecord?> RateRunAsync(string runId, RateRunRequest req, CancellationToken ct = default)
+    {
+        var run = await _dataStore.GetRunAsync(runId, ct);
+        if (run is null) return null;
+
+        var clamped = Math.Clamp(req.Rating, 1, 5);
+        var updated = run with
+        {
+            ManagerRating = clamped,
+            ManagerFeedback = req.Feedback ?? run.ManagerFeedback
+        };
+        await _dataStore.UpsertRunAsync(updated, ct);
+        await AuditAsync("run.rated", "run", runId, $"Manager rated deliverable {clamped}/5", ct);
+        await NotifyAsync("run_updated", runId, ct);
+        return updated;
+    }
+
+    public async Task<(ArtifactRecord? Meta, byte[]? Bytes)> DownloadArtifactAsync(string runId, string artifactId, CancellationToken ct = default)
+    {
+        var run = await _dataStore.GetRunAsync(runId, ct);
+        var art = run?.Artifacts.FirstOrDefault(a => a.Id == artifactId);
+        if (art is null) return (null, null);
+
+        if (!string.IsNullOrWhiteSpace(art.StorageKey))
+        {
+            var bytes = await _artifactStorage.GetBytesAsync(art.StorageKey, ct);
+            if (bytes is not null) return (art, bytes);
+        }
+
+        return (art, System.Text.Encoding.UTF8.GetBytes(art.Content));
+    }
+
+    // ---------- Schedules ----------
+
+    public async Task<ScheduleRecord> CreateScheduleAsync(CreateScheduleRequest req, CancellationToken ct = default)
+    {
+        var nowIso = UtcNow();
+        var record = new ScheduleRecord
+        {
+            Id = Uid("sched"),
+            Name = req.Name.Trim(),
+            Objective = req.Objective.Trim(),
+            Inputs = req.Inputs.Trim(),
+            AgentId = req.AgentId,
+            RuntimeId = req.RuntimeId,
+            Priority = req.Priority,
+            Frequency = req.Frequency,
+            RunAt = req.RunAt,
+            Timezone = string.IsNullOrWhiteSpace(req.Timezone) ? TimeZoneInfo.Local.Id : req.Timezone,
+            Enabled = true,
+            NextOccurrenceAt = ComputeNextOccurrence(req.Frequency, req.RunAt),
+            CreatedAt = nowIso
+        };
+
+        await _dataStore.UpsertScheduleAsync(record, ct);
+        await AuditAsync("schedule.created", "schedule", record.Id, $"Created {record.Frequency} schedule \"{record.Name}\"", ct);
+        await NotifyAsync("state_changed", record.Id, ct);
+        return record;
+    }
+
+    public async Task<ScheduleRecord?> ToggleScheduleAsync(string scheduleId, CancellationToken ct = default)
+    {
+        var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
+        if (sched is null) return null;
+
+        var updated = sched with { Enabled = !sched.Enabled };
+        await _dataStore.UpsertScheduleAsync(updated, ct);
+        await AuditAsync("schedule.toggled", "schedule", scheduleId, $"Schedule enabled={updated.Enabled}", ct);
+        await NotifyAsync("state_changed", scheduleId, ct);
+        return updated;
+    }
+
+    public async Task DeleteScheduleAsync(string scheduleId, CancellationToken ct = default)
+    {
+        await _dataStore.DeleteScheduleAsync(scheduleId, ct);
+        await AuditAsync("schedule.deleted", "schedule", scheduleId, "Cancelled and removed schedule", ct);
+        await NotifyAsync("state_changed", scheduleId, ct);
+    }
+
+    public async Task<StartTaskResult> TriggerScheduleNowAsync(string scheduleId, CancellationToken ct = default)
+    {
+        var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
+        if (sched is null) return new StartTaskResult { Ok = false, Error = "Schedule not found." };
+
+        var res = await StartTaskAsync(new CreateTaskRequest
+        {
+            Objective = sched.Objective,
+            Inputs = sched.Inputs,
+            AgentId = sched.AgentId,
+            RuntimeId = sched.RuntimeId,
+            Priority = sched.Priority,
+            ScheduleId = sched.Id
+        }, ct);
+
+        if (res.Ok && res.Run is not null)
+        {
+            var updated = sched with
+            {
+                LastRunId = res.Run.Id,
+                LastTriggeredAt = UtcNow(),
+                Enabled = sched.Frequency == "once" ? false : sched.Enabled,
+                NextOccurrenceAt = ComputeNextOccurrence(sched.Frequency, sched.RunAt)
+            };
+            await _dataStore.UpsertScheduleAsync(updated, ct);
+            await NotifyAsync("state_changed", scheduleId, ct);
+        }
+
+        return res;
+    }
+
+    // ---------- Runtimes ----------
+
+    public async Task<RuntimeInstance?> SetRuntimeConnectivityAsync(string runtimeId, string connectivity, CancellationToken ct = default)
+    {
+        var rt = await _dataStore.GetRuntimeAsync(runtimeId, ct);
+        if (rt is null) return null;
+
+        var updated = rt with
+        {
+            Connectivity = connectivity,
+            LastHeartbeatAt = connectivity == "online" ? UtcNow() : rt.LastHeartbeatAt
+        };
+        await _dataStore.UpsertRuntimeAsync(updated, ct);
+        await AuditAsync($"runtime.connectivity.{connectivity}", "runtime", runtimeId, $"Runtime connectivity changed to {connectivity}", ct);
+        await NotifyAsync("state_changed", runtimeId, ct);
+        return updated;
+    }
+
+    public async Task<RuntimeInstance> RegisterLocalRunnerAsync(RegisterLocalRunnerRequest req, CancellationToken ct = default)
+    {
+        var ts = UtcNow();
+        var endpoint = req.ConnectionMode == "outbound_pairing"
+            ? "Outbound pairing (WebSocket / SSE)"
+            : string.IsNullOrWhiteSpace(req.LocalBffUrl) ? "http://127.0.0.1:4173" : req.LocalBffUrl.Trim();
+
+        var runner = new RuntimeInstance
+        {
+            Id = Uid("rt-local"),
+            Name = req.Name.Trim(),
+            Type = "local_pc",
+            Engine = "Copilot CLI wrapped by Agency",
+            IsMvpSupported = true,
+            AvailabilityLabel = "MVP Supported",
+            Connectivity = "online",
+            Endpoint = endpoint,
+            ConnectionMode = req.ConnectionMode,
+            LauncherCommand = string.IsNullOrWhiteSpace(req.LauncherCommand) ? "agency copilot" : req.LauncherCommand.Trim(),
+            ExecutionProtocol = req.ExecutionProtocol,
+            DefaultWorkingDir = string.IsNullOrWhiteSpace(req.DefaultWorkingDir) ? @"D:\Workspace\Code" : req.DefaultWorkingDir.Trim(),
+            ArtifactDir = string.IsNullOrWhiteSpace(req.ArtifactDir) ? @"%LOCALAPPDATA%\AgentTeam\artifacts" : req.ArtifactDir.Trim(),
+            DefaultModel = string.IsNullOrWhiteSpace(req.DefaultModel) ? "auto" : req.DefaultModel.Trim(),
+            McpPolicy = req.McpPolicy,
+            AgencyProfile = string.IsNullOrWhiteSpace(req.AgencyProfile) ? null : req.AgencyProfile.Trim(),
+            DisableAutoUpdate = req.DisableAutoUpdate,
+            SandboxShell = req.SandboxShell,
+            MaxConcurrentRuns = Math.Clamp(req.MaxConcurrentRuns, 1, 8),
+            RunTimeoutMinutes = Math.Max(1, req.RunTimeoutMinutes),
+            Labels = req.Labels.Select(l => l.Trim()).Where(l => !string.IsNullOrEmpty(l)).ToList(),
+            HostMetadata = req.HostMetadata,
+            FilesystemScope = string.IsNullOrWhiteSpace(req.FilesystemScope)
+                ? "Anywhere on local PC (subject to agent tool allowlist)"
+                : req.FilesystemScope.Trim(),
+            Capabilities =
+            [
+                "Real task execution",
+                req.ExecutionProtocol == "acp" ? "ACP JSON-RPC streaming" : "JSONL event streaming",
+                "Artifact export",
+                "Cancellation",
+                "Scheduled triggers"
+            ],
+            UnsupportedCapabilities = ["Cross-type automatic migration"],
+            LastHeartbeatAt = ts
+        };
+
+        await _dataStore.UpsertRuntimeAsync(runner, ct);
+        await AuditAsync("runtime.registered", "runtime", runner.Id, $"Registered Local PC runner \"{runner.Name}\" ({runner.LauncherCommand}, {runner.ExecutionProtocol})", ct);
+        await NotifyAsync("state_changed", runner.Id, ct);
+        return runner;
+    }
+
+    // ---------- Helpers ----------
+
+    public static string ComputeNextOccurrence(string frequency, string runAt)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (frequency == "once")
+        {
+            return DateTimeOffset.TryParse(runAt, out var parsed)
+                ? parsed.ToUniversalTime().ToString("O")
+                : now.AddHours(1).ToString("O");
+        }
+        if (frequency == "hourly")
+        {
+            return now.AddHours(1).ToString("O");
+        }
+
+        var parts = runAt.Split(':');
+        var hh = parts.Length > 0 && int.TryParse(parts[0], out var h) ? h : 9;
+        var mm = parts.Length > 1 && int.TryParse(parts[1], out var m) ? m : 0;
+
+        var localNow = DateTimeOffset.Now;
+        var next = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, hh, mm, 0, localNow.Offset);
+        if (next <= localNow)
+        {
+            next = next.AddDays(frequency == "weekly" ? 7 : 1);
+        }
+        return next.ToUniversalTime().ToString("O");
+    }
+
+    private async Task AuditAsync(string action, string targetType, string targetId, string details, CancellationToken ct)
+    {
+        await _dataStore.AppendAuditEventAsync(new AuditEvent
+        {
+            Id = Uid("aud"),
+            Timestamp = UtcNow(),
+            Actor = "local-user",
+            Action = action,
+            TargetType = targetType,
+            TargetId = targetId,
+            Details = details
+        }, ct);
+    }
+
+    private Task NotifyAsync(string kind, string? entityId, CancellationToken ct)
+        => _eventBus.PublishAsync(new DomainNotification(kind, entityId, UtcNow()), ct);
+
+    private static string UtcNow() => DateTimeOffset.UtcNow.ToString("O");
+
+    private static string Uid(string prefix)
+        => $"{prefix}-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():x}-{Guid.NewGuid().ToString("N")[..6]}";
+}

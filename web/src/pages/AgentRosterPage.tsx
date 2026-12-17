@@ -147,13 +147,13 @@ export const AgentRosterPage: React.FC = () => {
     setEditingAgent(null);
   };
 
-  const handleStopActive = (runId: string) => {
-    const res = cancelRun(runId);
+  const handleStopActive = async (runId: string) => {
+    const res = await cancelRun(runId);
     setFeedback({ type: res.ok ? 'info' : 'danger', text: res.message });
   };
 
-  const handleClone = (agent: AgentDefinition) => {
-    const cloned = duplicateAgent(agent.id);
+  const handleClone = async (agent: AgentDefinition) => {
+    const cloned = await duplicateAgent(agent.id);
     if (cloned) {
       setFeedback({
         type: 'info',

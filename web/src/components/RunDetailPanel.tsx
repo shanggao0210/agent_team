@@ -8,6 +8,7 @@ import {
   Star,
   Terminal,
 } from 'lucide-react';
+import { apiClient } from '../api/client';
 import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
@@ -15,7 +16,16 @@ import { formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
 
-function downloadArtifact(artifact: ArtifactRecord) {
+function downloadArtifact(artifact: ArtifactRecord, backendConnected: boolean) {
+  if (backendConnected) {
+    const a = document.createElement('a');
+    a.href = apiClient.getArtifactDownloadUrl(artifact.runId, artifact.id);
+    a.download = artifact.name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return;
+  }
   const blob = new Blob([artifact.content], { type: artifact.mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -38,7 +48,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   onRetryStarted,
   onFeedback,
 }) => {
-  const { tasks, agents, runtimes, retryRun, rateRun } = useAppStore();
+  const { tasks, agents, runtimes, retryRun, rateRun, backendConnected } = useAppStore();
   const [activeTab, setActiveTab] = useState<'timeline' | 'logs' | 'artifacts'>('timeline');
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
@@ -50,8 +60,8 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     ? Math.max(1000, new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime())
     : null;
 
-  const handleRetry = () => {
-    const res = retryRun(run.id);
+  const handleRetry = async () => {
+    const res = await retryRun(run.id);
     if (!res.ok) {
       onFeedback?.({ type: 'danger', text: res.error });
     } else {
@@ -312,7 +322,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          onClick={() => downloadArtifact(art)}
+                          onClick={() => downloadArtifact(art, backendConnected)}
                         >
                           <Download size={13} aria-hidden="true" /> Download
                         </button>

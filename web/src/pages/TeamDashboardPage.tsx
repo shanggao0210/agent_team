@@ -276,8 +276,8 @@ export const TeamDashboardPage: React.FC = () => {
 
   const reviewAgent = agents.find((a) => a.id === reviewAgentId) ?? null;
 
-  const handleRetryFromStandup = (runId: string) => {
-    const res = retryRun(runId);
+  const handleRetryFromStandup = async (runId: string) => {
+    const res = await retryRun(runId);
     if (!res.ok) {
       setFeedback({ type: 'danger', text: res.error });
     } else {

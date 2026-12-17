@@ -80,12 +80,12 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     setTestResult(null);
   };
 
-  const handleSaveDraft = () => {
+  const handleSaveDraft = async () => {
     if (!draftName.trim()) {
       setWizardNotice('Agent name is required before saving.');
       return;
     }
-    const created = createAgent({
+    const created = await createAgent({
       name: draftName,
       role: draftRole || 'Engineering Teammate',
       tagline: draftTagline,
@@ -101,14 +101,14 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     onClose();
   };
 
-  const handleRunTest = () => {
-    const result = testAgentConfig(draftRuntimeId, draftTools, draftName);
+  const handleRunTest = async () => {
+    const result = await testAgentConfig(draftRuntimeId, draftTools, draftName);
     setTestResult(result);
   };
 
-  const handleActivate = () => {
+  const handleActivate = async () => {
     if (!draftName.trim()) return;
-    const created = createAgent({
+    const created = await createAgent({
       name: draftName,
       role: draftRole || 'Engineering Teammate',
       tagline: draftTagline,

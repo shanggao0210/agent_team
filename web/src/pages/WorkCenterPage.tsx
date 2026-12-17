@@ -220,7 +220,7 @@ export const WorkCenterPage: React.FC = () => {
     if (ag) setAssignRuntimeId(ag.defaultRuntimeId);
   };
 
-  const handleCreateTask = (e: React.FormEvent) => {
+  const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     const targetAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
     if (!targetAgent) {
@@ -231,7 +231,7 @@ export const WorkCenterPage: React.FC = () => {
       setFeedback({ type: 'danger', text: 'Describe what you want your teammate to work on.' });
       return;
     }
-    const res = startTask({
+    const res = await startTask({
       objective: assignObjective,
       inputs: assignInputs,
       agentId: targetAgent.id,
@@ -252,7 +252,7 @@ export const WorkCenterPage: React.FC = () => {
     setExpandedCurrentRunIds((prev) => ({ ...prev, [res.run.id]: true }));
   };
 
-  const handleCreateSchedule = (e: React.FormEvent) => {
+  const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
     const ag = agents.find((a) => a.id === schedAgentId) ?? activeAgents[0];
     if (!schedName.trim() || !schedObjective.trim() || !ag) {
@@ -262,7 +262,7 @@ export const WorkCenterPage: React.FC = () => {
       });
       return;
     }
-    const created = createSchedule({
+    const created = await createSchedule({
       name: schedName,
       objective: schedObjective,
       inputs: schedInputs,
@@ -577,8 +577,8 @@ export const WorkCenterPage: React.FC = () => {
                             <button
                               type="button"
                               className="btn btn-danger btn-sm"
-                              onClick={() => {
-                                const res = cancelRun(run.id);
+                              onClick={async () => {
+                                const res = await cancelRun(run.id);
                                 setFeedback({
                                   type: res.ok ? 'info' : 'danger',
                                   text: res.message,
@@ -1069,8 +1069,8 @@ export const WorkCenterPage: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          const res = triggerScheduleNow(sc.id);
+                        onClick={async () => {
+                          const res = await triggerScheduleNow(sc.id);
                           if (!res.ok) {
                             setFeedback({ type: 'danger', text: res.error });
                           } else {

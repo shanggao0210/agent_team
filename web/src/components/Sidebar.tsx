@@ -22,6 +22,8 @@ export const Sidebar: React.FC = () => {
     agents,
     runs,
     runtimes,
+    backendConnected,
+    providerStatus,
     theme,
     toggleTheme,
     resetDemoData,
@@ -143,6 +145,32 @@ export const Sidebar: React.FC = () => {
       </div>
 
       <div className="sidebar-footer">
+        <div
+          className="runner-pill"
+          aria-label="Backend resource provider status"
+          title={
+            providerStatus
+              ? `DB: ${providerStatus.database}\nStorage: ${providerStatus.storage}\nSecrets: ${providerStatus.secrets}\nEventBus: ${providerStatus.eventBus}\nRunner: ${providerStatus.runnerExecutionMode}`
+              : 'Start backend API (dotnet run) for durable SQLite/Azure persistence'
+          }
+        >
+          <div>
+            <div style={{ fontWeight: 700 }}>
+              {backendConnected ? `API · ${providerStatus?.defaultMode ?? 'Local'}` : 'Browser Demo'}
+            </div>
+            <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
+              {backendConnected
+                ? `${providerStatus?.database.includes('Azure') ? 'Azure PG' : 'SQLite'} · ${
+                    providerStatus?.runnerExecutionMode ?? 'Simulated'
+                  }`
+                : 'Backend offline'}
+            </div>
+          </div>
+          <span className={`badge ${backendConnected ? 'badge-success' : 'badge-neutral'}`}>
+            {backendConnected ? 'Live' : 'Local'}
+          </span>
+        </div>
+
         {primaryLocal && (
           <div className="runner-pill" aria-label="Local runner status">
             <div>

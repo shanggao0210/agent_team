@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgentTeam.Api/AgentTeam.Api.csproj" />
+    <Project Path="src/AgentTeam.Core/AgentTeam.Core.csproj" />
+    <Project Path="src/AgentTeam.Infrastructure.Azure/AgentTeam.Infrastructure.Azure.csproj" />
+    <Project Path="src/AgentTeam.Infrastructure.Local/AgentTeam.Infrastructure.Local.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgentTeam.Tests/AgentTeam.Tests.csproj" />
+  </Folder>
+</Solution>
