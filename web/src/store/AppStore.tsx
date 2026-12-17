@@ -10,6 +10,7 @@ import {
 } from '../data/seed';
 import { isActiveRunState } from '../utils/performance';
 import type {
+  AgencyMcpPolicy,
   AgentDefinition,
   AgentLifecycle,
   AuditEvent,
@@ -19,8 +20,8 @@ import type {
   RunEvent,
   RunRecord,
   RunnerConnectionMode,
+  RunnerExecutionProtocol,
   RunnerHostMetadata,
-  RunnerProfileMode,
   RuntimeConnectivity,
   RuntimeInstance,
   RuntimeType,
@@ -31,7 +32,7 @@ import type {
   WorkCenterTab,
 } from '../types/domain';
 
-const STORAGE_KEY = 'agent-team-mvp-state-v5';
+const STORAGE_KEY = 'agent-team-mvp-state-v6';
 const THEME_KEY = 'agent-team-mvp-theme';
 
 interface PersistedState {
@@ -99,11 +100,15 @@ export interface RegisterLocalRunnerInput {
   connectionMode: RunnerConnectionMode;
   localBffUrl?: string;
   launcherCommand: string;
+  executionProtocol: RunnerExecutionProtocol;
   defaultWorkingDir: string;
   artifactDir: string;
   filesystemScope: string;
   defaultModel: string;
-  profileMode: RunnerProfileMode;
+  mcpPolicy: AgencyMcpPolicy;
+  agencyProfile?: string;
+  disableAutoUpdate: boolean;
+  sandboxShell: boolean;
   maxConcurrentRuns: number;
   runTimeoutMinutes: number;
   labels: string[];
@@ -1041,10 +1046,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       endpoint,
       connectionMode: input.connectionMode,
       launcherCommand: input.launcherCommand.trim() || 'agency copilot',
+      executionProtocol: input.executionProtocol,
       defaultWorkingDir: input.defaultWorkingDir.trim() || 'D:\\Workspace\\Code',
       artifactDir: input.artifactDir.trim() || '%LOCALAPPDATA%\\AgentTeam\\artifacts',
-      defaultModel: input.defaultModel.trim() || 'Copilot CLI default',
-      profileMode: input.profileMode,
+      defaultModel: input.defaultModel.trim() || 'auto',
+      mcpPolicy: input.mcpPolicy,
+      agencyProfile: input.agencyProfile?.trim() || undefined,
+      disableAutoUpdate: input.disableAutoUpdate,
+      sandboxShell: input.sandboxShell,
       maxConcurrentRuns: Math.max(1, Math.min(8, Math.round(input.maxConcurrentRuns))),
       runTimeoutMinutes: Math.max(1, Math.round(input.runTimeoutMinutes)),
       labels: input.labels.map((l) => l.trim()).filter(Boolean),
@@ -1053,7 +1062,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         input.filesystemScope.trim() || 'Anywhere on local PC (subject to agent tool allowlist)',
       capabilities: [
         'Real task execution',
-        'Event streaming',
+        input.executionProtocol === 'acp' ? 'ACP JSON-RPC streaming' : 'JSONL event streaming',
         'Artifact export',
         'Cancellation',
         'Scheduled triggers',
@@ -1069,7 +1078,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'runtime.registered',
         'runtime',
         runner.id,
-        `Registered Local PC runner "${runner.name}" (${runner.connectionMode}, ${runner.launcherCommand})`
+        `Registered Local PC runner "${runner.name}" (${runner.launcherCommand}, ${runner.executionProtocol}, ${runner.mcpPolicy})`
       ),
     }));
     return runner;

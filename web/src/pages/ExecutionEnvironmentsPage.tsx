@@ -103,13 +103,13 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                   </div>
 
                   <div className="runner-spec-cell">
-                    <span className="roster-config-key">CLI &amp; Model</span>
+                    <span className="roster-config-key">CLI &amp; Protocol</span>
                     <div className="roster-config-val mono">
                       {rt.launcherCommand ?? 'agency copilot'}
                     </div>
                     <div className="muted">
-                      {rt.defaultModel ?? 'Copilot CLI default'} ·{' '}
-                      {rt.profileMode === 'isolated' ? 'Isolated' : 'Local MCPs'}
+                      {(rt.executionProtocol ?? 'jsonl').toUpperCase()} · model:{' '}
+                      {rt.defaultModel ?? 'auto'}
                     </div>
                   </div>
 
@@ -118,19 +118,31 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                     <div className="roster-config-val mono" style={{ wordBreak: 'break-all' }}>
                       {rt.defaultWorkingDir ?? 'D:\\Workspace\\Code'}
                     </div>
-                    <div className="muted">{rt.filesystemScope}</div>
+                    <div className="muted">
+                      {rt.filesystemScope}
+                      {rt.sandboxShell ? ' · --sandbox' : ''}
+                    </div>
                   </div>
 
                   <div className="runner-spec-cell">
-                    <span className="roster-config-key">Guardrails &amp; Host</span>
+                    <span className="roster-config-key">Policy &amp; Host</span>
                     <div className="roster-config-val">
-                      Max {rt.maxConcurrentRuns ?? 2} concurrent · {rt.runTimeoutMinutes ?? 30}m
+                      Max {rt.maxConcurrentRuns ?? 2} · {rt.runTimeoutMinutes ?? 30}m
                     </div>
                     <div className="muted">
-                      {rt.hostMetadata
-                        ? `${rt.hostMetadata.hostname} · Agency v${rt.hostMetadata.agencyVersion} · Copilot v${rt.hostMetadata.copilotCliVersion}`
-                        : 'Host telemetry pending'}
+                      {rt.mcpPolicy === 'profile_only'
+                        ? `--profile-only ${rt.agencyProfile ?? 'default'}`
+                        : rt.mcpPolicy === 'base_config'
+                        ? 'Base Agency config'
+                        : '--no-default-mcps'}
+                      {rt.disableAutoUpdate !== false ? ' · --no-auto-update' : ''}
                     </div>
+                    {rt.hostMetadata && (
+                      <div className="muted">
+                        {rt.hostMetadata.hostname} · Agency {rt.hostMetadata.agencyVersion} ·
+                        Copilot {rt.hostMetadata.copilotCliVersion}
+                      </div>
+                    )}
                   </div>
                 </div>
 

@@ -85,7 +85,9 @@ export interface AgentDefinition {
 
 export type RunnerConnectionMode = 'outbound_pairing' | 'local_bff';
 
-export type RunnerProfileMode = 'inherit_local' | 'isolated';
+export type RunnerExecutionProtocol = 'jsonl' | 'acp';
+
+export type AgencyMcpPolicy = 'explicit_only' | 'base_config' | 'profile_only';
 
 export interface RunnerHostMetadata {
   hostname: string;
@@ -106,10 +108,14 @@ export interface RuntimeInstance {
   endpoint: string;
   connectionMode?: RunnerConnectionMode;
   launcherCommand?: string;
+  executionProtocol?: RunnerExecutionProtocol;
   defaultWorkingDir?: string;
   artifactDir?: string;
   defaultModel?: string;
-  profileMode?: RunnerProfileMode;
+  mcpPolicy?: AgencyMcpPolicy;
+  agencyProfile?: string;
+  disableAutoUpdate?: boolean;
+  sandboxShell?: boolean;
   maxConcurrentRuns?: number;
   runTimeoutMinutes?: number;
   labels?: string[];

@@ -18,9 +18,10 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/AppStore';
 import type {
+  AgencyMcpPolicy,
   RunnerConnectionMode,
+  RunnerExecutionProtocol,
   RunnerHostMetadata,
-  RunnerProfileMode,
 } from '../types/domain';
 import { ConnectivityBadge } from './StatusBadge';
 
@@ -33,10 +34,14 @@ interface RunnerPreset {
   name: string;
   workingDir: string;
   launcherCommand: string;
+  executionProtocol: RunnerExecutionProtocol;
+  mcpPolicy: AgencyMcpPolicy;
+  agencyProfile?: string;
+  disableAutoUpdate: boolean;
+  sandboxShell: boolean;
   maxConcurrentRuns: number;
   runTimeoutMinutes: number;
   scope: FilesystemScopeOption;
-  profileMode: RunnerProfileMode;
   labels: string;
 }
 
@@ -47,23 +52,30 @@ const RUNNER_PRESETS: RunnerPreset[] = [
     name: 'Local PC — Dev Workstation',
     workingDir: 'D:\\Workspace\\Code',
     launcherCommand: 'agency copilot',
+    executionProtocol: 'jsonl',
+    mcpPolicy: 'explicit_only',
+    disableAutoUpdate: true,
+    sandboxShell: false,
     maxConcurrentRuns: 2,
     runTimeoutMinutes: 30,
     scope: 'full_pc',
-    profileMode: 'inherit_local',
     labels: 'windows, dev, primary',
   },
   {
     id: 'build-desk',
-    label: 'Build & Test Runner',
-    name: 'Local PC — Build & Test Desk',
+    label: 'Sandboxed Build Desk',
+    name: 'Local PC — Sandboxed Build Desk',
     workingDir: 'D:\\Workspace\\Builds',
     launcherCommand: 'agency copilot',
+    executionProtocol: 'jsonl',
+    mcpPolicy: 'profile_only',
+    agencyProfile: 'build-ci',
+    disableAutoUpdate: true,
+    sandboxShell: true,
     maxConcurrentRuns: 1,
     runTimeoutMinutes: 60,
     scope: 'working_dir_only',
-    profileMode: 'isolated',
-    labels: 'windows, build, isolated',
+    labels: 'windows, build, sandbox',
   },
   {
     id: 'ops-desk',
@@ -71,28 +83,29 @@ const RUNNER_PRESETS: RunnerPreset[] = [
     name: 'Local PC — Ops Diagnostics',
     workingDir: 'D:\\Workspace\\Logs',
     launcherCommand: 'agency copilot',
+    executionProtocol: 'jsonl',
+    mcpPolicy: 'base_config',
+    disableAutoUpdate: true,
+    sandboxShell: false,
     maxConcurrentRuns: 2,
     runTimeoutMinutes: 15,
     scope: 'full_pc',
-    profileMode: 'inherit_local',
     labels: 'windows, ops, triage',
   },
 ];
 
-const MODEL_OPTIONS = [
-  'Copilot CLI default',
-  'claude-sonnet-4.5',
-  'gpt-5.3-codex',
-  'gpt-5',
+const MODEL_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'auto', label: 'auto (Copilot default)' },
+  { value: 'claude-sonnet-4.5', label: 'claude-sonnet-4.5' },
+  { value: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+  { value: 'gpt-5', label: 'gpt-5' },
 ];
 
-const RUNNER_CAPABILITIES = [
-  'Real task execution',
-  'Event streaming',
-  'Artifact export',
-  'Cancellation',
-  'Scheduled triggers',
-];
+function formatMcpPolicyShort(policy: AgencyMcpPolicy, profile?: string): string {
+  if (policy === 'explicit_only') return '--no-default-mcps';
+  if (policy === 'profile_only') return `--profile-only ${profile?.trim() || '<name>'}`;
+  return 'Base Agency config';
+}
 
 interface PreflightCheckResult {
   ok: boolean;
@@ -123,11 +136,15 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const [connectionMode, setConnectionMode] = useState<RunnerConnectionMode>('outbound_pairing');
   const [localBffUrl, setLocalBffUrl] = useState('http://127.0.0.1:4173');
   const [launcherCommand, setLauncherCommand] = useState('agency copilot');
+  const [executionProtocol, setExecutionProtocol] = useState<RunnerExecutionProtocol>('jsonl');
   const [defaultWorkingDir, setDefaultWorkingDir] = useState('D:\\Workspace\\Code');
   const [artifactDir, setArtifactDir] = useState('%LOCALAPPDATA%\\AgentTeam\\artifacts');
   const [scopeOption, setScopeOption] = useState<FilesystemScopeOption>('full_pc');
-  const [profileMode, setProfileMode] = useState<RunnerProfileMode>('inherit_local');
-  const [defaultModel, setDefaultModel] = useState('Copilot CLI default');
+  const [mcpPolicy, setMcpPolicy] = useState<AgencyMcpPolicy>('explicit_only');
+  const [agencyProfile, setAgencyProfile] = useState('');
+  const [disableAutoUpdate, setDisableAutoUpdate] = useState(true);
+  const [sandboxShell, setSandboxShell] = useState(false);
+  const [defaultModel, setDefaultModel] = useState('auto');
   const [maxConcurrentRuns, setMaxConcurrentRuns] = useState(2);
   const [runTimeoutMinutes, setRunTimeoutMinutes] = useState(30);
   const [labelsInput, setLabelsInput] = useState('windows, local-pc');
@@ -150,6 +167,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const trimmedLauncher = launcherCommand.trim();
   const trimmedWorkDir = defaultWorkingDir.trim();
   const trimmedBffUrl = localBffUrl.trim();
+  const trimmedProfile = agencyProfile.trim();
 
   const parsedLabels = useMemo(
     () =>
@@ -162,8 +180,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
   const filesystemScopeText =
     scopeOption === 'full_pc'
-      ? 'Anywhere on local PC (subject to agent tool allowlist)'
-      : `Restricted to ${trimmedWorkDir || 'configured working directory'} (subject to allowlist)`;
+      ? 'Anywhere on local PC (--allow-all-paths, tool-allowlisted)'
+      : `Restricted to ${trimmedWorkDir || 'working directory'} (-C)`;
 
   const enrollmentCommand = useMemo(() => {
     const serverOrigin =
@@ -171,38 +189,82 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
         ? window.location.origin
         : 'https://agent-team.local';
     const args = [
-      `${trimmedLauncher || 'agency copilot'} runner enroll`,
+      'agent-team-runner enroll',
       `--server "${serverOrigin}"`,
       `--token "${pairingToken}"`,
       `--name "${trimmedName || 'Local PC Runner'}"`,
+      `--engine-cmd "${trimmedLauncher || 'agency copilot'}"`,
+      `--protocol ${executionProtocol}`,
       `--cwd "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`,
       `--max-concurrency ${maxConcurrentRuns}`,
       `--timeout ${runTimeoutMinutes}m`,
-      profileMode === 'isolated' ? '--isolated-profile' : '--inherit-local-profile',
     ];
-    if (defaultModel !== 'Copilot CLI default') {
-      args.push(`--model "${defaultModel}"`);
-    }
     return args.join(' ');
   }, [
-    trimmedLauncher,
     pairingToken,
     trimmedName,
+    trimmedLauncher,
+    executionProtocol,
     trimmedWorkDir,
     maxConcurrentRuns,
     runTimeoutMinutes,
-    profileMode,
+  ]);
+
+  const perRunInvocationPreview = useMemo(() => {
+    const base = trimmedLauncher || 'agency copilot';
+    const parts: string[] = [base];
+    if (executionProtocol === 'acp') {
+      parts.push('--acp');
+    } else {
+      parts.push('-p "<task-objective>"', '--output-format json', '--stream on', '--no-ask-user');
+    }
+    parts.push('--session-id "<run-uuid>"', `-C "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`, '--trust-folder');
+    if (disableAutoUpdate) parts.push('--no-auto-update');
+    if (mcpPolicy === 'explicit_only') {
+      parts.push('--no-default-mcps');
+    } else if (mcpPolicy === 'profile_only') {
+      parts.push(`--profile-only "${trimmedProfile || 'default'}"`);
+    }
+    if (scopeOption === 'full_pc') parts.push('--allow-all-paths');
+    if (sandboxShell) parts.push('--sandbox');
+    if (defaultModel && defaultModel !== 'auto') parts.push(`--model "${defaultModel}"`);
+    parts.push('--usage-output-file "<artifact-dir>\\usage.json"');
+    return parts.join(' ');
+  }, [
+    trimmedLauncher,
+    executionProtocol,
+    trimmedWorkDir,
+    disableAutoUpdate,
+    mcpPolicy,
+    trimmedProfile,
+    scopeOption,
+    sandboxShell,
     defaultModel,
   ]);
+
+  const capabilities = useMemo(
+    () => [
+      'Real task execution',
+      executionProtocol === 'acp' ? 'ACP JSON-RPC streaming' : 'JSONL event streaming',
+      'Artifact export',
+      'Cancellation',
+      'Scheduled triggers',
+    ],
+    [executionProtocol]
+  );
 
   const handleApplyPreset = (preset: RunnerPreset) => {
     setName(preset.name);
     setDefaultWorkingDir(preset.workingDir);
     setLauncherCommand(preset.launcherCommand);
+    setExecutionProtocol(preset.executionProtocol);
+    setMcpPolicy(preset.mcpPolicy);
+    setAgencyProfile(preset.agencyProfile ?? '');
+    setDisableAutoUpdate(preset.disableAutoUpdate);
+    setSandboxShell(preset.sandboxShell);
     setMaxConcurrentRuns(preset.maxConcurrentRuns);
     setRunTimeoutMinutes(preset.runTimeoutMinutes);
     setScopeOption(preset.scope);
-    setProfileMode(preset.profileMode);
     setLabelsInput(preset.labels);
     setNotice(null);
   };
@@ -213,11 +275,16 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
       return;
     }
     if (!trimmedLauncher) {
-      setNotice('Please specify the Copilot CLI / Agency launcher command.');
+      setNotice('Please specify the Agency / Copilot CLI launcher command.');
       return;
     }
     if (!trimmedWorkDir) {
       setNotice('Please specify a default working directory.');
+      return;
+    }
+    if (mcpPolicy === 'profile_only' && !trimmedProfile) {
+      setNotice('Specify an Agency profile name when using --profile-only.');
+      setShowAdvanced(true);
       return;
     }
     if (
@@ -246,7 +313,10 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const handleRunPreflight = () => {
     const checkedAt = new Date().toISOString();
 
-    if (!trimmedLauncher.toLowerCase().includes('agency') && !trimmedLauncher.toLowerCase().includes('copilot')) {
+    if (
+      !trimmedLauncher.toLowerCase().includes('agency') &&
+      !trimmedLauncher.toLowerCase().includes('copilot')
+    ) {
       setCheckResult({
         ok: false,
         checkedAt,
@@ -262,8 +332,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     const hostMetadata: RunnerHostMetadata = {
       hostname: `LOCAL-PC-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
       os: 'Windows 11 (arm64) · PowerShell 7.4',
-      agencyVersion: '1.14.2',
-      copilotCliVersion: '0.0.412',
+      agencyVersion: '2026.12.14.5',
+      copilotCliVersion: '1.0.124',
       authStatus: 'authenticated',
     };
 
@@ -274,12 +344,16 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
       hostMetadata,
       details: [
         `Host detected: ${hostMetadata.hostname} (${hostMetadata.os})`,
-        `CLI resolved: ${trimmedLauncher} (Agency v${hostMetadata.agencyVersion}, Copilot CLI v${hostMetadata.copilotCliVersion})`,
-        'Local Copilot CLI auth verified on host (no credentials transmitted to browser)',
-        `Working directory accessible: ${trimmedWorkDir}`,
-        `Guardrails active: max ${maxConcurrentRuns} concurrent run${maxConcurrentRuns > 1 ? 's' : ''}, ${runTimeoutMinutes}m timeout, ${
-          profileMode === 'inherit_local' ? 'local MCP/profile inherited' : 'isolated profile'
-        }`,
+        `Engine verified: ${trimmedLauncher} (Agency ${hostMetadata.agencyVersion}, Copilot CLI ${hostMetadata.copilotCliVersion})`,
+        `Protocol verified: ${
+          executionProtocol === 'acp'
+            ? 'ACP server (--acp)'
+            : 'JSONL headless (--output-format json --stream on --no-ask-user)'
+        } with --session-id correlation`,
+        'Local Copilot auth verified on host (no tokens transmitted to browser)',
+        `Policy: ${formatMcpPolicyShort(mcpPolicy, trimmedProfile)}${
+          disableAutoUpdate ? ' · --no-auto-update' : ''
+        }${sandboxShell ? ' · --sandbox' : ''} · max ${maxConcurrentRuns} concurrent (${runTimeoutMinutes}m timeout)`,
       ],
     });
   };
@@ -291,11 +365,15 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
       connectionMode,
       localBffUrl: connectionMode === 'local_bff' ? trimmedBffUrl : undefined,
       launcherCommand: trimmedLauncher,
+      executionProtocol,
       defaultWorkingDir: trimmedWorkDir,
       artifactDir,
       filesystemScope: filesystemScopeText,
       defaultModel,
-      profileMode,
+      mcpPolicy,
+      agencyProfile: mcpPolicy === 'profile_only' ? trimmedProfile : undefined,
+      disableAutoUpdate,
+      sandboxShell,
       maxConcurrentRuns,
       runTimeoutMinutes,
       labels: parsedLabels,
@@ -324,7 +402,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
             </h2>
             <p className="card-subtitle">
               Guided 3-step flow: <strong>Configure → Pair &amp; Verify → Register</strong>. Connects
-              your PC’s <strong>Copilot CLI wrapped by Agency</strong> without exposing local tokens.
+              your PC’s <strong>agency copilot</strong> CLI without exposing local tokens.
             </p>
           </div>
           <button
@@ -446,13 +524,13 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 <div className="config-group">
                   <div className="config-group-header">
                     <span className="config-group-title">
-                      <Terminal size={13} aria-hidden="true" /> Workspace &amp; Copilot CLI
+                      <Terminal size={13} aria-hidden="true" /> Workspace &amp; Agency Copilot CLI
                     </span>
                   </div>
 
                   <div className="grid-two">
                     <div className="field">
-                      <label htmlFor="runner-modal-cwd">Default Working Directory</label>
+                      <label htmlFor="runner-modal-cwd">Default Working Dir (-C)</label>
                       <input
                         id="runner-modal-cwd"
                         className="input mono"
@@ -482,8 +560,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       value={scopeOption}
                       onChange={(e) => setScopeOption(e.target.value as FilesystemScopeOption)}
                     >
-                      <option value="full_pc">Full Local PC (MVP default, tool-allowlisted)</option>
-                      <option value="working_dir_only">Restricted to Default Working Directory</option>
+                      <option value="full_pc">Full Local PC (--allow-all-paths, MVP default)</option>
+                      <option value="working_dir_only">Working Directory Only (-C)</option>
                     </select>
                   </div>
                 </div>
@@ -498,12 +576,12 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   >
                     <span className="config-group-title">
                       <SlidersHorizontal size={13} aria-hidden="true" />
-                      Advanced Settings (Guardrails, Model &amp; Profile)
+                      Advanced Settings (Protocol, Agency MCP &amp; Guardrails)
                     </span>
                     <span className="row" style={{ gap: 6 }}>
                       <span className="muted" style={{ fontSize: 11.5 }}>
-                        {maxConcurrentRuns} concurrent · {runTimeoutMinutes}m ·{' '}
-                        {profileMode === 'inherit_local' ? 'Local MCPs' : 'Isolated'}
+                        {executionProtocol.toUpperCase()} · {formatMcpPolicyShort(mcpPolicy, trimmedProfile)} ·{' '}
+                        {maxConcurrentRuns}×{runTimeoutMinutes}m
                       </span>
                       {showAdvanced ? (
                         <ChevronDown size={15} aria-hidden="true" />
@@ -514,10 +592,28 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   </button>
 
                   {showAdvanced && (
-                    <div className="form-grid" style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
+                    <div
+                      className="form-grid"
+                      style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}
+                    >
                       <div className="grid-two">
                         <div className="field">
-                          <label htmlFor="runner-modal-model">Default Model</label>
+                          <label htmlFor="runner-modal-proto">Execution Protocol</label>
+                          <select
+                            id="runner-modal-proto"
+                            className="select"
+                            value={executionProtocol}
+                            onChange={(e) =>
+                              setExecutionProtocol(e.target.value as RunnerExecutionProtocol)
+                            }
+                          >
+                            <option value="jsonl">JSONL Headless (--output-format json)</option>
+                            <option value="acp">ACP Server (--acp)</option>
+                          </select>
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor="runner-modal-model">Default Model (--model)</label>
                           <select
                             id="runner-modal-model"
                             className="select"
@@ -525,25 +621,123 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                             onChange={(e) => setDefaultModel(e.target.value)}
                           >
                             {MODEL_OPTIONS.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
+                              <option key={m.value} value={m.value}>
+                                {m.label}
                               </option>
                             ))}
                           </select>
                         </div>
+                      </div>
 
+                      <div className="grid-two">
                         <div className="field">
-                          <label htmlFor="runner-modal-profile">Profile &amp; MCP Config</label>
+                          <label htmlFor="runner-modal-mcp">Agency MCP &amp; Config Policy</label>
                           <select
-                            id="runner-modal-profile"
+                            id="runner-modal-mcp"
                             className="select"
-                            value={profileMode}
-                            onChange={(e) => setProfileMode(e.target.value as RunnerProfileMode)}
+                            value={mcpPolicy}
+                            onChange={(e) => setMcpPolicy(e.target.value as AgencyMcpPolicy)}
                           >
-                            <option value="inherit_local">Inherit local ~/.copilot &amp; MCPs</option>
-                            <option value="isolated">Isolated workspace profile</option>
+                            <option value="explicit_only">
+                              Explicit allowlist only (--no-default-mcps)
+                            </option>
+                            <option value="base_config">Base Agency config (default MCPs)</option>
+                            <option value="profile_only">Named profile only (--profile-only)</option>
                           </select>
                         </div>
+
+                        {mcpPolicy === 'profile_only' ? (
+                          <div className="field">
+                            <label htmlFor="runner-modal-profile-name">Agency Profile Name</label>
+                            <input
+                              id="runner-modal-profile-name"
+                              className="input mono"
+                              placeholder="e.g., build-ci"
+                              value={agencyProfile}
+                              onChange={(e) => setAgencyProfile(e.target.value)}
+                            />
+                          </div>
+                        ) : (
+                          <div className="field">
+                            <label htmlFor="runner-modal-labels">Labels (comma-separated)</label>
+                            <input
+                              id="runner-modal-labels"
+                              className="input"
+                              placeholder="windows, primary"
+                              value={labelsInput}
+                              onChange={(e) => setLabelsInput(e.target.value)}
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {mcpPolicy === 'profile_only' && (
+                        <div className="field">
+                          <label htmlFor="runner-modal-labels">Labels (comma-separated)</label>
+                          <input
+                            id="runner-modal-labels"
+                            className="input"
+                            placeholder="windows, primary"
+                            value={labelsInput}
+                            onChange={(e) => setLabelsInput(e.target.value)}
+                          />
+                        </div>
+                      )}
+
+                      <div className="grid-two">
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 8,
+                            padding: '9px 11px',
+                            borderRadius: 9,
+                            border: '1px solid var(--border-subtle)',
+                            background: 'var(--bg-surface)',
+                            cursor: 'pointer',
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={disableAutoUpdate}
+                            onChange={(e) => setDisableAutoUpdate(e.target.checked)}
+                          />
+                          <span>
+                            Disable CLI auto-update (<code className="mono">--no-auto-update</code>)
+                            <div className="muted" style={{ fontWeight: 400, marginTop: 2 }}>
+                              Prevents unattended runs from stalling on download retries.
+                            </div>
+                          </span>
+                        </label>
+
+                        <label
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 8,
+                            padding: '9px 11px',
+                            borderRadius: 9,
+                            border: '1px solid var(--border-subtle)',
+                            background: 'var(--bg-surface)',
+                            cursor: 'pointer',
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={sandboxShell}
+                            onChange={(e) => setSandboxShell(e.target.checked)}
+                          />
+                          <span>
+                            OS shell sandbox (<code className="mono">--sandbox</code>)
+                            <div className="muted" style={{ fontWeight: 400, marginTop: 2 }}>
+                              Isolates shell commands inside Copilot CLI’s OS-level sandbox.
+                            </div>
+                          </span>
+                        </label>
                       </div>
 
                       <div className="grid-two">
@@ -577,27 +771,18 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                         </div>
                       </div>
 
-                      <div className="grid-two">
-                        <div className="field">
-                          <label htmlFor="runner-modal-artifacts">Artifact Directory</label>
-                          <input
-                            id="runner-modal-artifacts"
-                            className="input mono"
-                            value={artifactDir}
-                            onChange={(e) => setArtifactDir(e.target.value)}
-                          />
-                        </div>
-
-                        <div className="field">
-                          <label htmlFor="runner-modal-labels">Labels (comma-separated)</label>
-                          <input
-                            id="runner-modal-labels"
-                            className="input"
-                            placeholder="windows, primary"
-                            value={labelsInput}
-                            onChange={(e) => setLabelsInput(e.target.value)}
-                          />
-                        </div>
+                      <div className="field">
+                        <label htmlFor="runner-modal-artifacts">Artifact Staging Directory</label>
+                        <input
+                          id="runner-modal-artifacts"
+                          className="input mono"
+                          value={artifactDir}
+                          onChange={(e) => setArtifactDir(e.target.value)}
+                        />
+                        <span className="field-hint">
+                          Captures <code>--share</code> reports, <code>--usage-output-file</code>{' '}
+                          metrics, and generated deliverables.
+                        </span>
                       </div>
                     </div>
                   )}
@@ -626,7 +811,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     <div className="row-between">
                       <span className="row" style={{ gap: 6, fontWeight: 700, fontSize: 13 }}>
                         <Terminal size={14} aria-hidden="true" />
-                        Run this one-time pairing command in PowerShell on your PC
+                        1. Pair the local runner daemon in PowerShell
                       </span>
                       <button
                         type="button"
@@ -648,8 +833,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       {enrollmentCommand}
                     </pre>
                     <span className="muted">
-                      Outbound-only pairing: no inbound firewall ports required, and your Copilot CLI
-                      auth tokens stay strictly on your local PC.
+                      Outbound-only daemon enrollment: no inbound firewall ports required, and
+                      Copilot CLI auth stays strictly on your local PC.
                     </span>
                   </div>
                 ) : (
@@ -661,12 +846,22 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   </div>
                 )}
 
+                <div className="desk-bubble" style={{ gap: 6 }}>
+                  <div className="desk-bubble-label">
+                    <span>Per-Run Engine Invocation Preview (spawned by runner)</span>
+                    <span className="mono">{executionProtocol.toUpperCase()}</span>
+                  </div>
+                  <pre className="code-block" style={{ margin: 0, fontSize: 11.5 }}>
+                    {perRunInvocationPreview}
+                  </pre>
+                </div>
+
                 <div className="banner banner-info">
                   <div>
                     <strong>Pre-Flight &amp; Auto-Detection Check</strong>
                     <div className="muted" style={{ color: 'inherit', marginTop: 2 }}>
-                      Verifies outbound heartbeat, resolves <code>{trimmedLauncher}</code>, checks
-                      local Copilot auth health, and confirms working directory access.
+                      Verifies daemon heartbeat, resolves <code>{trimmedLauncher}</code>, checks
+                      local Copilot auth, and validates <code>{trimmedWorkDir}</code>.
                     </div>
                   </div>
                   <button
@@ -705,7 +900,9 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     type="button"
                     className="btn btn-primary"
                     disabled={!checkResult?.ok}
-                    title={!checkResult?.ok ? 'Run and pass the handshake verification first' : undefined}
+                    title={
+                      !checkResult?.ok ? 'Run and pass the handshake verification first' : undefined
+                    }
                     onClick={() => setStep(3)}
                   >
                     Continue to Register
@@ -720,10 +917,10 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   <div>
                     <strong>{trimmedName} is verified and ready to enroll</strong>
                     <div style={{ marginTop: 4 }}>
-                      Launcher: <span className="mono">{trimmedLauncher}</span> · Working dir:{' '}
-                      <span className="mono">{trimmedWorkDir}</span> · Guardrails: max{' '}
-                      <strong>{maxConcurrentRuns}</strong> concurrent,{' '}
-                      <strong>{runTimeoutMinutes}m</strong> timeout.
+                      Engine: <span className="mono">{trimmedLauncher}</span> (
+                      {executionProtocol.toUpperCase()}) · Policy:{' '}
+                      <span className="mono">{formatMcpPolicyShort(mcpPolicy, trimmedProfile)}</span>{' '}
+                      · Max <strong>{maxConcurrentRuns}</strong> concurrent ({runTimeoutMinutes}m)
                     </div>
                   </div>
                 </div>
@@ -738,8 +935,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     </div>
                     <div className="muted" style={{ color: 'var(--text-secondary)' }}>
                       <strong>{checkResult.hostMetadata.hostname}</strong> ·{' '}
-                      {checkResult.hostMetadata.os} · Agency v{checkResult.hostMetadata.agencyVersion}{' '}
-                      · Copilot CLI v{checkResult.hostMetadata.copilotCliVersion}
+                      {checkResult.hostMetadata.os} · Agency {checkResult.hostMetadata.agencyVersion}{' '}
+                      · Copilot CLI {checkResult.hostMetadata.copilotCliVersion}
                     </div>
                   </div>
                 )}
@@ -799,11 +996,14 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 </div>
 
                 <div className="runner-spec-cell">
-                  <span className="roster-config-key">CLI &amp; Model</span>
+                  <span className="roster-config-key">CLI &amp; Protocol</span>
                   <div className="roster-config-val mono">
                     {trimmedLauncher || 'agency copilot'}
                   </div>
-                  <div className="muted">{defaultModel}</div>
+                  <div className="muted">
+                    {executionProtocol === 'acp' ? 'ACP (--acp)' : 'JSONL'} · model:{' '}
+                    {defaultModel}
+                  </div>
                 </div>
 
                 <div className="runner-spec-cell">
@@ -813,13 +1013,14 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       aria-hidden="true"
                       style={{ verticalAlign: '-1px', marginRight: 3 }}
                     />
-                    Workspace
+                    Workspace (-C)
                   </span>
                   <div className="roster-config-val mono" style={{ wordBreak: 'break-all' }}>
                     {trimmedWorkDir || 'D:\\Workspace\\Code'}
                   </div>
                   <div className="muted">
-                    {scopeOption === 'full_pc' ? 'Full Local PC' : 'Working dir only'}
+                    {scopeOption === 'full_pc' ? '--allow-all-paths' : 'Dir only'}
+                    {sandboxShell ? ' · --sandbox' : ''}
                   </div>
                 </div>
 
@@ -830,13 +1031,14 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       aria-hidden="true"
                       style={{ verticalAlign: '-1px', marginRight: 3 }}
                     />
-                    Guardrails
+                    Policy &amp; Limits
                   </span>
                   <div className="roster-config-val">
                     Max {maxConcurrentRuns} · {runTimeoutMinutes}m
                   </div>
-                  <div className="muted">
-                    {profileMode === 'inherit_local' ? 'Local MCPs' : 'Isolated'}
+                  <div className="muted mono" style={{ fontSize: 11 }}>
+                    {formatMcpPolicyShort(mcpPolicy, trimmedProfile)}
+                    {disableAutoUpdate ? ' · no-auto-update' : ''}
                   </div>
                 </div>
               </div>
@@ -858,15 +1060,15 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     <span>Auth verified</span>
                   </div>
                   <div style={{ fontSize: 12 }}>
-                    <strong>{checkResult.hostMetadata.hostname}</strong> · Agency v
-                    {checkResult.hostMetadata.agencyVersion} · Copilot v
+                    <strong>{checkResult.hostMetadata.hostname}</strong> · Agency{' '}
+                    {checkResult.hostMetadata.agencyVersion} · Copilot{' '}
                     {checkResult.hostMetadata.copilotCliVersion}
                   </div>
                 </div>
               )}
 
               <div className="chip-list">
-                {RUNNER_CAPABILITIES.map((cap) => (
+                {capabilities.map((cap) => (
                   <span key={cap} className="badge badge-success">
                     <CheckCircle2 size={11} aria-hidden="true" /> {cap}
                   </span>
