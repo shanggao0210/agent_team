@@ -12,6 +12,25 @@ public static class SeedDataFactory
         return $"{char.ToUpperInvariant(parts[0][0])}{char.ToUpperInvariant(parts[1][0])}";
     }
 
+    /// <summary>
+    /// Clean initial baseline for real Local and Remote (Azure) modes:
+    /// zero pre-seeded Local PC runners, agents, tasks, runs, or schedules —
+    /// keeps only the post-MVP adapter placeholders so the user registers their real Local PC runner from scratch.
+    /// </summary>
+    public static WorkspaceSnapshot CreateCleanBaseline()
+    {
+        var defaultSeed = CreateDefaultSeed();
+        return new WorkspaceSnapshot
+        {
+            Agents = [],
+            Runtimes = defaultSeed.Runtimes.Where(r => !r.IsMvpSupported).ToList(),
+            Tasks = [],
+            Runs = [],
+            Schedules = [],
+            AuditEvents = []
+        };
+    }
+
     public static WorkspaceSnapshot CreateDefaultSeed()
     {
         var now = DateTimeOffset.UtcNow;

@@ -8,7 +8,6 @@ import {
   Star,
   Terminal,
 } from 'lucide-react';
-import { apiClient } from '../api/client';
 import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
@@ -16,10 +15,14 @@ import { formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
 
-function downloadArtifact(artifact: ArtifactRecord, backendConnected: boolean) {
-  if (backendConnected) {
+function downloadArtifact(
+  artifact: ArtifactRecord,
+  useBackendDownload: boolean,
+  getDownloadUrl: (runId: string, artifactId: string) => string
+) {
+  if (useBackendDownload) {
     const a = document.createElement('a');
-    a.href = apiClient.getArtifactDownloadUrl(artifact.runId, artifact.id);
+    a.href = getDownloadUrl(artifact.runId, artifact.id);
     a.download = artifact.name;
     document.body.appendChild(a);
     a.click();
@@ -48,7 +51,16 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   onRetryStarted,
   onFeedback,
 }) => {
-  const { tasks, agents, runtimes, retryRun, rateRun, backendConnected } = useAppStore();
+  const {
+    tasks,
+    agents,
+    runtimes,
+    retryRun,
+    rateRun,
+    appMode,
+    backendConnected,
+    getArtifactDownloadUrl,
+  } = useAppStore();
   const [activeTab, setActiveTab] = useState<'timeline' | 'logs' | 'artifacts'>('timeline');
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
@@ -322,7 +334,13 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          onClick={() => downloadArtifact(art, backendConnected)}
+                          onClick={() =>
+                            downloadArtifact(
+                              art,
+                              appMode !== 'simulate' && backendConnected,
+                              getArtifactDownloadUrl
+                            )
+                          }
                         >
                           <Download size={13} aria-hidden="true" /> Download
                         </button>

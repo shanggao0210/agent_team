@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   CheckCircle2,
   Cpu,
   Lock,
   Plus,
+  Trash2,
   Wifi,
   WifiOff,
   HelpCircle,
@@ -15,19 +17,67 @@ import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 
 export const ExecutionEnvironmentsPage: React.FC = () => {
-  const { agents, runtimes, setRuntimeConnectivity } = useAppStore();
+  const {
+    agents,
+    runtimes,
+    setRuntimeConnectivity,
+    checkRuntimeHealth,
+    deleteRuntime,
+  } = useAppStore();
 
   const [showRegisterModal, setShowRegisterModal] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{
+    type: 'success' | 'danger' | 'info';
+    text: string;
+  } | null>(null);
 
   const mvpRuntimes = runtimes.filter((r) => r.isMvpSupported);
   const futureRuntimes = runtimes.filter((r) => !r.isMvpSupported);
 
+  const handleCheckHealth = async (runtimeId: string) => {
+    setCheckingId(runtimeId);
+    try {
+      const res = await checkRuntimeHealth(runtimeId);
+      if (res) {
+        setNotice({
+          type: res.check.ok ? 'success' : 'danger',
+          text: res.check.summary,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        type: 'danger',
+        text: err instanceof Error ? err.message : 'Health check failed.',
+      });
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
+  const handleDeleteRuntime = async (runtimeId: string, name: string) => {
+    const res = await deleteRuntime(runtimeId);
+    if (!res.ok) {
+      setNotice({ type: 'danger', text: res.error ?? `Could not unregister "${name}".` });
+    } else {
+      setNotice({ type: 'info', text: `Unregistered Local PC runner "${name}".` });
+    }
+  };
+
   return (
     <div className="page-content">
       {notice && (
-        <div className="banner banner-success" role="status">
-          <span>{notice}</span>
+        <div
+          className={`banner ${
+            notice.type === 'danger'
+              ? 'banner-danger'
+              : notice.type === 'success'
+              ? 'banner-success'
+              : 'banner-info'
+          }`}
+          role="status"
+        >
+          <span>{notice.text}</span>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
@@ -69,8 +119,25 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
           </button>
         </div>
 
-        <div className="grid-cards">
-          {mvpRuntimes.map((rt) => {
+        {mvpRuntimes.length === 0 ? (
+          <div className="empty-state">
+            <Cpu size={28} aria-hidden="true" />
+            <h3>No Local PC runners registered yet</h3>
+            <p>
+              Register your PC’s <code>agency copilot</code> environment with a live pre-flight
+              check to start onboarding agents and executing local tasks.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setShowRegisterModal(true)}
+            >
+              <Plus size={14} aria-hidden="true" /> Register Local Runner
+            </button>
+          </div>
+        ) : (
+          <div className="grid-cards">
+            {mvpRuntimes.map((rt) => {
             const assignedTeammates = agents.filter((a) => a.defaultRuntimeId === rt.id);
             return (
               <article key={rt.id} className="workstation-card">
@@ -189,35 +256,57 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                 </div>
 
                 <div
-                  className="row"
+                  className="row-between"
                   style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}
                 >
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={checkingId === rt.id}
+                      onClick={() => void handleCheckHealth(rt.id)}
+                    >
+                      <Activity size={12} aria-hidden="true" />{' '}
+                      {checkingId === rt.id ? 'Checking…' : 'Check Health'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${rt.connectivity === 'online' ? '' : ''}`}
+                      onClick={() => void setRuntimeConnectivity(rt.id, 'online')}
+                    >
+                      <Wifi size={12} aria-hidden="true" /> Online
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${rt.connectivity === 'offline' ? 'btn-danger' : ''}`}
+                      onClick={() => void setRuntimeConnectivity(rt.id, 'offline')}
+                    >
+                      <WifiOff size={12} aria-hidden="true" /> Offline
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void setRuntimeConnectivity(rt.id, 'unknown')}
+                    >
+                      <HelpCircle size={12} aria-hidden="true" /> Unknown
+                    </button>
+                  </div>
+
                   <button
                     type="button"
-                    className={`btn btn-sm ${rt.connectivity === 'online' ? 'btn-primary' : ''}`}
-                    onClick={() => setRuntimeConnectivity(rt.id, 'online')}
+                    className="btn btn-danger btn-sm"
+                    title={`Unregister ${rt.name}`}
+                    aria-label={`Unregister ${rt.name}`}
+                    onClick={() => void handleDeleteRuntime(rt.id, rt.name)}
                   >
-                    <Wifi size={12} aria-hidden="true" /> Online
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${rt.connectivity === 'offline' ? 'btn-danger' : ''}`}
-                    onClick={() => setRuntimeConnectivity(rt.id, 'offline')}
-                  >
-                    <WifiOff size={12} aria-hidden="true" /> Simulate Offline
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setRuntimeConnectivity(rt.id, 'unknown')}
-                  >
-                    <HelpCircle size={12} aria-hidden="true" /> Stale / Unknown
+                    <Trash2 size={12} aria-hidden="true" />
                   </button>
                 </div>
               </article>
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Post-MVP Adapter Targets */}
@@ -274,7 +363,10 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
         <RegisterLocalRunnerModal
           onClose={() => setShowRegisterModal(false)}
           onRegistered={(runnerName) =>
-            setNotice(`Registered "${runnerName}" as an online Local PC runner.`)
+            setNotice({
+              type: 'success',
+              text: `Registered "${runnerName}" as a verified Local PC runner.`,
+            })
           }
         />
       )}

@@ -144,6 +144,13 @@ public sealed class AzurePostgresDataStore : IDataStore, IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task DeleteRuntimeAsync(string id, CancellationToken ct = default)
+    {
+        await using var cmd = DataSource.CreateCommand("DELETE FROM runtimes WHERE id = @id;");
+        cmd.Parameters.AddWithValue("id", id);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     // ---------- Tasks ----------
 
     public Task<List<TaskRecord>> GetTasksAsync(CancellationToken ct = default)

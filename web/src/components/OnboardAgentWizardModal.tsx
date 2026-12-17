@@ -32,7 +32,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   onClose,
   onCreated,
 }) => {
-  const { runtimes, createAgent, testAgentConfig } = useAppStore();
+  const { runtimes, createAgent, testAgentConfig, navigate } = useAppStore();
   const localRunners = runtimes.filter((r) => r.type === 'local_pc' && r.isMvpSupported);
 
   const [step, setStep] = useState<WizardStep>(1);
@@ -319,20 +319,39 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
 
                 <div className="field">
                   <label htmlFor="draft-runtime">
-                    Pinned Workstation Type & Default Runner
+                    Pinned Workstation Type &amp; Default Runner
                   </label>
-                  <select
-                    id="draft-runtime"
-                    className="select"
-                    value={draftRuntimeId}
-                    onChange={(e) => setDraftRuntimeId(e.target.value)}
-                  >
-                    {localRunners.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        Local PC — {r.name} ({r.connectivity})
-                      </option>
-                    ))}
-                  </select>
+                  {localRunners.length === 0 ? (
+                    <div className="banner banner-warning">
+                      <span>
+                        No Local PC runners registered yet. Register your PC runner in Execution
+                        Environments first so this agent can be tested and activated.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          onClose();
+                          navigate('environments');
+                        }}
+                      >
+                        Open Execution Environments
+                      </button>
+                    </div>
+                  ) : (
+                    <select
+                      id="draft-runtime"
+                      className="select"
+                      value={draftRuntimeId}
+                      onChange={(e) => setDraftRuntimeId(e.target.value)}
+                    >
+                      {localRunners.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          Local PC — {r.name} ({r.connectivity})
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <span className="field-hint">
                     Pinned to Local PC (Copilot CLI wrapped by Agency, full local PC access)
                     until manually changed.

@@ -9,19 +9,19 @@ Start or manage only the ASP.NET Core MVP backend and verify active providers vi
 
 ## Common Modes
 
-1. **Local resources + Simulated mode** *(zero external deps, safe testing)*:
+1. **Local mode (SQLite + Local Filesystem, clean empty team — no demo agents):**
    ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -ResourceMode Local -RunnerMode Simulated
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target backend -RunnerMode Simulated
    ```
 
-2. **Local resources + Real `agency copilot` mode** *(without simulate mode)*:
+2. **Local mode + Real `agency copilot` execution:**
    ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -ResourceMode Local -RunnerMode AgencyCopilot
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target backend -RunnerMode AgencyCopilot
    ```
 
-3. **Azure resources + Real `agency copilot` mode**:
+3. **Remote mode (Azure PostgreSQL, Blob Storage, Key Vault, Service Bus):**
    ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -ResourceMode Azure -RunnerMode AgencyCopilot
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Remote -Target backend -RunnerMode AgencyCopilot
    ```
    Requires Azure settings in `backend/src/AgentTeam.Api/appsettings.Azure.json` or env vars:
    - `AzureResources__Postgres__ConnectionString` (plus `AzureResources__Postgres__UseManagedIdentity`)
@@ -31,14 +31,13 @@ Start or manage only the ASP.NET Core MVP backend and verify active providers vi
 
 4. **Hybrid per-resource switching** *(mix Local and Azure per resource)*:
    ```powershell
-   # Example: Local SQLite DB + Azure Blob Storage, real agency copilot runner
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -ResourceMode Local -Storage Azure -RunnerMode AgencyCopilot
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target backend -Storage Azure -RunnerMode AgencyCopilot
    ```
    Individual override flags: `-Database`, `-Storage`, `-Secrets`, `-EventBus` (each accepts `Local` or `Azure`).
 
 5. **Custom port or isolated local SQLite data folder:**
    ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -BackendPort 5085 -DataDir "$env:TEMP\agent-team-scratch"
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target backend -BackendPort 5085 -DataDir "$env:TEMP\agent-team-scratch"
    ```
 
 6. **Check status or stop backend:**
@@ -59,9 +58,9 @@ After starting, confirm `/api/providers` reports the exact expected combination:
 
 ## Example Prompts
 
-- *"Start backend with local resources and simulate mode"*
-- *"Start backend without simulate mode (real agency copilot) using local resources"*
-- *"Start backend with Azure resources"*
+- *"Start backend in Local mode"*
+- *"Start backend in Local mode with real agency copilot"*
+- *"Start backend in Remote (Azure) mode"*
 - *"Start backend with local SQLite and Azure Blob Storage"*
 - *"Check backend status and active providers"*
 - *"Stop backend"*

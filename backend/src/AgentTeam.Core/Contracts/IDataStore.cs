@@ -21,6 +21,7 @@ public interface IDataStore
     Task<List<RuntimeInstance>> GetRuntimesAsync(CancellationToken ct = default);
     Task<RuntimeInstance?> GetRuntimeAsync(string id, CancellationToken ct = default);
     Task UpsertRuntimeAsync(RuntimeInstance runtime, CancellationToken ct = default);
+    Task DeleteRuntimeAsync(string id, CancellationToken ct = default);
 
     // Tasks
     Task<List<TaskRecord>> GetTasksAsync(CancellationToken ct = default);

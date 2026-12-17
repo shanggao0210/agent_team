@@ -7,46 +7,49 @@ description: Start, restart, inspect, or stop the Agent Team frontend, backend, 
 
 Use the project launcher script `.github/skills/start-agent-team/scripts/manage-dev.ps1` to start, switch modes, check status, or stop the Agent Team frontend (`web/`) and/or backend (`backend/src/AgentTeam.Api`).
 
-## Quick Mode Matrix
+## The Three Application Modes
+
+| Mode | Storage & Persistence | Initial Data | Command |
+|---|---|---|---|
+| **Simulate** | Browser cache (`localStorage`), no backend needed | Demo agents (`Maya`, `Liam`, `Sam`) & demo runs | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Simulate` |
+| **Local** | Local SQLite DB + Local Filesystem via backend (survives browser refresh & restart) | Clean team (zero demo agents; default runtimes ready) | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -RunnerMode AgencyCopilot` *(or `-RunnerMode Simulated`)* |
+| **Remote** | Azure resources (PostgreSQL, Blob Storage, Key Vault, Service Bus) | Clean team stored in Azure | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Remote -RunnerMode AgencyCopilot` |
+
+You can also switch between **Simulate**, **Local**, and **Remote** directly in the sidebar mode switcher.
+
+## Additional Commands
 
 | Goal | Command |
 |---|---|
-| **Full stack — Local resources + Simulated mode** *(default)* | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target all -ResourceMode Local -RunnerMode Simulated` |
-| **Full stack — Local resources + Real `agency copilot` (no simulate)** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target all -ResourceMode Local -RunnerMode AgencyCopilot` |
-| **Full stack — Azure resources + Real `agency copilot`** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target all -ResourceMode Azure -RunnerMode AgencyCopilot` |
-| **Full stack — Azure resources + Simulated mode** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target all -ResourceMode Azure -RunnerMode Simulated` |
-| **Hybrid — Local SQLite + Azure Blob Storage** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target all -ResourceMode Local -Storage Azure` |
-| **Frontend only (Browser Demo mode, no backend)** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target frontend` |
-| **Backend only** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target backend -ResourceMode Local -RunnerMode Simulated` |
+| **Hybrid — Local SQLite + Azure Blob Storage** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Storage Azure` |
+| **Remote frontend pointing to deployed Azure API** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Remote -Target frontend -RemoteApiUrl "https://<api>.azurecontainerapps.io/api"` |
+| **Backend only (Local, clean SQLite)** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target backend` |
 | **Check live status & active providers** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action status` |
 | **Stop running frontend/backend** | `.\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action stop -Target all` |
 
 ## Parameters
 
 - `-Action`: `start` | `restart` | `status` | `stop` (default: `start`)
-- `-Target`: `all` | `frontend` | `backend` (default: `all`)
-- `-ResourceMode`: `Local` (SQLite + Local Filesystem + Local Secrets + In-Memory Bus) | `Azure` (PostgreSQL + Blob Storage + Key Vault + Service Bus)
-- Per-resource overrides *(each `Local` or `Azure`, overrides `-ResourceMode`)*:
-  - `-Database`
-  - `-Storage`
-  - `-Secrets`
-  - `-EventBus`
-- `-RunnerMode`: `Simulated` (safe zero-cost simulation) | `AgencyCopilot` (real local `agency copilot` subprocess execution)
-- `-BackendPort` (default `5080`), `-FrontendPort` (default `5173`), `-DataDir` (optional custom SQLite/artifacts folder), `-NoBuild` (skip dotnet rebuild)
+- `-Mode`: `Simulate` | `Local` | `Remote` (default: `Local`)
+- `-Target`: `all` | `frontend` | `backend` (default: `all`; automatically `frontend` when `-Mode Simulate`)
+- Per-resource overrides *(each `Local` or `Azure`)*: `-ResourceMode`, `-Database`, `-Storage`, `-Secrets`, `-EventBus`
+- `-RunnerMode`: `Simulated` (safe zero-cost simulation) | `AgencyCopilot` (real local `agency copilot` execution)
+- `-RemoteApiUrl`: deployed Azure API URL for `-Mode Remote`
+- `-BackendPort` (default `5080`), `-FrontendPort` (default `5173`), `-DataDir`, `-SeedDemoData`, `-NoBuild`, `-BypassViteLock`
 
 ## Execution Rules
 
-1. Always confirm which combination the user requested (frontend only vs backend only vs both; `Local` vs `Azure` vs hybrid resources; `Simulated` vs `AgencyCopilot` runner). If unspecified, default to `-Target all -ResourceMode Local -RunnerMode Simulated`.
-2. When any resource is set to `Azure`, verify that the corresponding `AzureResources__*` environment variables or `backend/src/AgentTeam.Api/appsettings.Azure.json` values are configured before launching, and never print secrets.
-3. Run the script from the repository root. The script automatically starts the detached process(es), waits for HTTP readiness (`/api/health` and frontend `/`), prints PIDs, URLs, active provider summary (`/api/providers`), and log file paths under `$env:TEMP\agent-team-dev\`.
+1. Confirm which of the 3 modes the user wants (**Simulate**, **Local**, or **Remote**) and whether to use `Simulated` or `AgencyCopilot` runner execution. Default to `-Mode Local -RunnerMode Simulated` if unspecified.
+2. When using `-Mode Remote` or any `Azure` override, verify that `AzureResources__*` environment variables or `backend/src/AgentTeam.Api/appsettings.Azure.json` are configured before launching, and never print secrets.
+3. Run the script from the repository root. Logs and PID state are stored under `$env:TEMP\agent-team-dev\`.
 4. To stop services later, use `-Action stop` (never kill processes by generic name like `dotnet` or `node`).
 
 ## Example Prompts
 
-- *"Start frontend and backend with local resources and simulate mode"*
-- *"Start full stack with local resources and real agency copilot (no simulate mode)"*
-- *"Start full stack with Azure resources"*
-- *"Start the app with local SQLite and Azure Blob Storage"*
-- *"Restart backend without simulate mode"*
+- *"Start Agent Team in Simulate mode"*
+- *"Start Agent Team in Local mode"*
+- *"Start Agent Team in Local mode with real agency copilot"*
+- *"Start Agent Team in Remote mode (Azure)"*
+- *"Start with local SQLite and Azure Blob Storage"*
 - *"Check Agent Team dev status"*
 - *"Stop frontend and backend"*

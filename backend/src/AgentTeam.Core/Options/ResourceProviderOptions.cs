@@ -38,6 +38,12 @@ public sealed class ResourceProviderOptions
     public ResourceProviderKind? Secrets { get; set; }
     public ResourceProviderKind? EventBus { get; set; }
 
+    /// <summary>
+    /// When false (default for Local and Remote/Azure modes), first-boot initialization creates only
+    /// the default runtime registry with zero demo agents/tasks/runs.
+    /// </summary>
+    public bool SeedDemoData { get; set; } = false;
+
     public ResourceProviderKind EffectiveDatabase => Database ?? Mode;
     public ResourceProviderKind EffectiveStorage => Storage ?? Mode;
     public ResourceProviderKind EffectiveSecrets => Secrets ?? Mode;

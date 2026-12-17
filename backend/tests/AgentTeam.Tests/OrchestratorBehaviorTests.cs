@@ -17,10 +17,15 @@ public sealed class OrchestratorBehaviorTests : IDisposable
 {
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"at-orch-{Guid.NewGuid():N}");
 
-    private async Task<(TaskOrchestratorService Orchestrator, SqliteDataStore Store)> CreateOrchestratorAsync()
+    private async Task<(TaskOrchestratorService Orchestrator, SqliteDataStore Store)> CreateOrchestratorAsync(
+        bool seedDemoData = true)
     {
         var localOpts = Options.Create(new LocalResourceOptions { DataDirectory = _tempDir });
-        var providerOpts = Options.Create(new ResourceProviderOptions { Mode = ResourceProviderKind.Local });
+        var providerOpts = Options.Create(new ResourceProviderOptions
+        {
+            Mode = ResourceProviderKind.Local,
+            SeedDemoData = seedDemoData
+        });
         var runnerOpts = Options.Create(new RunnerOptions { ExecutionMode = RunnerExecutionMode.Simulated });
 
         var store = new SqliteDataStore(localOpts);
@@ -41,6 +46,68 @@ public sealed class OrchestratorBehaviorTests : IDisposable
 
         await orchestrator.InitializeAndSeedAsync();
         return (orchestrator, store);
+    }
+
+    [Fact]
+    public async Task Clean_Local_Init_Has_No_Demo_Agents_And_Zero_Preseeded_Local_Runners()
+    {
+        var (orch, _) = await CreateOrchestratorAsync(seedDemoData: false);
+        var snapshot = await orch.GetSnapshotAsync();
+
+        Assert.Empty(snapshot.Agents);
+        Assert.Empty(snapshot.Tasks);
+        Assert.Empty(snapshot.Runs);
+        Assert.Empty(snapshot.Schedules);
+        Assert.Equal(3, snapshot.Runtimes.Count);
+        Assert.DoesNotContain(snapshot.Runtimes, r => r.IsMvpSupported);
+    }
+
+    [Fact]
+    public async Task VerifyLocalRunner_Rejects_Nonexistent_Directory_And_Unknown_Binary()
+    {
+        var (orch, _) = await CreateOrchestratorAsync(seedDemoData: false);
+
+        var res = await orch.VerifyLocalRunnerAsync(new VerifyLocalRunnerRequest
+        {
+            Name = "Invalid Desk",
+            LauncherCommand = "definitely-not-a-real-binary-xyz",
+            DefaultWorkingDir = Path.Combine(_tempDir, "does-not-exist")
+        });
+
+        Assert.False(res.Ok);
+        Assert.Contains(res.Details, d => d.Contains("not found", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(res.Details, d => d.Contains("does not exist", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task Register_And_Unregister_Local_Runner_Enforces_Agent_Dependency_Guard()
+    {
+        var (orch, _) = await CreateOrchestratorAsync(seedDemoData: false);
+        var runner = await orch.RegisterLocalRunnerAsync(new RegisterLocalRunnerRequest
+        {
+            Name = "My Local PC",
+            DefaultWorkingDir = _tempDir
+        });
+
+        var agent = await orch.CreateAgentAsync(new CreateAgentRequest
+        {
+            Name = "Scout",
+            Role = "Analyst",
+            Instructions = "Inspect repos",
+            AllowedTools = ["fs_read"],
+            DefaultRuntimeId = runner.Id,
+            Lifecycle = "active"
+        });
+
+        // Cannot unregister while active agent references this runner
+        var blocked = await orch.UnregisterRuntimeAsync(runner.Id);
+        Assert.False(blocked.Ok);
+        Assert.Contains("Scout", blocked.Error, StringComparison.OrdinalIgnoreCase);
+
+        // Once archived, unregister succeeds
+        await orch.SetAgentLifecycleAsync(agent.Id, "archived");
+        var deleted = await orch.UnregisterRuntimeAsync(runner.Id);
+        Assert.True(deleted.Ok);
     }
 
     [Fact]

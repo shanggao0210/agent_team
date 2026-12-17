@@ -23,8 +23,8 @@ public static class WorkspaceEndpoints
         api.MapGet("/state", async (TaskOrchestratorService orchestrator, CancellationToken ct) =>
             Results.Ok(await orchestrator.GetSnapshotAsync(ct)));
 
-        api.MapPost("/reset", async (TaskOrchestratorService orchestrator, CancellationToken ct) =>
-            Results.Ok(await orchestrator.ResetDemoDataAsync(ct)));
+        api.MapPost("/reset", async (bool? seedDemo, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+            Results.Ok(await orchestrator.ResetWorkspaceAsync(seedDemo == true, ct)));
 
         // Server-Sent Events (SSE) live stream backed by IEventBus (Local Channel or Azure Service Bus)
         api.MapGet("/events/stream", async (HttpContext http, IEventBus eventBus, CancellationToken ct) =>

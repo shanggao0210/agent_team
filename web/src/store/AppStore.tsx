@@ -1,6 +1,19 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiClient } from '../api/client';
-import type { ProviderStatusDto } from '../api/client';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createApiClient } from '../api/client';
+import type {
+  DeleteRuntimeApiResult,
+  ProviderStatusDto,
+  RuntimeHealthApiResult,
+  VerifyLocalRunnerApiResult,
+} from '../api/client';
 import {
   INITIAL_AGENTS,
   INITIAL_AUDIT_EVENTS,
@@ -14,6 +27,7 @@ import type {
   AgencyMcpPolicy,
   AgentDefinition,
   AgentLifecycle,
+  AppMode,
   AuditEvent,
   AvatarStyle,
   CoachingNote,
@@ -34,7 +48,10 @@ import type {
 } from '../types/domain';
 import { isActiveRunState } from '../utils/performance';
 
-const STORAGE_KEY = 'agent-team-mvp-state-v6';
+const SIMULATE_STORAGE_KEY = 'agent-team-simulate-state-v1';
+const APP_MODE_KEY = 'agent-team-app-mode';
+const LAST_ENV_MODE_KEY = 'agent-team-last-env-mode';
+const REMOTE_API_URL_KEY = 'agent-team-remote-api-url';
 const THEME_KEY = 'agent-team-mvp-theme';
 
 interface PersistedState {
@@ -45,6 +62,15 @@ interface PersistedState {
   schedules: ScheduleRecord[];
   auditEvents: AuditEvent[];
 }
+
+const EMPTY_STATE: PersistedState = {
+  agents: [],
+  runtimes: [],
+  tasks: [],
+  runs: [],
+  schedules: [],
+  auditEvents: [],
+};
 
 export interface CreateAgentInput {
   name: string;
@@ -97,6 +123,19 @@ export interface TestAgentResult {
   details: string[];
 }
 
+export interface VerifyLocalRunnerInput {
+  name: string;
+  launcherCommand: string;
+  executionProtocol: RunnerExecutionProtocol;
+  defaultWorkingDir: string;
+  mcpPolicy: AgencyMcpPolicy;
+  agencyProfile?: string;
+  disableAutoUpdate: boolean;
+  sandboxShell: boolean;
+  maxConcurrentRuns: number;
+  runTimeoutMinutes: number;
+}
+
 export interface RegisterLocalRunnerInput {
   name: string;
   connectionMode: RunnerConnectionMode;
@@ -133,8 +172,16 @@ interface AppContextValue {
   activeWorkTab: WorkCenterTab;
   selectedRunId: string | null;
   isOnboardWizardOpen: boolean;
+  appMode: AppMode;
+  setAppMode: (mode: AppMode) => void;
+  remoteApiUrl: string;
+  setRemoteApiUrl: (url: string) => void;
   backendConnected: boolean;
+  connectionError: string | null;
+  providerMismatch: string | null;
   providerStatus: ProviderStatusDto | null;
+  retryConnection: () => void;
+  getArtifactDownloadUrl: (runId: string, artifactId: string) => string;
   theme: 'light' | 'dark';
   navigate: (screen: NavScreen, options?: NavigateOptions) => void;
   setActiveWorkTab: (tab: WorkCenterTab) => void;
@@ -170,7 +217,10 @@ interface AppContextValue {
     runtimeId: string,
     connectivity: RuntimeConnectivity
   ) => Promise<void>;
+  verifyLocalRunner: (input: VerifyLocalRunnerInput) => Promise<VerifyLocalRunnerApiResult>;
   registerLocalRunner: (input: RegisterLocalRunnerInput) => Promise<RuntimeInstance>;
+  checkRuntimeHealth: (runtimeId: string) => Promise<RuntimeHealthApiResult | null>;
+  deleteRuntime: (runtimeId: string) => Promise<DeleteRuntimeApiResult>;
   rateRun: (runId: string, rating: number) => Promise<void>;
   addCoachingNote: (
     agentId: string,
@@ -208,18 +258,41 @@ function computeNextOccurrence(frequency: ScheduleFrequency, runAt: string): str
   return next.toISOString();
 }
 
-function loadInitialState(): PersistedState {
+function parseAppMode(raw?: string | null): AppMode | null {
+  const v = raw?.trim().toLowerCase();
+  if (v === 'simulate' || v === 'local' || v === 'remote') return v;
+  return null;
+}
+
+function loadInitialAppMode(): AppMode {
+  const envMode = parseAppMode(import.meta.env.VITE_APP_MODE);
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as PersistedState;
-      if (Array.isArray(parsed.agents) && Array.isArray(parsed.runtimes)) {
-        return parsed;
-      }
+    const lastEnvMode = parseAppMode(localStorage.getItem(LAST_ENV_MODE_KEY));
+    if (envMode && envMode !== lastEnvMode) {
+      localStorage.setItem(LAST_ENV_MODE_KEY, envMode);
+      localStorage.setItem(APP_MODE_KEY, envMode);
+      return envMode;
     }
+    const stored = parseAppMode(localStorage.getItem(APP_MODE_KEY));
+    if (stored) return stored;
   } catch {
-    // Fall back to demo seed
+    // ignore
   }
+  return envMode ?? 'simulate';
+}
+
+function loadInitialRemoteUrl(): string {
+  const envUrl = (import.meta.env.VITE_REMOTE_API_BASE_URL as string | undefined)?.trim();
+  try {
+    const stored = localStorage.getItem(REMOTE_API_URL_KEY)?.trim();
+    if (stored) return stored;
+  } catch {
+    // ignore
+  }
+  return envUrl || '';
+}
+
+function createSimulateSeed(): PersistedState {
   return {
     agents: INITIAL_AGENTS,
     runtimes: INITIAL_RUNTIMES,
@@ -228,6 +301,21 @@ function loadInitialState(): PersistedState {
     schedules: INITIAL_SCHEDULES,
     auditEvents: INITIAL_AUDIT_EVENTS,
   };
+}
+
+function loadSimulateState(): PersistedState {
+  try {
+    const raw = localStorage.getItem(SIMULATE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as PersistedState;
+      if (Array.isArray(parsed.agents) && Array.isArray(parsed.runtimes)) {
+        return parsed;
+      }
+    }
+  } catch {
+    // fall back to demo seed
+  }
+  return createSimulateSeed();
 }
 
 function loadInitialTheme(): 'light' | 'dark' {
@@ -244,16 +332,25 @@ function loadInitialTheme(): 'light' | 'dark' {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<PersistedState>(loadInitialState);
+  const [appMode, setAppModeState] = useState<AppMode>(loadInitialAppMode);
+  const [remoteApiUrl, setRemoteApiUrlState] = useState<string>(loadInitialRemoteUrl);
+  const [connectNonce, setConnectNonce] = useState(0);
+
+  const [state, setState] = useState<PersistedState>(() =>
+    loadInitialAppMode() === 'simulate' ? loadSimulateState() : EMPTY_STATE
+  );
   const [activeScreen, setActiveScreen] = useState<NavScreen>('team');
   const [activeWorkTab, setActiveWorkTab] = useState<WorkCenterTab>('current');
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => {
-    const initialRuns = loadInitialState().runs;
+    if (loadInitialAppMode() !== 'simulate') return null;
+    const initialRuns = loadSimulateState().runs;
     const firstHistorical = initialRuns.find((r) => !isActiveRunState(r.state));
     return firstHistorical?.id ?? initialRuns[0]?.id ?? null;
   });
   const [isOnboardWizardOpen, setIsOnboardWizardOpen] = useState(false);
   const [backendConnected, setBackendConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [providerMismatch, setProviderMismatch] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusDto | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
 
@@ -261,54 +358,143 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const cancelledRunsRef = useRef<Set<string>>(new Set());
   const refreshTimerRef = useRef<number | null>(null);
 
+  const activeClient = useMemo(() => {
+    if (appMode === 'remote' && remoteApiUrl.trim()) {
+      return createApiClient(remoteApiUrl);
+    }
+    return createApiClient('/api');
+  }, [appMode, remoteApiUrl]);
+
+  const setAppMode = useCallback((nextMode: AppMode) => {
+    try {
+      localStorage.setItem(APP_MODE_KEY, nextMode);
+    } catch {
+      // ignore
+    }
+    setAppModeState(nextMode);
+    if (nextMode === 'simulate') {
+      const sim = loadSimulateState();
+      setState(sim);
+      setBackendConnected(false);
+      setProviderStatus(null);
+      setConnectionError(null);
+      setProviderMismatch(null);
+      const firstHistorical = sim.runs.find((r) => !isActiveRunState(r.state));
+      setSelectedRunId(firstHistorical?.id ?? sim.runs[0]?.id ?? null);
+    } else {
+      setState(EMPTY_STATE);
+      setSelectedRunId(null);
+      setBackendConnected(false);
+      setProviderStatus(null);
+      setConnectionError(null);
+      setProviderMismatch(null);
+    }
+  }, []);
+
+  const setRemoteApiUrl = useCallback((url: string) => {
+    const trimmed = url.trim();
+    try {
+      if (trimmed) {
+        localStorage.setItem(REMOTE_API_URL_KEY, trimmed);
+      } else {
+        localStorage.removeItem(REMOTE_API_URL_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    setRemoteApiUrlState(trimmed);
+    setConnectNonce((n) => n + 1);
+  }, []);
+
+  const retryConnection = useCallback(() => {
+    setConnectNonce((n) => n + 1);
+  }, []);
+
   const refreshFromBackend = useCallback(async () => {
-    const snapshot = await apiClient.getState();
+    const snapshot = await activeClient.getState();
     setState(snapshot);
     setSelectedRunId((prev) => {
       if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
       const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
       return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
     });
-  }, []);
+  }, [activeClient]);
 
-  // Connect to ASP.NET Core MVP backend & subscribe to SSE live updates
+  // Backend connection & SSE synchronization for Local and Remote modes
   useEffect(() => {
+    if (appMode === 'simulate') return;
+
     let active = true;
     let eventSource: EventSource | null = null;
 
     const connect = async () => {
       try {
         const [providers, snapshot] = await Promise.all([
-          apiClient.getProviders(),
-          apiClient.getState(),
+          activeClient.getProviders(),
+          activeClient.getState(),
         ]);
         if (!active) return;
+
+        const isAzureBackend =
+          providers.defaultMode.toLowerCase() === 'azure' ||
+          providers.database.toLowerCase().includes('azure');
+
+        if (appMode === 'local' && isAzureBackend) {
+          setProviderStatus(providers);
+          setProviderMismatch(
+            `Connected backend is running in Azure/Remote mode (${providers.database}). Restart backend in Local mode or switch the UI to Remote.`
+          );
+          setState(EMPTY_STATE);
+          setBackendConnected(false);
+          return;
+        }
+        if (appMode === 'remote' && !isAzureBackend) {
+          setProviderStatus(providers);
+          setProviderMismatch(
+            `Connected backend is running in Local mode (${providers.database}). Point Remote mode to your Azure backend URL or start the backend with Resources__Mode=Azure.`
+          );
+          setState(EMPTY_STATE);
+          setBackendConnected(false);
+          return;
+        }
+
+        setProviderMismatch(null);
 
         setProviderStatus(providers);
         setState(snapshot);
         setBackendConnected(true);
+        setConnectionError(null);
         setSelectedRunId((prev) => {
           if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
           const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
           return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
         });
 
-        eventSource = new EventSource(apiClient.getEventStreamUrl());
+        eventSource = new EventSource(activeClient.getEventStreamUrl());
         const scheduleRefresh = () => {
           if (refreshTimerRef.current !== null) return;
           refreshTimerRef.current = window.setTimeout(() => {
             refreshTimerRef.current = null;
             void refreshFromBackend().catch(() => {
-              // ignore transient polling error
+              // ignore transient refresh failure
             });
           }, 120);
         };
         eventSource.addEventListener('state_changed', scheduleRefresh);
         eventSource.addEventListener('run_updated', scheduleRefresh);
-      } catch {
+      } catch (err) {
         if (!active) return;
         setBackendConnected(false);
         setProviderStatus(null);
+        const targetLabel =
+          appMode === 'remote'
+            ? remoteApiUrl.trim() || '/api (Azure backend)'
+            : '/api (Local backend on http://localhost:5080)';
+        setConnectionError(
+          `Could not reach ${targetLabel}. ${
+            err instanceof Error ? err.message : 'Ensure the backend is running.'
+          }`
+        );
       }
     };
 
@@ -321,7 +507,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       eventSource?.close();
     };
-  }, [refreshFromBackend]);
+  }, [appMode, activeClient, remoteApiUrl, connectNonce, refreshFromBackend]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -332,14 +518,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [theme]);
 
+  // Persist browser cache ONLY in Simulate mode
   useEffect(() => {
-    if (backendConnected) return;
+    if (appMode !== 'simulate') return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(SIMULATE_STORAGE_KEY, JSON.stringify(state));
     } catch {
       // ignore
     }
-  }, [state, backendConnected]);
+  }, [state, appMode]);
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -387,11 +574,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const closeOnboardWizard = () => setIsOnboardWizardOpen(false);
   const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
 
-  // ---------- Mutations (Backend-first with offline fallback) ----------
+  const getArtifactDownloadUrl = useCallback(
+    (runId: string, artifactId: string) => activeClient.getArtifactDownloadUrl(runId, artifactId),
+    [activeClient]
+  );
+
+  // ---------- Mutations ----------
 
   const createAgent = async (input: CreateAgentInput): Promise<AgentDefinition> => {
-    if (backendConnected) {
-      const created = await apiClient.createAgent(input);
+    if (appMode !== 'simulate') {
+      const created = await activeClient.createAgent(input);
       await refreshFromBackend();
       return created;
     }
@@ -448,8 +640,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateAgent = async (agentId: string, input: UpdateAgentInput): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.updateAgent(agentId, input);
+    if (appMode !== 'simulate') {
+      await activeClient.updateAgent(agentId, input);
       await refreshFromBackend();
       return;
     }
@@ -491,8 +683,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const rollbackAgentVersion = async (agentId: string, targetVersion: number): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.rollbackAgentVersion(agentId, targetVersion);
+    if (appMode !== 'simulate') {
+      await activeClient.rollbackAgentVersion(agentId, targetVersion);
       await refreshFromBackend();
       return;
     }
@@ -526,8 +718,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const duplicateAgent = async (agentId: string): Promise<AgentDefinition | null> => {
-    if (backendConnected) {
-      const cloned = await apiClient.duplicateAgent(agentId);
+    if (appMode !== 'simulate') {
+      const cloned = await activeClient.duplicateAgent(agentId);
       await refreshFromBackend();
       return cloned;
     }
@@ -549,8 +741,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const setAgentLifecycle = async (agentId: string, lifecycle: AgentLifecycle): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.setAgentLifecycle(agentId, lifecycle);
+    if (appMode !== 'simulate') {
+      await activeClient.setAgentLifecycle(agentId, lifecycle);
       await refreshFromBackend();
       return;
     }
@@ -568,8 +760,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     allowedTools: string[],
     agentName: string
   ): Promise<TestAgentResult> => {
-    if (backendConnected) {
-      return apiClient.testAgentConfig(runtimeId, allowedTools, agentName);
+    if (appMode !== 'simulate') {
+      return activeClient.testAgentConfig(runtimeId, allowedTools, agentName);
     }
 
     const checkedAt = new Date().toISOString();
@@ -604,8 +796,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   };
 
-  // Offline-only simulated run timers (never used when ASP.NET Core backend is connected)
-  const scheduleOfflineRunExecution = (
+  const scheduleSimulateRunExecution = (
     runId: string,
     taskId: string,
     agent: AgentDefinition,
@@ -724,8 +915,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const startTask = async (
     input: CreateTaskInput
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
-    if (backendConnected) {
-      const res = await apiClient.startTask(input);
+    if (appMode !== 'simulate') {
+      const res = await activeClient.startTask(input);
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to start task.' };
       }
@@ -807,13 +998,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
 
     setSelectedRunId(runId);
-    scheduleOfflineRunExecution(runId, taskId, agent, runtime, newTask.objective, newTask.inputs);
+    scheduleSimulateRunExecution(runId, taskId, agent, runtime, newTask.objective, newTask.inputs);
     return { ok: true, run: newRun };
   };
 
   const cancelRun = async (runId: string): Promise<{ ok: boolean; message: string }> => {
-    if (backendConnected) {
-      const res = await apiClient.cancelRun(runId);
+    if (appMode !== 'simulate') {
+      const res = await activeClient.cancelRun(runId);
       await refreshFromBackend();
       return res;
     }
@@ -840,8 +1031,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const retryRun = async (
     runId: string
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
-    if (backendConnected) {
-      const res = await apiClient.retryRun(runId);
+    if (appMode !== 'simulate') {
+      const res = await activeClient.retryRun(runId);
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to retry run.' };
       }
@@ -864,8 +1055,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const createSchedule = async (input: CreateScheduleInput): Promise<ScheduleRecord> => {
-    if (backendConnected) {
-      const created = await apiClient.createSchedule(input);
+    if (appMode !== 'simulate') {
+      const created = await activeClient.createSchedule(input);
       await refreshFromBackend();
       return created;
     }
@@ -894,8 +1085,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const toggleScheduleEnabled = async (scheduleId: string): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.toggleSchedule(scheduleId);
+    if (appMode !== 'simulate') {
+      await activeClient.toggleSchedule(scheduleId);
       await refreshFromBackend();
       return;
     }
@@ -906,8 +1097,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteSchedule = async (scheduleId: string): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.deleteSchedule(scheduleId);
+    if (appMode !== 'simulate') {
+      await activeClient.deleteSchedule(scheduleId);
       await refreshFromBackend();
       return;
     }
@@ -920,8 +1111,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const triggerScheduleNow = async (
     scheduleId: string
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
-    if (backendConnected) {
-      const res = await apiClient.triggerScheduleNow(scheduleId);
+    if (appMode !== 'simulate') {
+      const res = await activeClient.triggerScheduleNow(scheduleId);
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to trigger schedule.' };
       }
@@ -946,8 +1137,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     runtimeId: string,
     connectivity: RuntimeConnectivity
   ): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.setRuntimeConnectivity(runtimeId, connectivity);
+    if (appMode !== 'simulate') {
+      await activeClient.setRuntimeConnectivity(runtimeId, connectivity);
       await refreshFromBackend();
       return;
     }
@@ -962,9 +1153,101 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
+  const verifyLocalRunner = async (
+    input: VerifyLocalRunnerInput
+  ): Promise<VerifyLocalRunnerApiResult> => {
+    if (appMode !== 'simulate') {
+      return activeClient.verifyLocalRunner(input);
+    }
+
+    const checkedAt = new Date().toISOString();
+    const launcher = input.launcherCommand.trim();
+    if (!launcher.toLowerCase().includes('agency') && !launcher.toLowerCase().includes('copilot')) {
+      return {
+        ok: false,
+        checkedAt,
+        summary: `Unrecognized CLI launcher "${launcher}".`,
+        details: [
+          'MVP Local PC runners require Copilot CLI wrapped by Agency (e.g., "agency copilot").',
+        ],
+      };
+    }
+
+    const hostMetadata: RunnerHostMetadata = {
+      hostname: `SIM-PC-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+      os: 'Simulated Local PC (Browser Cache)',
+      agencyVersion: '2026.12.14.5',
+      copilotCliVersion: '1.0.124',
+      authStatus: 'authenticated',
+    };
+    return {
+      ok: true,
+      checkedAt,
+      summary: `Simulated pre-flight passed for "${input.name}".`,
+      hostMetadata,
+      details: [
+        `Simulated host: ${hostMetadata.hostname}`,
+        `Launcher: ${launcher} (${input.executionProtocol.toUpperCase()})`,
+        `Working directory: ${input.defaultWorkingDir}`,
+      ],
+    };
+  };
+
+  const checkRuntimeHealth = async (runtimeId: string): Promise<RuntimeHealthApiResult | null> => {
+    if (appMode !== 'simulate') {
+      const result = await activeClient.checkRuntimeHealth(runtimeId);
+      await refreshFromBackend();
+      return result;
+    }
+
+    const rt = state.runtimes.find((r) => r.id === runtimeId);
+    if (!rt) return null;
+    const checkedAt = new Date().toISOString();
+    const updated: RuntimeInstance = { ...rt, connectivity: 'online', lastHeartbeatAt: checkedAt };
+    setState((prev) => ({
+      ...prev,
+      runtimes: prev.runtimes.map((r) => (r.id === runtimeId ? updated : r)),
+    }));
+    return {
+      runtime: updated,
+      check: {
+        ok: true,
+        checkedAt,
+        summary: `Simulated health check passed for "${rt.name}".`,
+        details: ['Simulate mode: runner marked online in browser cache.'],
+        hostMetadata: rt.hostMetadata,
+      },
+    };
+  };
+
+  const deleteRuntime = async (runtimeId: string): Promise<DeleteRuntimeApiResult> => {
+    if (appMode !== 'simulate') {
+      const res = await activeClient.deleteRuntime(runtimeId);
+      if (res.ok) await refreshFromBackend();
+      return res;
+    }
+
+    const dependent = state.agents.filter(
+      (a) => a.defaultRuntimeId === runtimeId && a.lifecycle !== 'archived'
+    );
+    if (dependent.length > 0) {
+      return {
+        ok: false,
+        error: `Reassign or archive agent(s) using this runner first (${dependent
+          .map((a) => a.name)
+          .join(', ')}).`,
+      };
+    }
+    setState((prev) => ({
+      ...prev,
+      runtimes: prev.runtimes.filter((r) => r.id !== runtimeId),
+    }));
+    return { ok: true };
+  };
+
   const registerLocalRunner = async (input: RegisterLocalRunnerInput): Promise<RuntimeInstance> => {
-    if (backendConnected) {
-      const created = await apiClient.registerLocalRunner(input);
+    if (appMode !== 'simulate') {
+      const created = await activeClient.registerLocalRunner(input);
       await refreshFromBackend();
       return created;
     }
@@ -1012,8 +1295,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const rateRun = async (runId: string, rating: number): Promise<void> => {
-    if (backendConnected) {
-      await apiClient.rateRun(runId, rating);
+    if (appMode !== 'simulate') {
+      await activeClient.rateRun(runId, rating);
       await refreshFromBackend();
       return;
     }
@@ -1030,8 +1313,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     text: string
   ): Promise<void> => {
     if (!text.trim()) return;
-    if (backendConnected) {
-      await apiClient.addCoachingNote(agentId, category, text);
+    if (appMode !== 'simulate') {
+      await activeClient.addCoachingNote(agentId, category, text);
       await refreshFromBackend();
       return;
     }
@@ -1050,11 +1333,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetDemoData = async (): Promise<void> => {
-    if (backendConnected) {
-      const fresh = await apiClient.resetDemoData();
+    if (appMode !== 'simulate') {
+      const fresh = await activeClient.resetWorkspace(false);
       setState(fresh);
-      const firstHistorical = fresh.runs.find((r) => !isActiveRunState(r.state));
-      setSelectedRunId(firstHistorical?.id ?? fresh.runs[0]?.id ?? null);
+      setSelectedRunId(null);
       setActiveWorkTab('current');
       setIsOnboardWizardOpen(false);
       setActiveScreen('team');
@@ -1065,21 +1347,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     timersRef.current.clear();
     cancelledRunsRef.current.clear();
     try {
-      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(SIMULATE_STORAGE_KEY);
     } catch {
       // ignore
     }
-    const fresh: PersistedState = {
-      agents: INITIAL_AGENTS,
-      runtimes: INITIAL_RUNTIMES,
-      tasks: INITIAL_TASKS,
-      runs: INITIAL_RUNS,
-      schedules: INITIAL_SCHEDULES,
-      auditEvents: INITIAL_AUDIT_EVENTS,
-    };
+    const fresh = createSimulateSeed();
     setState(fresh);
-    const firstHistorical = INITIAL_RUNS.find((r) => !isActiveRunState(r.state));
-    setSelectedRunId(firstHistorical?.id ?? INITIAL_RUNS[0]?.id ?? null);
+    const firstHistorical = fresh.runs.find((r) => !isActiveRunState(r.state));
+    setSelectedRunId(firstHistorical?.id ?? fresh.runs[0]?.id ?? null);
     setActiveWorkTab('current');
     setIsOnboardWizardOpen(false);
     setActiveScreen('team');
@@ -1093,8 +1368,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeWorkTab,
         selectedRunId,
         isOnboardWizardOpen,
+        appMode,
+        setAppMode,
+        remoteApiUrl,
+        setRemoteApiUrl,
         backendConnected,
+        connectionError,
+        providerMismatch,
         providerStatus,
+        retryConnection,
+        getArtifactDownloadUrl,
         theme,
         navigate,
         setActiveWorkTab,
@@ -1117,7 +1400,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteSchedule,
         triggerScheduleNow,
         setRuntimeConnectivity,
+        verifyLocalRunner,
         registerLocalRunner,
+        checkRuntimeHealth,
+        deleteRuntime,
         rateRun,
         addCoachingNote,
         resetDemoData,

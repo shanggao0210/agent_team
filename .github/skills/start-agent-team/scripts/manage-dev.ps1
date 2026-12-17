@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Start, stop, restart, or inspect Agent Team frontend and/or backend in any resource & runner mode.
+    Start, stop, restart, or inspect Agent Team in Simulate, Local, or Remote (Azure) mode.
 
 .EXAMPLE
-    .\manage-dev.ps1 -Action start -Target all -ResourceMode Local -RunnerMode Simulated
-    .\manage-dev.ps1 -Action start -Target all -ResourceMode Local -RunnerMode AgencyCopilot
-    .\manage-dev.ps1 -Action start -Target backend -ResourceMode Azure -RunnerMode AgencyCopilot
-    .\manage-dev.ps1 -Action start -Target backend -ResourceMode Local -Storage Azure
-    .\manage-dev.ps1 -Action start -Target frontend
+    .\manage-dev.ps1 -Action start -Mode Simulate
+    .\manage-dev.ps1 -Action start -Mode Local -RunnerMode Simulated
+    .\manage-dev.ps1 -Action start -Mode Local -RunnerMode AgencyCopilot
+    .\manage-dev.ps1 -Action start -Mode Remote -RunnerMode AgencyCopilot
+    .\manage-dev.ps1 -Action start -Mode Remote -Target frontend -RemoteApiUrl "https://my-api.azurecontainerapps.io/api"
     .\manage-dev.ps1 -Action status
     .\manage-dev.ps1 -Action stop -Target all
 #>
@@ -16,11 +16,14 @@ param(
     [ValidateSet('start', 'stop', 'status', 'restart')]
     [string]$Action = 'start',
 
+    [ValidateSet('Simulate', 'Local', 'Remote')]
+    [string]$Mode = 'Local',
+
     [ValidateSet('all', 'frontend', 'backend')]
     [string]$Target = 'all',
 
-    [ValidateSet('Local', 'Azure')]
-    [string]$ResourceMode = 'Local',
+    [ValidateSet('', 'Local', 'Azure')]
+    [string]$ResourceMode = '',
 
     [ValidateSet('', 'Local', 'Azure')]
     [string]$Database = '',
@@ -37,14 +40,31 @@ param(
     [ValidateSet('Simulated', 'AgencyCopilot')]
     [string]$RunnerMode = 'Simulated',
 
+    [string]$RemoteApiUrl = '',
     [int]$BackendPort = 5080,
     [int]$FrontendPort = 5173,
     [string]$DataDir = '',
+    [switch]$SeedDemoData,
     [switch]$NoBuild,
     [switch]$BypassViteLock
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Derive effective resource mode & target from -Mode when not explicitly overridden
+$EffectiveResourceMode = if ($ResourceMode) {
+    $ResourceMode
+} elseif ($Mode -eq 'Remote') {
+    'Azure'
+} else {
+    'Local'
+}
+
+$EffectiveTarget = if ($Mode -eq 'Simulate' -and $Target -eq 'all') {
+    'frontend'
+} else {
+    $Target
+}
 
 # Resolve repo root relative to .github/skills/start-agent-team/scripts/manage-dev.ps1
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')
@@ -136,10 +156,10 @@ function Start-Backend {
         }
     }
 
-    $effDb = if ($Database) { $Database } else { $ResourceMode }
-    $effStorage = if ($Storage) { $Storage } else { $ResourceMode }
-    $effSecrets = if ($Secrets) { $Secrets } else { $ResourceMode }
-    $effBus = if ($EventBus) { $EventBus } else { $ResourceMode }
+    $effDb = if ($Database) { $Database } else { $EffectiveResourceMode }
+    $effStorage = if ($Storage) { $Storage } else { $EffectiveResourceMode }
+    $effSecrets = if ($Secrets) { $Secrets } else { $EffectiveResourceMode }
+    $effBus = if ($EventBus) { $EventBus } else { $EffectiveResourceMode }
 
     # Warn early if Azure providers are enabled without required env/config
     if ($effDb -eq 'Azure' -and -not $env:AzureResources__Postgres__ConnectionString) {
@@ -160,11 +180,12 @@ function Start-Backend {
     Remove-Item -Force -ErrorAction SilentlyContinue $outLog, $errLog
 
     $envMap = @{
-        'ASPNETCORE_URLS'       = "http://localhost:$BackendPort"
-        'Resources__Mode'       = $ResourceMode
-        'Runner__ExecutionMode' = $RunnerMode
+        'ASPNETCORE_URLS'         = "http://localhost:$BackendPort"
+        'Resources__Mode'         = $EffectiveResourceMode
+        'Resources__SeedDemoData' = if ($SeedDemoData) { 'true' } else { 'false' }
+        'Runner__ExecutionMode'   = $RunnerMode
     }
-    if ($ResourceMode -eq 'Azure') { $envMap['ASPNETCORE_ENVIRONMENT'] = 'Azure' }
+    if ($EffectiveResourceMode -eq 'Azure') { $envMap['ASPNETCORE_ENVIRONMENT'] = 'Azure' }
     if ($Database) { $envMap['Resources__Database'] = $Database }
     if ($Storage) { $envMap['Resources__Storage'] = $Storage }
     if ($Secrets) { $envMap['Resources__Secrets'] = $Secrets }
@@ -200,7 +221,7 @@ function Start-Backend {
         pid          = $proc.Id
         port         = $BackendPort
         url          = "http://localhost:$BackendPort"
-        resourceMode = $ResourceMode
+        resourceMode = $EffectiveResourceMode
         runnerMode   = $RunnerMode
         outLog       = $outLog
         errLog       = $errLog
@@ -241,39 +262,54 @@ function Start-Frontend {
     $errLog = Join-Path $RuntimeDir 'frontend.err.log'
     Remove-Item -Force -ErrorAction SilentlyContinue $outLog, $errLog
 
-    $savedTarget = [Environment]::GetEnvironmentVariable('VITE_API_TARGET', 'Process')
-    [Environment]::SetEnvironmentVariable('VITE_API_TARGET', "http://localhost:$BackendPort", 'Process')
+    $uiMode = $Mode.ToLowerInvariant()
+    $frontendEnv = @{
+        'VITE_API_TARGET' = "http://localhost:$BackendPort"
+        'VITE_APP_MODE'   = $uiMode
+    }
+    if ($RemoteApiUrl) {
+        $frontendEnv['VITE_REMOTE_API_BASE_URL'] = $RemoteApiUrl
+    }
 
-    $viteCmd = "npx vite --port $FrontendPort --strictPort"
+    $savedFeEnv = @{}
+    foreach ($k in $frontendEnv.Keys) {
+        $savedFeEnv[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, $frontendEnv[$k], 'Process')
+    }
+
+    $viteArgs = @('node_modules\vite\bin\vite.js', '--port', "$FrontendPort", '--strictPort')
     if ($BypassViteLock -or $FrontendPort -ne 5173) {
-        $viteCmd += " --bypass-lock"
+        $viteArgs += '--bypass-lock'
     }
 
     try {
-        $proc = Start-Process -FilePath 'cmd.exe' `
-            -ArgumentList @('/c', $viteCmd) `
+        $proc = Start-Process -FilePath 'node' `
+            -ArgumentList $viteArgs `
             -WorkingDirectory $FrontendDir `
             -RedirectStandardOutput $outLog `
             -RedirectStandardError $errLog `
             -WindowStyle Hidden `
             -PassThru
     } finally {
-        [Environment]::SetEnvironmentVariable('VITE_API_TARGET', $savedTarget, 'Process')
+        foreach ($k in $savedFeEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $savedFeEnv[$k], 'Process')
+        }
     }
 
     $state['frontend'] = @{
         pid         = $proc.Id
         port        = $FrontendPort
         url         = "http://localhost:$FrontendPort"
-        apiTarget   = "http://localhost:$BackendPort"
+        mode        = $Mode
+        apiTarget   = if ($RemoteApiUrl) { $RemoteApiUrl } else { "http://localhost:$BackendPort" }
         outLog      = $outLog
         errLog      = $errLog
         startedAt   = (Get-Date).ToString('O')
     }
     Write-DevState $state
 
-    Write-Host "Starting frontend (PID $($proc.Id)) on http://localhost:$FrontendPort ..." -ForegroundColor Cyan
-    $ready = Wait-HttpReady -Url "http://localhost:$FrontendPort/" -Process $proc -TimeoutSeconds 30
+    Write-Host "Starting frontend (PID $($proc.Id), mode=$Mode) on http://localhost:$FrontendPort ..." -ForegroundColor Cyan
+    $ready = Wait-HttpReady -Url "http://127.0.0.1:$FrontendPort/" -Process $proc -TimeoutSeconds 30
     if (-not $ready) {
         Write-Host "Frontend did not start within timeout. Recent logs:" -ForegroundColor Red
         if (Test-Path $errLog) { Get-Content $errLog -Tail 30 }
@@ -281,7 +317,7 @@ function Start-Frontend {
         exit 1
     }
 
-    Write-Host "Frontend READY at http://localhost:$FrontendPort (PID $($proc.Id), API proxy -> http://localhost:$BackendPort)" -ForegroundColor Green
+    Write-Host "Frontend READY at http://localhost:$FrontendPort (PID $($proc.Id), mode=$Mode)" -ForegroundColor Green
     Write-Host "  Logs: $outLog"
 }
 
@@ -319,12 +355,12 @@ switch ($Action) {
         Show-Status
     }
     'restart' {
-        Stop-Target -Which $Target
-        if ($Target -in @('all', 'backend')) { Start-Backend }
-        if ($Target -in @('all', 'frontend')) { Start-Frontend }
+        Stop-Target -Which $EffectiveTarget
+        if ($EffectiveTarget -in @('all', 'backend')) { Start-Backend }
+        if ($EffectiveTarget -in @('all', 'frontend')) { Start-Frontend }
     }
     'start' {
-        if ($Target -in @('all', 'backend')) { Start-Backend }
-        if ($Target -in @('all', 'frontend')) { Start-Frontend }
+        if ($EffectiveTarget -in @('all', 'backend')) { Start-Backend }
+        if ($EffectiveTarget -in @('all', 'frontend')) { Start-Frontend }
     }
 }

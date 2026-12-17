@@ -30,6 +30,10 @@ public interface IRuntimeAdapter
 {
     string RuntimeType { get; }
 
+    Task<VerifyLocalRunnerResult> ProbeAsync(
+        VerifyLocalRunnerRequest request,
+        CancellationToken ct = default);
+
     Task<TestAgentConfigResult> ValidateAsync(
         RuntimeInstance runtime,
         List<string> allowedTools,

@@ -9,23 +9,19 @@ Start or manage only the React + TypeScript + Vite frontend in `web/`.
 
 ## Common Modes
 
-1. **Frontend with default backend proxy (`http://localhost:5080`):**
+1. **Simulate mode (demo data in browser cache, no backend needed):**
    ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target frontend
-   ```
-   - Runs Vite at `http://localhost:5173` and proxies `/api` to `http://localhost:5080`.
-   - If the backend is not running, the UI automatically falls back to **Browser Demo** mode (`localStorage` persistence) without crashing.
-
-2. **Frontend on a custom port or pointing to a custom backend port:**
-   ```powershell
-   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Target frontend -FrontendPort 5178 -BackendPort 5080
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Simulate
    ```
 
-3. **Frontend pointing to a deployed Azure backend URL (direct foreground/custom env):**
+2. **Local mode (proxied to local backend at `http://localhost:5080`):**
    ```powershell
-   Set-Location web
-   $env:VITE_API_TARGET = "https://<your-backend-app>.azurecontainerapps.io"
-   npm run dev
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Local -Target frontend
+   ```
+
+3. **Remote mode (pointing directly to a deployed Azure backend URL):**
+   ```powershell
+   .\.github\skills\start-agent-team\scripts\manage-dev.ps1 -Action start -Mode Remote -Target frontend -RemoteApiUrl "https://<your-backend-app>.azurecontainerapps.io/api"
    ```
 
 4. **Check status or stop frontend:**
@@ -36,12 +32,12 @@ Start or manage only the React + TypeScript + Vite frontend in `web/`.
 
 ## Notes
 
-- Verify readiness at `http://localhost:<FrontendPort>/` and report the URL, PID, proxy target, and whether the sidebar shows `API · Live` or `Browser Demo`.
+- Verify readiness at `http://localhost:<FrontendPort>/` and report the URL, PID, and active UI mode (`Simulate`, `Local`, or `Remote`).
 - Install packages (`npm install` in `web/`) only if `web/node_modules` is missing.
 
 ## Example Prompts
 
-- *"Start frontend only"*
-- *"Start the web UI in browser demo mode without backend"*
-- *"Start frontend on port 5178 pointing to backend port 5080"*
+- *"Start frontend in Simulate mode"*
+- *"Start frontend in Local mode"*
+- *"Start frontend in Remote mode pointing to Azure"*
 - *"Stop frontend"*

@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgentTeam.Core.Contracts;
 using AgentTeam.Core.Models;
 using AgentTeam.Core.Options;
@@ -12,11 +15,12 @@ namespace AgentTeam.Infrastructure.Local.Runners;
 
 /// <summary>
 /// Local PC runtime adapter supporting:
-/// 1. Simulated mode (default): truthful step-by-step execution through real SQLite, artifact files, SSE, and cancellation.
-/// 2. AgencyCopilot mode: spawns real `agency copilot -p ... --output-format json --stream on --no-ask-user
+/// 1. Real PC pre-flight / health probing (`agency --version`, installed Copilot CLI version, working dir &amp; host checks).
+/// 2. Simulated mode: truthful step-by-step execution through real SQLite, artifact files, SSE, and cancellation.
+/// 3. AgencyCopilot mode: spawns real `agency copilot -p ... --output-format json --stream on --no-ask-user
 ///    --session-id &lt;runId&gt; -C &lt;cwd&gt; --trust-folder --no-auto-update` with process-tree cancellation and artifact capture.
 /// </summary>
-public sealed class LocalPcRuntimeAdapter : IRuntimeAdapter
+public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 {
     private readonly RunnerOptions _runnerOptions;
     private readonly LocalResourceOptions _localOptions;
@@ -37,28 +41,162 @@ public sealed class LocalPcRuntimeAdapter : IRuntimeAdapter
         _logger = logger;
     }
 
-    public Task<TestAgentConfigResult> ValidateAsync(
+    public async Task<VerifyLocalRunnerResult> ProbeAsync(
+        VerifyLocalRunnerRequest request,
+        CancellationToken ct = default)
+    {
+        var checkedAt = UtcNow();
+        var details = new List<string>();
+        var issues = new List<string>();
+
+        var launcher = string.IsNullOrWhiteSpace(request.LauncherCommand)
+            ? "agency copilot"
+            : request.LauncherCommand.Trim();
+        var (binaryName, _) = ParseLauncherCommand(launcher);
+
+        // 1. Probe real CLI executable (`<binary> --version`) with 8s timeout (never triggers copilot auto-update)
+        string? agencyVersion = null;
+        string? versionBanner = null;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = binaryName,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("--version");
+
+            using var proc = new Process { StartInfo = psi };
+            proc.Start();
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+            await proc.WaitForExitAsync(timeoutCts.Token);
+
+            var stdout = (await stdoutTask).Trim();
+            var stderr = (await stderrTask).Trim();
+            versionBanner = !string.IsNullOrWhiteSpace(stdout) ? stdout.Split('\n')[0].Trim() : stderr.Split('\n')[0].Trim();
+
+            if (proc.ExitCode == 0)
+            {
+                agencyVersion = ExtractVersion(versionBanner) ?? versionBanner;
+                details.Add($"CLI binary verified: \"{binaryName}\" -> {versionBanner}");
+            }
+            else
+            {
+                issues.Add($"CLI binary \"{binaryName} --version\" exited with code {proc.ExitCode}: {versionBanner}");
+            }
+        }
+        catch (Win32Exception)
+        {
+            issues.Add($"Executable \"{binaryName}\" was not found on PATH or at the configured path.");
+        }
+        catch (OperationCanceledException)
+        {
+            issues.Add($"Timed out running \"{binaryName} --version\" after 8 seconds.");
+        }
+        catch (Exception ex)
+        {
+            issues.Add($"Failed to execute \"{binaryName} --version\": {ex.Message}");
+        }
+
+        // 2. Detect real installed Copilot CLI version on disk (without triggering auto-update)
+        var copilotVersion = DetectInstalledCopilotCliVersion();
+        details.Add(copilotVersion is not null
+            ? $"Copilot CLI installation detected: v{copilotVersion} (~/.copilot-cli)"
+            : "Copilot CLI directory (~/.copilot-cli) not yet initialized; Agency will resolve on first run.");
+
+        // 3. Verify real Default Working Directory exists on this PC
+        var workDir = request.DefaultWorkingDir?.Trim() ?? "";
+        if (string.IsNullOrWhiteSpace(workDir))
+        {
+            issues.Add("Default working directory (-C) is required.");
+        }
+        else if (!Directory.Exists(workDir))
+        {
+            issues.Add($"Working directory \"{workDir}\" does not exist on this PC.");
+        }
+        else
+        {
+            details.Add($"Working directory verified on disk: {Path.GetFullPath(workDir)}");
+        }
+
+        // 4. Real host OS, architecture, and local auth folder presence (read-only; never reads/transmits tokens)
+        var hostname = Environment.MachineName;
+        var osDesc = $"{RuntimeInformation.OSDescription.Trim()} ({RuntimeInformation.OSArchitecture})";
+        var hasLocalAuth = DetectLocalAuthState();
+        details.Add($"Host verified: {hostname} ({osDesc})");
+        details.Add(hasLocalAuth
+            ? "Local Agency / Copilot configuration detected on host (credentials remain strictly local)."
+            : "Local Copilot config directory not detected yet — sign in via `agency copilot` before running live tasks.");
+
+        var mcpDesc = request.McpPolicy switch
+        {
+            "profile_only" => $"--profile-only {request.AgencyProfile ?? "<unset>"}",
+            "base_config" => "Base Agency config",
+            _ => "--no-default-mcps (explicit allowlist)"
+        };
+        details.Add($"Policy: {request.ExecutionProtocol.ToUpperInvariant()} · {mcpDesc}{(request.DisableAutoUpdate ? " · --no-auto-update" : "")}{(request.SandboxShell ? " · --sandbox" : "")} · max {request.MaxConcurrentRuns} concurrent ({request.RunTimeoutMinutes}m)");
+
+        var hostMetadata = new RunnerHostMetadata
+        {
+            Hostname = hostname,
+            Os = osDesc,
+            AgencyVersion = agencyVersion ?? "unknown",
+            CopilotCliVersion = copilotVersion ?? "managed-by-agency",
+            AuthStatus = hasLocalAuth ? "authenticated" : "unauthenticated"
+        };
+
+        if (issues.Count > 0)
+        {
+            return new VerifyLocalRunnerResult
+            {
+                Ok = false,
+                CheckedAt = checkedAt,
+                Summary = $"Pre-flight failed for \"{request.Name}\" ({issues.Count} issue{(issues.Count > 1 ? "s" : "")}).",
+                Details = [.. issues, .. details],
+                HostMetadata = hostMetadata
+            };
+        }
+
+        return new VerifyLocalRunnerResult
+        {
+            Ok = true,
+            CheckedAt = checkedAt,
+            Summary = $"Verified live on {hostname} — \"{request.Name}\" is ready.",
+            Details = details,
+            HostMetadata = hostMetadata
+        };
+    }
+
+    public async Task<TestAgentConfigResult> ValidateAsync(
         RuntimeInstance runtime,
         List<string> allowedTools,
         string agentName,
         CancellationToken ct = default)
     {
-        var checkedAt = DateTimeOffset.UtcNow.ToString("O");
+        var checkedAt = UtcNow();
         if (!runtime.IsMvpSupported)
         {
-            return Task.FromResult(new TestAgentConfigResult
+            return new TestAgentConfigResult
             {
                 Ok = false,
                 CheckedAt = checkedAt,
                 RuntimeName = runtime.Name,
                 Summary = $"{runtime.Name} is not connected in the MVP.",
                 Details = ["MVP supports Local PC runners only (Copilot CLI wrapped by Agency)."]
-            });
+            };
         }
 
         if (runtime.Connectivity != "online")
         {
-            return Task.FromResult(new TestAgentConfigResult
+            return new TestAgentConfigResult
             {
                 Ok = false,
                 CheckedAt = checkedAt,
@@ -67,28 +205,42 @@ public sealed class LocalPcRuntimeAdapter : IRuntimeAdapter
                 Details =
                 [
                     "Cannot validate or execute a test run while the Local PC runner is disconnected.",
-                    "Reconnect the runner in Execution Environments and retry."
+                    "Reconnect or run Check Health on the runner in Execution Environments and retry."
                 ]
-            });
+            };
         }
 
-        var details = new List<string>
+        var probe = await ProbeAsync(new VerifyLocalRunnerRequest
         {
-            $"Engine verified: {runtime.Engine} (mode: {_runnerOptions.ExecutionMode})",
-            $"Launcher: {runtime.LauncherCommand ?? "agency copilot"} · Protocol: {(runtime.ExecutionProtocol ?? "jsonl").ToUpperInvariant()}",
-            $"Working dir: {runtime.DefaultWorkingDir ?? @"D:\Workspace\Code"}",
+            Name = runtime.Name,
+            LauncherCommand = runtime.LauncherCommand ?? "agency copilot",
+            ExecutionProtocol = runtime.ExecutionProtocol ?? "jsonl",
+            DefaultWorkingDir = runtime.DefaultWorkingDir ?? Directory.GetCurrentDirectory(),
+            McpPolicy = runtime.McpPolicy ?? "explicit_only",
+            AgencyProfile = runtime.AgencyProfile,
+            DisableAutoUpdate = runtime.DisableAutoUpdate ?? true,
+            SandboxShell = runtime.SandboxShell ?? false,
+            MaxConcurrentRuns = runtime.MaxConcurrentRuns ?? 2,
+            RunTimeoutMinutes = runtime.RunTimeoutMinutes ?? 30
+        }, ct);
+
+        var details = new List<string>(probe.Details)
+        {
+            $"Execution mode: {_runnerOptions.ExecutionMode}",
             $"Explicit tool allowlist ({allowedTools.Count}): {(allowedTools.Count > 0 ? string.Join(", ", allowedTools) : "none (prompt-only)")}",
             "Runtime type pinned to Local PC; no automatic cross-type fallback permitted."
         };
 
-        return Task.FromResult(new TestAgentConfigResult
+        return new TestAgentConfigResult
         {
-            Ok = true,
-            CheckedAt = checkedAt,
+            Ok = probe.Ok,
+            CheckedAt = probe.CheckedAt,
             RuntimeName = runtime.Name,
-            Summary = $"Dry-run passed for \"{(string.IsNullOrWhiteSpace(agentName) ? "Draft Agent" : agentName)}\" on {runtime.Name}.",
+            Summary = probe.Ok
+                ? $"Dry-run passed for \"{(string.IsNullOrWhiteSpace(agentName) ? "Draft Agent" : agentName)}\" on {runtime.Name}."
+                : $"Dry-run failed on {runtime.Name}: {probe.Summary}",
             Details = details
-        });
+        };
     }
 
     public async Task StartRunAsync(RuntimeExecutionContext context, CancellationToken ct = default)
@@ -584,6 +736,56 @@ public sealed class LocalPcRuntimeAdapter : IRuntimeAdapter
         };
 
     private static string UtcNow() => DateTimeOffset.UtcNow.ToString("O");
+
+    private static string? ExtractVersion(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return null;
+        var match = VersionPattern().Match(line);
+        return match.Success ? match.Value : null;
+    }
+
+    private static string? DetectInstalledCopilotCliVersion()
+    {
+        try
+        {
+            var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var cliRoot = Path.Combine(userHome, ".copilot-cli");
+            if (!Directory.Exists(cliRoot)) return null;
+
+            var versions = Directory.GetDirectories(cliRoot)
+                .Select(Path.GetFileName)
+                .Where(n => !string.IsNullOrWhiteSpace(n) && !n.StartsWith('.'))
+                .Select(n => (Name: n!, Parsed: Version.TryParse(n, out var v) ? v : null))
+                .Where(x => x.Parsed is not null)
+                .OrderByDescending(x => x.Parsed)
+                .ToList();
+
+            return versions.FirstOrDefault().Name;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool DetectLocalAuthState()
+    {
+        try
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            return Directory.Exists(Path.Combine(home, ".copilot"))
+                || File.Exists(Path.Combine(appData, "GitHub CLI", "hosts.yml"))
+                || Directory.Exists(Path.Combine(appData, "agency"));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [GeneratedRegex(@"\d+\.\d+\.\d+(?:\.\d+)?")]
+    private static partial Regex VersionPattern();
 
     private sealed class ActiveExecutionHandle(CancellationTokenSource cts)
     {

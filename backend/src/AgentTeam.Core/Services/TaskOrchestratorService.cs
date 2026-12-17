@@ -56,22 +56,26 @@ public sealed class TaskOrchestratorService
     public async Task InitializeAndSeedAsync(CancellationToken ct = default)
     {
         await _dataStore.InitializeAsync(ct);
-        var existingAgents = await _dataStore.GetAgentsAsync(ct);
         var existingRuntimes = await _dataStore.GetRuntimesAsync(ct);
-        if (existingAgents.Count == 0 && existingRuntimes.Count == 0)
+        if (existingRuntimes.Count == 0)
         {
-            await ResetDemoDataAsync(ct);
+            await ResetWorkspaceAsync(_providerOptions.SeedDemoData, ct);
         }
     }
 
     public Task<WorkspaceSnapshot> GetSnapshotAsync(CancellationToken ct = default)
         => _dataStore.GetSnapshotAsync(ct);
 
-    public async Task<WorkspaceSnapshot> ResetDemoDataAsync(CancellationToken ct = default)
-    {
-        var seed = SeedDataFactory.CreateDefaultSeed();
+    public Task<WorkspaceSnapshot> ResetDemoDataAsync(CancellationToken ct = default)
+        => ResetWorkspaceAsync(includeDemoData: true, ct);
 
-        // Persist seeded artifacts into the active IArtifactStorage (Local filesystem or Azure Blob)
+    public async Task<WorkspaceSnapshot> ResetWorkspaceAsync(bool includeDemoData, CancellationToken ct = default)
+    {
+        var seed = includeDemoData
+            ? SeedDataFactory.CreateDefaultSeed()
+            : SeedDataFactory.CreateCleanBaseline();
+
+        // Persist any seeded artifacts into the active IArtifactStorage (Local filesystem or Azure Blob)
         var runsWithStoredArtifacts = new List<RunRecord>(seed.Runs.Count);
         foreach (var run in seed.Runs)
         {
@@ -787,6 +791,117 @@ public sealed class TaskOrchestratorService
         await AuditAsync($"runtime.connectivity.{connectivity}", "runtime", runtimeId, $"Runtime connectivity changed to {connectivity}", ct);
         await NotifyAsync("state_changed", runtimeId, ct);
         return updated;
+    }
+
+    public async Task<VerifyLocalRunnerResult> VerifyLocalRunnerAsync(
+        VerifyLocalRunnerRequest req,
+        CancellationToken ct = default)
+    {
+        if (!_adapters.TryGetValue("local_pc", out var adapter))
+        {
+            return new VerifyLocalRunnerResult
+            {
+                Ok = false,
+                CheckedAt = UtcNow(),
+                Summary = "Local PC runtime adapter is not available.",
+                Details = ["Ensure the backend is running with LocalPcRuntimeAdapter registered."]
+            };
+        }
+
+        return await adapter.ProbeAsync(req, ct);
+    }
+
+    public async Task<RuntimeHealthCheckResult?> CheckRuntimeHealthAsync(
+        string runtimeId,
+        CancellationToken ct = default)
+    {
+        var rt = await _dataStore.GetRuntimeAsync(runtimeId, ct);
+        if (rt is null) return null;
+
+        if (!_adapters.TryGetValue(rt.Type, out var adapter))
+        {
+            return new RuntimeHealthCheckResult
+            {
+                Runtime = rt,
+                Check = new VerifyLocalRunnerResult
+                {
+                    Ok = false,
+                    CheckedAt = UtcNow(),
+                    Summary = $"{rt.Name} adapter is not connected in MVP.",
+                    Details = ["Only Local PC runners support live health probing in MVP."]
+                }
+            };
+        }
+
+        var probe = await adapter.ProbeAsync(new VerifyLocalRunnerRequest
+        {
+            Name = rt.Name,
+            LauncherCommand = rt.LauncherCommand ?? "agency copilot",
+            ExecutionProtocol = rt.ExecutionProtocol ?? "jsonl",
+            DefaultWorkingDir = rt.DefaultWorkingDir ?? @"D:\Workspace\Code",
+            McpPolicy = rt.McpPolicy ?? "explicit_only",
+            AgencyProfile = rt.AgencyProfile,
+            DisableAutoUpdate = rt.DisableAutoUpdate ?? true,
+            SandboxShell = rt.SandboxShell ?? false,
+            MaxConcurrentRuns = rt.MaxConcurrentRuns ?? 2,
+            RunTimeoutMinutes = rt.RunTimeoutMinutes ?? 30
+        }, ct);
+
+        var updated = rt with
+        {
+            Connectivity = probe.Ok ? "online" : "offline",
+            LastHeartbeatAt = probe.Ok ? probe.CheckedAt : rt.LastHeartbeatAt,
+            HostMetadata = probe.HostMetadata ?? rt.HostMetadata
+        };
+
+        await _dataStore.UpsertRuntimeAsync(updated, ct);
+        await AuditAsync(
+            "runtime.health_checked",
+            "runtime",
+            runtimeId,
+            $"Live health check {(probe.Ok ? "passed" : "failed")}: {probe.Summary}",
+            ct);
+        await NotifyAsync("state_changed", runtimeId, ct);
+
+        return new RuntimeHealthCheckResult { Runtime = updated, Check = probe };
+    }
+
+    public async Task<DeleteRuntimeResult> UnregisterRuntimeAsync(
+        string runtimeId,
+        CancellationToken ct = default)
+    {
+        var rt = await _dataStore.GetRuntimeAsync(runtimeId, ct);
+        if (rt is null)
+        {
+            return new DeleteRuntimeResult { Ok = false, Error = "Runtime instance was not found." };
+        }
+        if (!rt.IsMvpSupported)
+        {
+            return new DeleteRuntimeResult
+            {
+                Ok = false,
+                Error = "Post-MVP adapter placeholders cannot be unregistered."
+            };
+        }
+
+        var agents = await _dataStore.GetAgentsAsync(ct);
+        var dependent = agents
+            .Where(a => a.DefaultRuntimeId == runtimeId && a.Lifecycle != "archived")
+            .ToList();
+        if (dependent.Count > 0)
+        {
+            var names = string.Join(", ", dependent.Select(a => a.Name));
+            return new DeleteRuntimeResult
+            {
+                Ok = false,
+                Error = $"Cannot unregister \"{rt.Name}\" while active/draft/paused agent(s) are assigned to it ({names}). Reassign or archive them first."
+            };
+        }
+
+        await _dataStore.DeleteRuntimeAsync(runtimeId, ct);
+        await AuditAsync("runtime.unregistered", "runtime", runtimeId, $"Unregistered Local PC runner \"{rt.Name}\"", ct);
+        await NotifyAsync("state_changed", runtimeId, ct);
+        return new DeleteRuntimeResult { Ok = true };
     }
 
     public async Task<RuntimeInstance> RegisterLocalRunnerAsync(RegisterLocalRunnerRequest req, CancellationToken ct = default)

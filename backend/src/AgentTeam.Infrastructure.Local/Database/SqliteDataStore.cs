@@ -150,6 +150,23 @@ public sealed class SqliteDataStore : IDataStore
         }
     }
 
+    public async Task DeleteRuntimeAsync(string id, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM runtimes WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     // ---------- Tasks ----------
 
     public Task<List<TaskRecord>> GetTasksAsync(CancellationToken ct = default)

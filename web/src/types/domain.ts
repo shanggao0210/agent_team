@@ -214,3 +214,5 @@ export interface AuditEvent {
 export type NavScreen = 'team' | 'roster' | 'work' | 'environments';
 
 export type WorkCenterTab = 'current' | 'historical' | 'future';
+
+export type AppMode = 'simulate' | 'local' | 'remote';

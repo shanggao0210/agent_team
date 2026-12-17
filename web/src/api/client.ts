@@ -4,6 +4,7 @@ import type {
   AuditEvent,
   CoachingNote,
   RunRecord,
+  RunnerHostMetadata,
   RuntimeConnectivity,
   RuntimeInstance,
   ScheduleRecord,
@@ -16,7 +17,26 @@ import type {
   RegisterLocalRunnerInput,
   TestAgentResult,
   UpdateAgentInput,
+  VerifyLocalRunnerInput,
 } from '../store/AppStore';
+
+export interface VerifyLocalRunnerApiResult {
+  ok: boolean;
+  checkedAt: string;
+  summary: string;
+  details: string[];
+  hostMetadata?: RunnerHostMetadata;
+}
+
+export interface RuntimeHealthApiResult {
+  runtime: RuntimeInstance;
+  check: VerifyLocalRunnerApiResult;
+}
+
+export interface DeleteRuntimeApiResult {
+  ok: boolean;
+  error?: string;
+}
 
 export interface WorkspaceSnapshotDto {
   agents: AgentDefinition[];
@@ -48,134 +68,170 @@ export interface CancelRunApiResult {
   message: string;
 }
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+const DEFAULT_API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
-
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : undefined;
-  if (!res.ok) {
-    if (data && typeof data === 'object' && 'ok' in data) {
-      return data as T;
-    }
-    throw new Error(
-      (data && typeof data === 'object' && 'error' in data && String(data.error)) ||
-        `HTTP ${res.status} calling ${path}`
-    );
+function normalizeBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return DEFAULT_API_BASE;
+  if (trimmed.endsWith('/api')) return trimmed;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return `${trimmed}/api`;
   }
-  return data as T;
+  return trimmed;
 }
 
-export const apiClient = {
-  getProviders: () => requestJson<ProviderStatusDto>('/providers'),
-  getState: () => requestJson<WorkspaceSnapshotDto>('/state'),
-  resetDemoData: () => requestJson<WorkspaceSnapshotDto>('/reset', { method: 'POST' }),
+export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
+  const apiBase = normalizeBaseUrl(baseUrl);
 
-  createAgent: (input: CreateAgentInput) =>
-    requestJson<AgentDefinition>('/agents', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+  async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const res = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
 
-  updateAgent: (agentId: string, input: UpdateAgentInput) =>
-    requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}`, {
-      method: 'PUT',
-      body: JSON.stringify(input),
-    }),
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : undefined;
+    if (!res.ok) {
+      if (data && typeof data === 'object' && 'ok' in data) {
+        return data as T;
+      }
+      throw new Error(
+        (data && typeof data === 'object' && 'error' in data && String(data.error)) ||
+          `HTTP ${res.status} calling ${path}`
+      );
+    }
+    return data as T;
+  }
 
-  rollbackAgentVersion: (agentId: string, targetVersion: number) =>
-    requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify({ targetVersion }),
-    }),
+  return {
+    baseUrl: apiBase,
+    getProviders: () => requestJson<ProviderStatusDto>('/providers'),
+    getState: () => requestJson<WorkspaceSnapshotDto>('/state'),
+    resetWorkspace: (seedDemo = false) =>
+      requestJson<WorkspaceSnapshotDto>(`/reset?seedDemo=${seedDemo ? 'true' : 'false'}`, {
+        method: 'POST',
+      }),
 
-  duplicateAgent: (agentId: string) =>
-    requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/duplicate`, {
-      method: 'POST',
-    }),
+    createAgent: (input: CreateAgentInput) =>
+      requestJson<AgentDefinition>('/agents', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
 
-  setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) =>
-    requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/lifecycle`, {
-      method: 'PATCH',
-      body: JSON.stringify({ lifecycle }),
-    }),
+    updateAgent: (agentId: string, input: UpdateAgentInput) =>
+      requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      }),
 
-  addCoachingNote: (agentId: string, category: CoachingNote['category'], text: string) =>
-    requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/coaching-notes`, {
-      method: 'POST',
-      body: JSON.stringify({ category, text }),
-    }),
+    rollbackAgentVersion: (agentId: string, targetVersion: number) =>
+      requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/rollback`, {
+        method: 'POST',
+        body: JSON.stringify({ targetVersion }),
+      }),
 
-  testAgentConfig: (runtimeId: string, allowedTools: string[], agentName: string) =>
-    requestJson<TestAgentResult>('/agents/test', {
-      method: 'POST',
-      body: JSON.stringify({ runtimeId, allowedTools, agentName }),
-    }),
+    duplicateAgent: (agentId: string) =>
+      requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/duplicate`, {
+        method: 'POST',
+      }),
 
-  startTask: (input: CreateTaskInput) =>
-    requestJson<StartTaskApiResult>('/tasks', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) =>
+      requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/lifecycle`, {
+        method: 'PATCH',
+        body: JSON.stringify({ lifecycle }),
+      }),
 
-  cancelRun: (runId: string) =>
-    requestJson<CancelRunApiResult>(`/runs/${encodeURIComponent(runId)}/cancel`, {
-      method: 'POST',
-    }),
+    addCoachingNote: (agentId: string, category: CoachingNote['category'], text: string) =>
+      requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/coaching-notes`, {
+        method: 'POST',
+        body: JSON.stringify({ category, text }),
+      }),
 
-  retryRun: (runId: string) =>
-    requestJson<StartTaskApiResult>(`/runs/${encodeURIComponent(runId)}/retry`, {
-      method: 'POST',
-    }),
+    testAgentConfig: (runtimeId: string, allowedTools: string[], agentName: string) =>
+      requestJson<TestAgentResult>('/agents/test', {
+        method: 'POST',
+        body: JSON.stringify({ runtimeId, allowedTools, agentName }),
+      }),
 
-  rateRun: (runId: string, rating: number) =>
-    requestJson<RunRecord>(`/runs/${encodeURIComponent(runId)}/rating`, {
-      method: 'PUT',
-      body: JSON.stringify({ rating }),
-    }),
+    startTask: (input: CreateTaskInput) =>
+      requestJson<StartTaskApiResult>('/tasks', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
 
-  createSchedule: (input: CreateScheduleInput) =>
-    requestJson<ScheduleRecord>('/schedules', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    cancelRun: (runId: string) =>
+      requestJson<CancelRunApiResult>(`/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: 'POST',
+      }),
 
-  toggleSchedule: (scheduleId: string) =>
-    requestJson<ScheduleRecord>(`/schedules/${encodeURIComponent(scheduleId)}/toggle`, {
-      method: 'POST',
-    }),
+    retryRun: (runId: string) =>
+      requestJson<StartTaskApiResult>(`/runs/${encodeURIComponent(runId)}/retry`, {
+        method: 'POST',
+      }),
 
-  deleteSchedule: (scheduleId: string) =>
-    requestJson<void>(`/schedules/${encodeURIComponent(scheduleId)}`, {
-      method: 'DELETE',
-    }),
+    rateRun: (runId: string, rating: number) =>
+      requestJson<RunRecord>(`/runs/${encodeURIComponent(runId)}/rating`, {
+        method: 'PUT',
+        body: JSON.stringify({ rating }),
+      }),
 
-  triggerScheduleNow: (scheduleId: string) =>
-    requestJson<StartTaskApiResult>(`/schedules/${encodeURIComponent(scheduleId)}/trigger`, {
-      method: 'POST',
-    }),
+    createSchedule: (input: CreateScheduleInput) =>
+      requestJson<ScheduleRecord>('/schedules', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
 
-  setRuntimeConnectivity: (runtimeId: string, connectivity: RuntimeConnectivity) =>
-    requestJson<RuntimeInstance>(`/runtimes/${encodeURIComponent(runtimeId)}/connectivity`, {
-      method: 'PATCH',
-      body: JSON.stringify({ connectivity }),
-    }),
+    toggleSchedule: (scheduleId: string) =>
+      requestJson<ScheduleRecord>(`/schedules/${encodeURIComponent(scheduleId)}/toggle`, {
+        method: 'POST',
+      }),
 
-  registerLocalRunner: (input: RegisterLocalRunnerInput) =>
-    requestJson<RuntimeInstance>('/runtimes/local', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    deleteSchedule: (scheduleId: string) =>
+      requestJson<void>(`/schedules/${encodeURIComponent(scheduleId)}`, {
+        method: 'DELETE',
+      }),
 
-  getArtifactDownloadUrl: (runId: string, artifactId: string) =>
-    `${API_BASE}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+    triggerScheduleNow: (scheduleId: string) =>
+      requestJson<StartTaskApiResult>(`/schedules/${encodeURIComponent(scheduleId)}/trigger`, {
+        method: 'POST',
+      }),
 
-  getEventStreamUrl: () => `${API_BASE}/events/stream`,
-};
+    setRuntimeConnectivity: (runtimeId: string, connectivity: RuntimeConnectivity) =>
+      requestJson<RuntimeInstance>(`/runtimes/${encodeURIComponent(runtimeId)}/connectivity`, {
+        method: 'PATCH',
+        body: JSON.stringify({ connectivity }),
+      }),
+
+    verifyLocalRunner: (input: VerifyLocalRunnerInput) =>
+      requestJson<VerifyLocalRunnerApiResult>('/runtimes/local/verify', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    registerLocalRunner: (input: RegisterLocalRunnerInput) =>
+      requestJson<RuntimeInstance>('/runtimes/local', {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }),
+
+    checkRuntimeHealth: (runtimeId: string) =>
+      requestJson<RuntimeHealthApiResult>(`/runtimes/${encodeURIComponent(runtimeId)}/health`, {
+        method: 'POST',
+      }),
+
+    deleteRuntime: (runtimeId: string) =>
+      requestJson<DeleteRuntimeApiResult>(`/runtimes/${encodeURIComponent(runtimeId)}`, {
+        method: 'DELETE',
+      }),
+
+    getArtifactDownloadUrl: (runId: string, artifactId: string) =>
+      `${apiBase}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
+
+    getEventStreamUrl: () => `${apiBase}/events/stream`,
+  };
+}
+
+export const apiClient = createApiClient();

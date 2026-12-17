@@ -1,15 +1,18 @@
 import React from 'react';
 import {
   Bot,
+  Cloud,
   Cpu,
+  HardDrive,
   ListChecks,
   Moon,
   RotateCcw,
+  Sparkles,
   Sun,
   Users,
 } from 'lucide-react';
 import { useAppStore } from '../store/AppStore';
-import type { NavScreen } from '../types/domain';
+import type { AppMode, NavScreen } from '../types/domain';
 import { isActiveRunState } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge } from './StatusBadge';
@@ -22,12 +25,36 @@ export const Sidebar: React.FC = () => {
     agents,
     runs,
     runtimes,
+    appMode,
+    setAppMode,
     backendConnected,
     providerStatus,
+    providerMismatch,
     theme,
     toggleTheme,
     resetDemoData,
   } = useAppStore();
+
+  const modeOptions: Array<{ id: AppMode; label: string; icon: React.ReactNode; title: string }> = [
+    {
+      id: 'simulate',
+      label: 'Simulate',
+      icon: <Sparkles size={12} aria-hidden="true" />,
+      title: 'Demo agents and data stored in browser cache (localStorage)',
+    },
+    {
+      id: 'local',
+      label: 'Local',
+      icon: <HardDrive size={12} aria-hidden="true" />,
+      title: 'Real local SQLite & filesystem resources via local backend',
+    },
+    {
+      id: 'remote',
+      label: 'Remote',
+      icon: <Cloud size={12} aria-hidden="true" />,
+      title: 'Azure resources (PostgreSQL, Blob Storage, Key Vault, Service Bus)',
+    },
+  ];
 
   const activeAgents = agents.filter((a) => a.lifecycle === 'active');
   const runningCount = runs.filter((r) => isActiveRunState(r.state)).length;
@@ -145,29 +172,69 @@ export const Sidebar: React.FC = () => {
       </div>
 
       <div className="sidebar-footer">
+        <div className="mode-switcher" role="group" aria-label="Data storage mode">
+          {modeOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              className={`mode-btn ${appMode === opt.id ? 'active' : ''}`}
+              aria-pressed={appMode === opt.id}
+              title={opt.title}
+              onClick={() => setAppMode(opt.id)}
+            >
+              {opt.icon}
+              <span>{opt.label}</span>
+            </button>
+          ))}
+        </div>
+
         <div
           className="runner-pill"
-          aria-label="Backend resource provider status"
+          aria-label="Data mode and provider status"
           title={
-            providerStatus
+            appMode === 'simulate'
+              ? 'Simulate mode: demo data persisted in browser localStorage'
+              : providerStatus
               ? `DB: ${providerStatus.database}\nStorage: ${providerStatus.storage}\nSecrets: ${providerStatus.secrets}\nEventBus: ${providerStatus.eventBus}\nRunner: ${providerStatus.runnerExecutionMode}`
-              : 'Start backend API (dotnet run) for durable SQLite/Azure persistence'
+              : 'Backend unreachable'
           }
         >
           <div>
             <div style={{ fontWeight: 700 }}>
-              {backendConnected ? `API · ${providerStatus?.defaultMode ?? 'Local'}` : 'Browser Demo'}
+              {appMode === 'simulate'
+                ? 'Simulate Mode'
+                : appMode === 'local'
+                ? 'Local Resources'
+                : 'Remote (Azure)'}
             </div>
             <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
-              {backendConnected
+              {appMode === 'simulate'
+                ? 'Demo data · Browser cache'
+                : backendConnected
                 ? `${providerStatus?.database.includes('Azure') ? 'Azure PG' : 'SQLite'} · ${
                     providerStatus?.runnerExecutionMode ?? 'Simulated'
                   }`
                 : 'Backend offline'}
             </div>
           </div>
-          <span className={`badge ${backendConnected ? 'badge-success' : 'badge-neutral'}`}>
-            {backendConnected ? 'Live' : 'Local'}
+          <span
+            className={`badge ${
+              appMode === 'simulate'
+                ? 'badge-info'
+                : !backendConnected
+                ? 'badge-danger'
+                : providerMismatch
+                ? 'badge-warning'
+                : 'badge-success'
+            }`}
+          >
+            {appMode === 'simulate'
+              ? 'Demo'
+              : !backendConnected
+              ? 'Offline'
+              : providerMismatch
+              ? 'Check'
+              : 'Live'}
           </span>
         </div>
 
@@ -208,14 +275,18 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             className="btn btn-sm"
-            title="Reset demo squad"
-            aria-label="Reset demo data"
+            title={
+              appMode === 'simulate'
+                ? 'Reset demo squad (browser cache)'
+                : `Clear ${appMode} workspace to empty team`
+            }
+            aria-label={appMode === 'simulate' ? 'Reset demo data' : 'Clear workspace data'}
             style={{
               background: 'rgba(148,163,184,0.12)',
               color: '#e2e8f0',
               borderColor: 'rgba(148,163,184,0.2)',
             }}
-            onClick={resetDemoData}
+            onClick={() => void resetDemoData()}
           >
             <RotateCcw size={14} aria-hidden="true" />
           </button>

@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { AlertTriangle, Cloud, RefreshCw, Sparkles, WifiOff } from 'lucide-react';
 import { OnboardAgentWizardModal } from './components/OnboardAgentWizardModal';
 import { Sidebar } from './components/Sidebar';
 import { AgentRosterPage } from './pages/AgentRosterPage';
@@ -30,11 +31,23 @@ const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
 const Shell: React.FC = () => {
   const {
     activeScreen,
+    appMode,
+    setAppMode,
+    remoteApiUrl,
+    setRemoteApiUrl,
+    backendConnected,
+    connectionError,
+    providerMismatch,
+    retryConnection,
     isOnboardWizardOpen,
     openOnboardWizard,
     closeOnboardWizard,
   } = useAppStore();
   const meta = SCREEN_META[activeScreen];
+  const [draftRemoteUrl, setDraftRemoteUrl] = useState(remoteApiUrl);
+
+  const showModeBanner =
+    appMode !== 'simulate' && (Boolean(connectionError) || Boolean(providerMismatch));
 
   return (
     <div className="app-shell">
@@ -59,6 +72,78 @@ const Shell: React.FC = () => {
         </header>
 
         <main aria-label={meta.title}>
+          {showModeBanner && (
+            <div style={{ padding: '18px 32px 0', maxWidth: 1420 }}>
+              <div
+                className={`banner ${!backendConnected ? 'banner-danger' : 'banner-warning'}`}
+                role="alert"
+              >
+                <div className="row" style={{ gap: 10, alignItems: 'flex-start', flex: 1 }}>
+                  {!backendConnected ? (
+                    <WifiOff size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                  ) : (
+                    <AlertTriangle
+                      size={18}
+                      aria-hidden="true"
+                      style={{ flexShrink: 0, marginTop: 2 }}
+                    />
+                  )}
+                  <div style={{ flex: 1 }}>
+                    <strong>
+                      {appMode === 'remote'
+                        ? !backendConnected
+                          ? 'Remote (Azure) backend not connected'
+                          : 'Remote (Azure) provider mismatch'
+                        : !backendConnected
+                        ? 'Local backend not connected'
+                        : 'Local provider mismatch'}
+                    </strong>
+                    <div style={{ marginTop: 3, fontSize: 13 }}>
+                      {connectionError ?? providerMismatch}
+                    </div>
+
+                    {appMode === 'remote' && (
+                      <form
+                        className="row"
+                        style={{ marginTop: 10, gap: 8 }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          setRemoteApiUrl(draftRemoteUrl);
+                        }}
+                      >
+                        <Cloud size={14} aria-hidden="true" />
+                        <input
+                          className="input mono"
+                          style={{ maxWidth: 420, padding: '6px 10px', fontSize: 12.5 }}
+                          placeholder="https://<your-azure-api>.azurecontainerapps.io/api (optional)"
+                          value={draftRemoteUrl}
+                          onChange={(e) => setDraftRemoteUrl(e.target.value)}
+                          aria-label="Remote Azure API base URL"
+                        />
+                        <button type="submit" className="btn btn-primary btn-sm">
+                          Connect URL
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                </div>
+
+                <div className="row">
+                  <button type="button" className="btn btn-sm" onClick={retryConnection}>
+                    <RefreshCw size={12} aria-hidden="true" /> Retry
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setAppMode('simulate')}
+                  >
+                    <Sparkles size={12} aria-hidden="true" /> Switch to Simulate
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {activeScreen === 'team' && <TeamDashboardPage />}
           {activeScreen === 'roster' && <AgentRosterPage />}
           {activeScreen === 'work' && <WorkCenterPage />}

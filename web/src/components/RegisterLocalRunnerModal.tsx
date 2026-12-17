@@ -129,7 +129,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   onClose,
   onRegistered,
 }) => {
-  const { registerLocalRunner } = useAppStore();
+  const { registerLocalRunner, verifyLocalRunner } = useAppStore();
 
   const [step, setStep] = useState<RunnerWizardStep>(1);
   const [name, setName] = useState('');
@@ -152,6 +152,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const [pairingToken] = useState<string>(generatePairingToken);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<PreflightCheckResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -310,52 +311,34 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     }
   };
 
-  const handleRunPreflight = () => {
-    const checkedAt = new Date().toISOString();
-
-    if (
-      !trimmedLauncher.toLowerCase().includes('agency') &&
-      !trimmedLauncher.toLowerCase().includes('copilot')
-    ) {
+  const handleRunPreflight = async () => {
+    setChecking(true);
+    try {
+      const result = await verifyLocalRunner({
+        name: trimmedName || 'Local PC Runner',
+        launcherCommand: trimmedLauncher,
+        executionProtocol,
+        defaultWorkingDir: trimmedWorkDir,
+        mcpPolicy,
+        agencyProfile: mcpPolicy === 'profile_only' ? trimmedProfile : undefined,
+        disableAutoUpdate,
+        sandboxShell,
+        maxConcurrentRuns,
+        runTimeoutMinutes,
+      });
+      setCheckResult(result);
+    } catch (err) {
       setCheckResult({
         ok: false,
-        checkedAt,
-        summary: `Unrecognized CLI launcher "${trimmedLauncher}".`,
+        checkedAt: new Date().toISOString(),
+        summary: 'Could not reach backend to run live pre-flight verification.',
         details: [
-          'MVP Local PC runners require Copilot CLI wrapped by Agency (e.g., "agency copilot").',
-          'Update the launcher command in Step 1 and re-run pre-flight checks.',
+          err instanceof Error ? err.message : 'Ensure the backend API is running and retry.',
         ],
       });
-      return;
+    } finally {
+      setChecking(false);
     }
-
-    const hostMetadata: RunnerHostMetadata = {
-      hostname: `LOCAL-PC-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
-      os: 'Windows 11 (arm64) · PowerShell 7.4',
-      agencyVersion: '2026.12.14.5',
-      copilotCliVersion: '1.0.124',
-      authStatus: 'authenticated',
-    };
-
-    setCheckResult({
-      ok: true,
-      checkedAt,
-      summary: `Runner handshake & pre-flight passed for "${trimmedName}".`,
-      hostMetadata,
-      details: [
-        `Host detected: ${hostMetadata.hostname} (${hostMetadata.os})`,
-        `Engine verified: ${trimmedLauncher} (Agency ${hostMetadata.agencyVersion}, Copilot CLI ${hostMetadata.copilotCliVersion})`,
-        `Protocol verified: ${
-          executionProtocol === 'acp'
-            ? 'ACP server (--acp)'
-            : 'JSONL headless (--output-format json --stream on --no-ask-user)'
-        } with --session-id correlation`,
-        'Local Copilot auth verified on host (no tokens transmitted to browser)',
-        `Policy: ${formatMcpPolicyShort(mcpPolicy, trimmedProfile)}${
-          disableAutoUpdate ? ' · --no-auto-update' : ''
-        }${sandboxShell ? ' · --sandbox' : ''} · max ${maxConcurrentRuns} concurrent (${runTimeoutMinutes}m timeout)`,
-      ],
-    });
   };
 
   const handleRegister = async () => {
@@ -867,9 +850,11 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    onClick={handleRunPreflight}
+                    disabled={checking}
+                    onClick={() => void handleRunPreflight()}
                   >
-                    <Wrench size={14} aria-hidden="true" /> Verify Handshake
+                    <Wrench size={14} aria-hidden="true" />{' '}
+                    {checking ? 'Checking PC…' : 'Verify on This PC'}
                   </button>
                 </div>
 
