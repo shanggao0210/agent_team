@@ -47,6 +47,9 @@ dotnet run --project src/AgentTeam.Api
 
 ## Switching to Azure Resources
 
+To provision resources with Bicep and Azure CLI, see the [DataOnly and FullStack deployment guide](../infra/README.md).
+Use DataOnly to keep real `agency copilot` execution on your PC. FullStack uses Entra sign-in and an opt-in hosted simulator, not a connection to your PC.
+
 Switch **all resources at once** via `ASPNETCORE_ENVIRONMENT=Azure` (loads `appsettings.Azure.json`) or environment variable:
 
 ```powershell

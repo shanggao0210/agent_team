@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Cloud, RefreshCw, Sparkles, WifiOff } from 'lucide-react';
+import { hosted } from './api/hostedAccess';
 import { OnboardAgentWizardModal } from './components/OnboardAgentWizardModal';
 import { Sidebar } from './components/Sidebar';
 import { AgentRosterPage } from './pages/AgentRosterPage';
@@ -102,7 +103,7 @@ const Shell: React.FC = () => {
                       {connectionError ?? providerMismatch}
                     </div>
 
-                    {appMode === 'remote' && (
+                    {appMode === 'remote' && !hosted && (
                       <form
                         className="row"
                         style={{ marginTop: 10, gap: 8 }}

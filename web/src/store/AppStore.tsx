@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { createApiClient } from '../api/client';
+import { hosted } from '../api/hostedAccess';
 import type {
   DeleteRuntimeApiResult,
   ProviderStatusDto,
@@ -136,7 +137,7 @@ export interface VerifyLocalRunnerInput {
   runTimeoutMinutes: number;
 }
 
-export interface RegisterLocalRunnerInput {
+export type RegisterLocalRunnerInput = { name: string; hostedSimulation: true } | {
   name: string;
   connectionMode: RunnerConnectionMode;
   localBffUrl?: string;
@@ -265,6 +266,7 @@ function parseAppMode(raw?: string | null): AppMode | null {
 }
 
 function loadInitialAppMode(): AppMode {
+  if (hosted) return 'remote';
   const envMode = parseAppMode(import.meta.env.VITE_APP_MODE);
   try {
     const lastEnvMode = parseAppMode(localStorage.getItem(LAST_ENV_MODE_KEY));
@@ -283,6 +285,7 @@ function loadInitialAppMode(): AppMode {
 
 function loadInitialRemoteUrl(): string {
   const envUrl = (import.meta.env.VITE_REMOTE_API_BASE_URL as string | undefined)?.trim();
+  if (hosted) return envUrl || '';
   try {
     const stored = localStorage.getItem(REMOTE_API_URL_KEY)?.trim();
     if (stored) return stored;
@@ -425,7 +428,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (appMode === 'simulate') return;
 
     let active = true;
-    let eventSource: EventSource | null = null;
+    let eventSource: ReturnType<typeof activeClient.openEventStream> | null = null;
 
     const connect = async () => {
       try {
@@ -470,7 +473,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
         });
 
-        eventSource = new EventSource(activeClient.getEventStreamUrl());
+        eventSource = activeClient.openEventStream();
         const scheduleRefresh = () => {
           if (refreshTimerRef.current !== null) return;
           refreshTimerRef.current = window.setTimeout(() => {
@@ -1247,11 +1250,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const registerLocalRunner = async (input: RegisterLocalRunnerInput): Promise<RuntimeInstance> => {
     if (appMode !== 'simulate') {
+      if ('hostedSimulation' in input && providerStatus?.runnerExecutionMode !== 'HostedSimulation') {
+        throw new Error('A hosted simulator requires a FullStack backend.');
+      }
       const created = await activeClient.registerLocalRunner(input);
       await refreshFromBackend();
       return created;
     }
 
+    if ('hostedSimulation' in input) throw new Error('Hosted simulation is not available in browser mode.');
     const ts = new Date().toISOString();
     const runner: RuntimeInstance = {
       id: uid('rt-local'),

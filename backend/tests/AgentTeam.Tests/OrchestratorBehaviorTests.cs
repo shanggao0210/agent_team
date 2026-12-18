@@ -18,7 +18,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"at-orch-{Guid.NewGuid():N}");
 
     private async Task<(TaskOrchestratorService Orchestrator, SqliteDataStore Store)> CreateOrchestratorAsync(
-        bool seedDemoData = true)
+        bool seedDemoData = true, RunnerExecutionMode executionMode = RunnerExecutionMode.Simulated)
     {
         var localOpts = Options.Create(new LocalResourceOptions { DataDirectory = _tempDir });
         var providerOpts = Options.Create(new ResourceProviderOptions
@@ -26,7 +26,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
             Mode = ResourceProviderKind.Local,
             SeedDemoData = seedDemoData
         });
-        var runnerOpts = Options.Create(new RunnerOptions { ExecutionMode = RunnerExecutionMode.Simulated });
+        var runnerOpts = Options.Create(new RunnerOptions { ExecutionMode = executionMode });
 
         var store = new SqliteDataStore(localOpts);
         var storage = new LocalFileArtifactStorage(localOpts);
@@ -60,6 +60,30 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Empty(snapshot.Schedules);
         Assert.Equal(3, snapshot.Runtimes.Count);
         Assert.DoesNotContain(snapshot.Runtimes, r => r.IsMvpSupported);
+    }
+
+    [Fact]
+    public async Task Hosted_Simulator_Can_Be_Onboarded_Without_A_Workstation_Cli()
+    {
+        var (orch, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var runner = await orch.RegisterLocalRunnerAsync(new RegisterLocalRunnerRequest
+        {
+            Name = "Hosted simulator",
+            LauncherCommand = "not-a-workstation-cli",
+            DefaultWorkingDir = Path.Combine(_tempDir, "missing")
+        });
+        Assert.Null(runner.DefaultWorkingDir);
+        Assert.Null(runner.HostMetadata);
+        Assert.DoesNotContain("Real task execution", runner.Capabilities);
+
+        var check = await orch.TestAgentConfigAsync(new TestAgentConfigRequest
+        {
+            RuntimeId = runner.Id,
+            AllowedTools = ["fs_read"],
+            AgentName = "Analyst"
+        });
+        Assert.True(check.Ok);
+        Assert.Contains(check.Details, detail => detail.Contains("simulated", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

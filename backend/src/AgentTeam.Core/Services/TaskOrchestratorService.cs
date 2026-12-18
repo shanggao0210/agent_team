@@ -906,12 +906,37 @@ public sealed class TaskOrchestratorService
 
     public async Task<RuntimeInstance> RegisterLocalRunnerAsync(RegisterLocalRunnerRequest req, CancellationToken ct = default)
     {
-        var ts = UtcNow();
+        var runner = _runnerOptions.ExecutionMode == RunnerExecutionMode.HostedSimulation
+            ? new RuntimeInstance
+            {
+                Id = Uid("rt-sim"),
+                Name = req.Name.Trim(),
+                Type = "local_pc",
+                Engine = "Hosted simulator",
+                IsMvpSupported = true,
+                AvailabilityLabel = "Simulation only",
+                Connectivity = "online",
+                Endpoint = "In-process simulation",
+                FilesystemScope = "No local filesystem access",
+                LauncherCommand = "simulation",
+                Capabilities = ["Simulated tasks", "Artifact export", "Cancellation", "Scheduled triggers"],
+                UnsupportedCapabilities = ["Copilot CLI", "Local PC access"]
+            }
+            : CreateLocalRunner(req);
+
+        await _dataStore.UpsertRuntimeAsync(runner, ct);
+        await AuditAsync("runtime.registered", "runtime", runner.Id, $"Registered \"{runner.Name}\" ({runner.Engine})", ct);
+        await NotifyAsync("state_changed", runner.Id, ct);
+        return runner;
+    }
+
+    private static RuntimeInstance CreateLocalRunner(RegisterLocalRunnerRequest req)
+    {
         var endpoint = req.ConnectionMode == "outbound_pairing"
             ? "Outbound pairing (WebSocket / SSE)"
             : string.IsNullOrWhiteSpace(req.LocalBffUrl) ? "http://127.0.0.1:4173" : req.LocalBffUrl.Trim();
 
-        var runner = new RuntimeInstance
+        return new RuntimeInstance
         {
             Id = Uid("rt-local"),
             Name = req.Name.Trim(),
@@ -947,13 +972,8 @@ public sealed class TaskOrchestratorService
                 "Scheduled triggers"
             ],
             UnsupportedCapabilities = ["Cross-type automatic migration"],
-            LastHeartbeatAt = ts
+            LastHeartbeatAt = UtcNow()
         };
-
-        await _dataStore.UpsertRuntimeAsync(runner, ct);
-        await AuditAsync("runtime.registered", "runtime", runner.Id, $"Registered Local PC runner \"{runner.Name}\" ({runner.LauncherCommand}, {runner.ExecutionProtocol})", ct);
-        await NotifyAsync("state_changed", runner.Id, ct);
-        return runner;
     }
 
     // ---------- Helpers ----------

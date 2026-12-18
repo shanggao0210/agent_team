@@ -20,12 +20,16 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
   const {
     agents,
     runtimes,
+    appMode,
+    providerStatus,
+    registerLocalRunner,
     setRuntimeConnectivity,
     checkRuntimeHealth,
     deleteRuntime,
   } = useAppStore();
 
   const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [registering, setRegistering] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
     type: 'success' | 'danger' | 'info';
@@ -34,6 +38,17 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
 
   const mvpRuntimes = runtimes.filter((r) => r.isMvpSupported);
   const futureRuntimes = runtimes.filter((r) => !r.isMvpSupported);
+
+  const addSimulator = async () => {
+    setRegistering(true);
+    try {
+      await registerLocalRunner({ name: 'Hosted simulator', hostedSimulation: true });
+    } catch (error) {
+      setNotice({ type: 'danger', text: error instanceof Error ? error.message : 'Could not add simulator.' });
+    } finally {
+      setRegistering(false);
+    }
+  };
 
   const handleCheckHealth = async (runtimeId: string) => {
     setCheckingId(runtimeId);
@@ -63,6 +78,28 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
       setNotice({ type: 'info', text: `Unregistered Local PC runner "${name}".` });
     }
   };
+
+  if (appMode === 'remote' && providerStatus?.runnerExecutionMode === 'HostedSimulation') {
+    return (
+      <div className="page-content">
+        <section className="card">
+          <h2 className="card-title">Hosted simulation</h2>
+          <p>
+            Runs and artifacts are stored in Azure. No PC, Copilot CLI or local tools are connected.
+            Use DataOnly with the API on your PC for real Copilot runs.
+          </p>
+          {notice && <p role="alert">{notice.text}</p>}
+          {mvpRuntimes.length ? (
+            <p role="status">Hosted simulator registered. You can onboard agents in Agent Roster.</p>
+          ) : (
+            <button type="button" className="btn btn-primary" disabled={registering} onClick={() => void addSimulator()}>
+              {registering ? 'Adding simulator...' : 'Add hosted simulator'}
+            </button>
+          )}
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="page-content">

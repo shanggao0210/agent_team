@@ -14,6 +14,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { RUNTIME_TYPE_LABELS } from '../data/seed';
+import { apiFetch, hosted } from '../api/hostedAccess';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
 import { formatDuration } from '../utils/performance';
@@ -32,29 +33,28 @@ function formatBytes(bytes: number): string {
   return `${(kb / 1024).toFixed(2)} MB`;
 }
 
-function downloadArtifact(
+async function downloadArtifact(
   artifact: ArtifactRecord,
   useBackendDownload: boolean,
   getDownloadUrl: (runId: string, artifactId: string) => string
 ) {
-  if (useBackendDownload) {
-    const a = document.createElement('a');
-    a.href = getDownloadUrl(artifact.runId, artifact.id);
-    a.download = artifact.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    return;
+  let url: string;
+  if (useBackendDownload && !hosted) {
+    url = getDownloadUrl(artifact.runId, artifact.id);
+  } else if (useBackendDownload) {
+    const response = await apiFetch(getDownloadUrl(artifact.runId, artifact.id));
+    if (!response.ok) throw new Error(`Download failed (HTTP ${response.status}).`);
+    url = URL.createObjectURL(await response.blob());
+  } else {
+    url = URL.createObjectURL(new Blob([artifact.content], { type: artifact.mimeType }));
   }
-  const blob = new Blob([artifact.content], { type: artifact.mimeType });
-  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = artifact.name;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url);
 }
 
 interface RunDetailPanelProps {
@@ -87,6 +87,13 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const task = tasks.find((t) => t.id === run.taskId);
   const agent = agents.find((a) => a.id === run.agentId);
   const runtime = runtimes.find((r) => r.id === run.runtimeId);
+
+  const handleDownload = (artifact: ArtifactRecord) =>
+    downloadArtifact(artifact, appMode !== 'simulate' && backendConnected, getArtifactDownloadUrl)
+      .catch((error: unknown) => onFeedback?.({
+        type: 'danger',
+        text: error instanceof Error ? error.message : 'Artifact download failed.',
+      }));
 
   const { deliverableArtifacts, diagnosticArtifacts } = useMemo(() => {
     const deliverables: ArtifactRecord[] = [];
@@ -385,13 +392,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                                 <button
                                   type="button"
                                   className="btn btn-primary btn-sm"
-                                  onClick={() =>
-                                    downloadArtifact(
-                                      art,
-                                      appMode !== 'simulate' && backendConnected,
-                                      getArtifactDownloadUrl
-                                    )
-                                  }
+                                  onClick={() => void handleDownload(art)}
                                 >
                                   <Download size={13} aria-hidden="true" /> Download
                                 </button>
@@ -470,13 +471,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                                   <button
                                     type="button"
                                     className="btn btn-sm"
-                                    onClick={() =>
-                                      downloadArtifact(
-                                        art,
-                                        appMode !== 'simulate' && backendConnected,
-                                        getArtifactDownloadUrl
-                                      )
-                                    }
+                                    onClick={() => void handleDownload(art)}
                                   >
                                     <Download size={13} aria-hidden="true" /> Download
                                   </button>

@@ -1,3 +1,5 @@
+import { EventSource as AuthorizedEventSource } from 'eventsource';
+import { apiFetch, hosted } from './hostedAccess';
 import type {
   AgentDefinition,
   AgentLifecycle,
@@ -84,7 +86,7 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
   const apiBase = normalizeBaseUrl(baseUrl);
 
   async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${apiBase}${path}`, {
+    const res = await apiFetch(`${apiBase}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
@@ -230,7 +232,9 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
     getArtifactDownloadUrl: (runId: string, artifactId: string) =>
       `${apiBase}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/download`,
 
-    getEventStreamUrl: () => `${apiBase}/events/stream`,
+    openEventStream: () => hosted
+      ? new AuthorizedEventSource(`${apiBase}/events/stream`, { fetch: apiFetch })
+      : new EventSource(`${apiBase}/events/stream`),
   };
 }
 

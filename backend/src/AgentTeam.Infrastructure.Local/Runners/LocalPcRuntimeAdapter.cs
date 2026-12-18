@@ -46,6 +46,17 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         CancellationToken ct = default)
     {
         var checkedAt = UtcNow();
+        if (_runnerOptions.ExecutionMode == RunnerExecutionMode.HostedSimulation)
+        {
+            return new VerifyLocalRunnerResult
+            {
+                Ok = true,
+                CheckedAt = checkedAt,
+                Summary = "Hosted simulator available. No PC or Copilot CLI is connected.",
+                Details = ["Tasks, events and artifacts use Azure storage. Tool calls and results are simulated."]
+            };
+        }
+
         var details = new List<string>();
         var issues = new List<string>();
 
@@ -341,9 +352,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         {
             NextRunState = "running",
             NextAgentExecutionState = "running",
-            LogLine = $"[{rtId}] Agency launched Copilot CLI session ({ctx.Runtime.LauncherCommand ?? "agency copilot"}) for {ctx.Agent.Name} v{ctx.Agent.CurrentVersion}",
+            LogLine = $"[{rtId}] Started simulated session for {ctx.Agent.Name} v{ctx.Agent.CurrentVersion}",
             Event = NewEvent(runId, "started", rtId,
-                $"Agency launched Copilot CLI for {ctx.Agent.Name} v{ctx.Agent.CurrentVersion}",
+                $"Started simulation for {ctx.Agent.Name} v{ctx.Agent.CurrentVersion}",
                 new()
                 {
                     ["engine"] = ctx.Runtime.Engine,
@@ -360,7 +371,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             Event = NewEvent(runId, "tool_called", ctx.Agent.Id,
                 toolUsed == "prompt_only"
                     ? "Reasoning over task objective with no local tools enabled"
-                    : $"Invoked allowlisted tool \"{toolUsed}\" on local PC",
+                    : $"Simulated allowlisted tool \"{toolUsed}\"",
                 new() { ["tool"] = toolUsed, ["inputs"] = string.IsNullOrEmpty(ctx.Task.Inputs) ? "(none)" : ctx.Task.Inputs })
         }, ct);
 
@@ -383,7 +394,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             {(string.IsNullOrWhiteSpace(ctx.Task.Inputs) ? "_None provided_" : ctx.Task.Inputs)}
 
             ## Result Summary
-            Executed on the configured Local PC runner using allowlisted tools ({(ctx.Agent.AllowedTools.Count > 0 ? string.Join(", ", ctx.Agent.AllowedTools) : "none")}).
+            Simulated execution only. No Copilot CLI or local tools were invoked.
             All events, logs, and artifacts are persisted through the configured backend providers.
             """;
 

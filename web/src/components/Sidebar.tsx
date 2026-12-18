@@ -12,6 +12,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useAppStore } from '../store/AppStore';
+import { hosted, signOut } from '../api/hostedAccess';
 import type { AppMode, NavScreen } from '../types/domain';
 import { isActiveRunState } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
@@ -173,7 +174,7 @@ export const Sidebar: React.FC = () => {
 
       <div className="sidebar-footer">
         <div className="mode-switcher" role="group" aria-label="Data storage mode">
-          {modeOptions.map((opt) => (
+          {modeOptions.filter((opt) => !hosted || opt.id !== 'local').map((opt) => (
             <button
               key={opt.id}
               type="button"
@@ -188,6 +189,7 @@ export const Sidebar: React.FC = () => {
           ))}
         </div>
 
+        {hosted && <button className="btn btn-sm" type="button" onClick={() => void signOut()}>Sign out</button>}
         <div
           className="runner-pill"
           aria-label="Data mode and provider status"
@@ -241,9 +243,9 @@ export const Sidebar: React.FC = () => {
         {primaryLocal && (
           <div className="runner-pill" aria-label="Local runner status">
             <div>
-              <div style={{ fontWeight: 700 }}>Local PC Desk</div>
+              <div style={{ fontWeight: 700 }}>{primaryLocal.name}</div>
               <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
-                Copilot CLI · Agency
+                {primaryLocal.engine}
               </div>
             </div>
             <ConnectivityBadge connectivity={primaryLocal.connectivity} />
