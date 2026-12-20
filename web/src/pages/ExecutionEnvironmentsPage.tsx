@@ -86,7 +86,7 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
           <h2 className="card-title">Hosted simulation</h2>
           <p>
             Runs and artifacts are stored in Azure. No PC, Copilot CLI or local tools are connected.
-            Use DataOnly with the API on your PC for real Copilot runs.
+            For real Copilot runs, start Agent Team in Local mode on your PC.
           </p>
           {notice && <p role="alert">{notice.text}</p>}
           {mvpRuntimes.length ? (

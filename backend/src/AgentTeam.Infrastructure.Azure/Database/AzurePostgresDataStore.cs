@@ -37,10 +37,14 @@ public sealed class AzurePostgresDataStore : IDataStore, IAsyncDisposable
                 "AzureResources:Postgres:ConnectionString must be configured when using the Azure Database provider.");
         }
 
-        var builder = new NpgsqlDataSourceBuilder(_options.ConnectionString);
-        if (_options.UseManagedIdentity)
+        return BuildDataSource(_options.ConnectionString, _options.UseManagedIdentity ? new DefaultAzureCredential() : null);
+    }
+
+    internal static NpgsqlDataSource BuildDataSource(string connectionString, TokenCredential? credential)
+    {
+        var builder = new NpgsqlDataSourceBuilder(connectionString);
+        if (credential is not null)
         {
-            var credential = new DefaultAzureCredential();
             builder.UsePeriodicPasswordProvider(
                 async (_, ct) =>
                 {

@@ -1,33 +1,30 @@
 targetScope = 'subscription'
 
-param profile 'DataOnly' | 'FullStack'
 param environmentName 'dev' | 'prod' = 'dev'
 param location string = deployment().location
-param clientIPv4 string
 param ownerObjectId string
-param ownerUpn string
-param apiClientId string = ''
-param spaClientId string = ''
+param apiClientId string
+param spaClientId string
 @description('Empty during the infrastructure pass, before ACR contains the API image.')
 param imageTag string = ''
+@description('Release the API only after the database job succeeds for this image.')
+param deployApi bool = false
 
-var hosted = profile == 'FullStack'
-var release = hosted && !empty(imageTag)
-var name = 'agentteam-${environmentName}-${toLower(profile)}'
+var release = deployApi && !empty(imageTag)
+var name = 'agentteam-${environmentName}-fullstack'
 var suffix = uniqueString(subscription().id, name)
 
-// A hosted scheduler must never pick up the local runner's scheduled tasks.
 resource group 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   name: 'rg-${name}'
   location: location
   tags: {
     application: 'AgentTeam'
-    profile: profile
+    profile: 'FullStack'
     environment: environmentName
   }
 }
 
-module hosting 'modules/hosting.bicep' = if (hosted) {
+module hosting 'modules/hosting.bicep' = {
   scope: group
   name: 'hosting'
   params: {
@@ -40,42 +37,51 @@ module data 'modules/data.bicep' = {
   name: 'data'
   params: {
     suffix: suffix
-    ownerUpn: ownerUpn
-    ownerObjectId: ownerObjectId
-    clientIPv4: clientIPv4
-    appPrincipalId: hosted ? hosting!.outputs.principalId : ''
-    appSubnetId: hosted ? hosting!.outputs.appSubnetId : ''
+    appPrincipalId: hosting.outputs.principalId
+    appSubnetId: hosting.outputs.appSubnetId
   }
 }
 
-module link 'modules/postgres-link.bicep' = if (hosted) {
+module link 'modules/postgres-link.bicep' = {
   scope: group
   name: 'postgres-link'
   params: {
     serverId: data.outputs.serverId
-    networkId: hosting!.outputs.networkId
+    networkId: hosting.outputs.networkId
+  }
+}
+
+module bootstrap 'modules/database-job.bicep' = {
+  scope: group
+  name: 'database-job'
+  dependsOn: [link]
+  params: {
+    serverName: data.outputs.serverName
+    registryName: hosting.outputs.registryName
+    environmentId: hosting.outputs.settings.environmentId
+    identity: hosting.outputs.databaseIdentitySettings
+    apiPrincipalId: hosting.outputs.principalId
+    imageTag: imageTag
   }
 }
 
 module api 'modules/api.bicep' = if (release) {
   scope: group
   name: 'api'
-  dependsOn: [link]
+  dependsOn: [bootstrap]
   params: {
     imageTag: imageTag
     apiClientId: apiClientId
     spaClientId: spaClientId
     ownerObjectId: ownerObjectId
-    hosting: hosting!.outputs.settings
+    hosting: hosting.outputs.settings
     dataSettings: data.outputs.settings
   }
 }
 
 output resourceGroupName string = group.name
-output postgresHost string = data.outputs.postgresHost
-output dataSettings object = data.outputs.settings
-output registryName string = hosted ? hosting!.outputs.registryName : ''
-output identityObjectId string = hosted ? hosting!.outputs.principalId : ''
-output webName string = hosted ? hosting!.outputs.webName : ''
-output webOrigin string = hosted ? hosting!.outputs.settings.webOrigin : ''
+output databaseJobName string = bootstrap.outputs.jobName
+output registryName string = hosting.outputs.registryName
+output webName string = hosting.outputs.webName
+output webOrigin string = hosting.outputs.settings.webOrigin
 output apiUrl string = release ? api!.outputs.apiUrl : ''

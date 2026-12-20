@@ -4,6 +4,13 @@ using AgentTeam.Api;
 using AgentTeam.Api.Endpoints;
 using AgentTeam.Core.Options;
 using AgentTeam.Core.Services;
+using AgentTeam.Infrastructure.Azure.Database;
+
+if (args is ["--initialize-database"])
+{
+    await AzurePostgresBootstrap.RunAsync();
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 

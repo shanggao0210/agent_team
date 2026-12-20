@@ -1,15 +1,8 @@
 param suffix string
-param ownerUpn string
-param ownerObjectId string
-param clientIPv4 string
 param appPrincipalId string
 param appSubnetId string
 
 var location = resourceGroup().location
-var hosted = !empty(appPrincipalId)
-var principalId = hosted ? appPrincipalId : ownerObjectId
-var principalType = hosted ? 'ServicePrincipal' : 'User'
-var databaseUser = hosted ? 'agentteam_api' : ownerUpn
 
 resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
   name: 'at-pg-${suffix}'
@@ -32,27 +25,8 @@ resource server 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' = {
       tenantId: tenant().tenantId
     }
     network: {
-      publicNetworkAccess: 'Enabled'
+      publicNetworkAccess: 'Disabled'
     }
-  }
-}
-
-resource admin 'Microsoft.DBforPostgreSQL/flexibleServers/administrators@2024-08-01' = {
-  parent: server
-  name: ownerObjectId
-  properties: {
-    principalName: ownerUpn
-    principalType: 'User'
-    tenantId: tenant().tenantId
-  }
-}
-
-resource client 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2024-08-01' = {
-  parent: server
-  name: 'operator'
-  properties: {
-    startIpAddress: clientIPv4
-    endIpAddress: clientIPv4
   }
 }
 
@@ -80,8 +54,8 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     networkAcls: {
       defaultAction: 'Deny'
       bypass: 'None'
-      ipRules: hosted ? [] : [{ value: clientIPv4, action: 'Allow' }]
-      virtualNetworkRules: hosted ? [{ id: appSubnetId, action: 'Allow' }] : []
+      ipRules: []
+      virtualNetworkRules: [{ id: appSubnetId, action: 'Allow' }]
     }
   }
 }
@@ -113,8 +87,8 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     networkAcls: {
       defaultAction: 'Deny'
       bypass: 'None'
-      ipRules: hosted ? [] : [{ value: clientIPv4 }]
-      virtualNetworkRules: hosted ? [{ id: appSubnetId }] : []
+      ipRules: []
+      virtualNetworkRules: [{ id: appSubnetId }]
     }
   }
 }
@@ -144,20 +118,20 @@ resource receiver 'Microsoft.ServiceBus/namespaces/topics/subscriptions@2024-01-
 
 resource blobContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: artifacts
-  name: guid(artifacts.id, principalId, 'blob-contributor')
+  name: guid(artifacts.id, appPrincipalId, 'blob-contributor')
   properties: {
-    principalId: principalId
-    principalType: principalType
+    principalId: appPrincipalId
+    principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
   }
 }
 
 resource secretsOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   scope: vault
-  name: guid(vault.id, principalId, 'secrets-officer')
+  name: guid(vault.id, appPrincipalId, 'secrets-officer')
   properties: {
-    principalId: principalId
-    principalType: principalType
+    principalId: appPrincipalId
+    principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')
   }
 }
@@ -168,20 +142,20 @@ var busRoles = [
 ]
 resource eventAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for role in busRoles: {
   scope: topic
-  name: guid(topic.id, principalId, role)
+  name: guid(topic.id, appPrincipalId, role)
   properties: {
-    principalId: principalId
-    principalType: principalType
+    principalId: appPrincipalId
+    principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', role)
   }
 }]
 
 output serverId string = server.id
-output postgresHost string = server.properties.fullyQualifiedDomainName
+output serverName string = server.name
 output settings object = {
   Resources__Mode: 'Azure'
   Resources__SeedDemoData: 'false'
-  AzureResources__Postgres__ConnectionString: 'Host=${server.properties.fullyQualifiedDomainName};Database=${database.name};Username="${replace(databaseUser, '"', '""')}";SSL Mode=VerifyFull'
+  AzureResources__Postgres__ConnectionString: 'Host=${server.properties.fullyQualifiedDomainName};Database=${database.name};Username="agentteam_api";SSL Mode=VerifyFull'
   AzureResources__Postgres__UseManagedIdentity: 'true'
   AzureResources__BlobStorage__ServiceUri: storage.properties.primaryEndpoints.blob
   AzureResources__BlobStorage__ContainerName: artifacts.name

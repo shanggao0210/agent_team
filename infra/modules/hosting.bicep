@@ -6,6 +6,11 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
   location: location
 }
 
+resource databaseIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-agentteam-db-init-${suffix}'
+  location: location
+}
+
 resource registry 'Microsoft.ContainerRegistry/registries@2025-11-01' = {
   name: 'atacr${suffix}'
   location: location
@@ -132,6 +137,12 @@ resource logs 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
 }
 
 output principalId string = identity.properties.principalId
+output databaseIdentitySettings object = {
+  id: databaseIdentity.id
+  name: databaseIdentity.name
+  clientId: databaseIdentity.properties.clientId
+  principalId: databaseIdentity.properties.principalId
+}
 output networkId string = network.id
 output appSubnetId string = appSubnetId
 output webName string = site.name
