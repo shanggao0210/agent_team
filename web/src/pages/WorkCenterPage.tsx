@@ -23,17 +23,25 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { AssignTaskModal } from '../components/AssignTaskModal';
+import { WorkspacePicker } from '../components/WorkspacePicker';
+import { readWorkspace, workspaceLabel } from '../utils/workspace';
 import { RunDetailPanel } from '../components/RunDetailPanel';
 import { ConnectivityBadge, RunStateBadge } from '../components/StatusBadge';
-import { RUNTIME_TYPE_LABELS } from '../data/seed';
+import { getToolLabel, HOSTED_TASK_EXAMPLE, LOCAL_TASK_PATH } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type {
   AgentDefinition,
   RunRecord,
+  RunApproval,
   ScheduleFrequency,
   TaskPriority,
 } from '../types/domain';
 import { formatDuration, isActiveRunState } from '../utils/performance';
+
+function defaultScheduleTime() {
+  const next = new Date(Date.now() + 3_600_000);
+  return new Date(next.getTime() - next.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
 
 function formatCountdown(iso: string): string {
   const diffMs = new Date(iso).getTime() - Date.now();
@@ -61,10 +69,46 @@ function formatFrequencyLabel(freq: ScheduleFrequency): string {
   }
 }
 
+function ApprovalPanel({ approval }: { approval: RunApproval }) {
+  const { runnerApi, refreshFromBackend } = useAppStore();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const { request, approved } = approval;
+  const decide = async (allow: boolean) => {
+    setBusy(true);
+    setError('');
+    try {
+      await runnerApi.decideApproval(request, allow);
+      await refreshFromBackend();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Unable to confirm approval. Refresh to check the run.');
+    } finally { setBusy(false); }
+  };
+  return (
+    <section className="banner banner-warning" style={{ marginTop: 12 }} aria-label="Action approval">
+      <div className="form-grid" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+        <strong>{request.repository && `${request.repository} · `}{getToolLabel(request.tool)} · Approval #{request.number}</strong>
+        <div>{request.description}</div>
+        <code>SHA-256: {request.digest}</code>
+        {approved == null ? <>
+          <span>Verify the operation and digest on the device. Expires {new Date(approval.expiresAt).toLocaleString()}.</span>
+          <div className="row">
+            <button className="btn btn-sm" disabled={busy} onClick={() => void decide(false)}>Reject</button>
+            <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void decide(true)}>Approve once</button>
+          </div>
+        </> : <span>{approved ? 'Approved' : 'Rejected'} · Waiting for runner acknowledgement</span>}
+        {error && <div role="alert">{error}</div>}
+      </div>
+    </section>
+  );
+}
+
 export const WorkCenterPage: React.FC = () => {
   const {
     agents,
     runtimes,
+    isHostedBackend,
+    runtimeTypeLabels,
     tasks,
     runs,
     schedules,
@@ -100,18 +144,21 @@ export const WorkCenterPage: React.FC = () => {
   const [assignAgentId, setAssignAgentId] = useState(activeAgents[0]?.id ?? '');
   const selectedAssignAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
   const compatibleRuntimes = runtimes.filter(
-    (r) => r.type === (selectedAssignAgent?.runtimeType ?? 'local_pc')
+    (r) => r.isMvpSupported && r.type === selectedAssignAgent?.runtimeType
   );
   const [assignRuntimeId, setAssignRuntimeId] = useState(
     selectedAssignAgent?.defaultRuntimeId ?? compatibleRuntimes[0]?.id ?? ''
   );
   const [assignObjective, setAssignObjective] = useState('');
-  const [assignInputs, setAssignInputs] = useState('D:\\Workspace\\Code\\agent_team');
+  const [customInputs, setCustomInputs] = useState<string>();
+  const assignedRuntime = compatibleRuntimes.find(r => r.id === assignRuntimeId);
+  const isHostedSimulation = assignedRuntime?.type === 'hosted_simulator';
+  const assignInputs = customInputs ?? (isHostedBackend ? '' : LOCAL_TASK_PATH);
   const [assignPriority, setAssignPriority] = useState<TaskPriority>('normal');
 
   // Historical view state
   const [histAgentFilter, setHistAgentFilter] = useState<string>('all');
-  const [histStateFilter, setHistStateFilter] = useState<'all' | 'completed' | 'failed' | 'cancelled'>('all');
+  const [histStateFilter, setHistStateFilter] = useState('all');
   const [histSearch, setHistSearch] = useState('');
   const [histGroupByAgent, setHistGroupByAgent] = useState(true);
 
@@ -123,11 +170,11 @@ export const WorkCenterPage: React.FC = () => {
   const [schedObjective, setSchedObjective] = useState('');
   const [schedInputs, setSchedInputs] = useState('');
   const [schedAgentId, setSchedAgentId] = useState(activeAgents[0]?.id ?? '');
+  const scheduleAgent = activeAgents.find(a => a.id === schedAgentId);
+  const scheduleRuntime = runtimes.find(r => r.isMvpSupported && r.id === scheduleAgent?.defaultRuntimeId);
   const [schedPriority, setSchedPriority] = useState<TaskPriority>('normal');
   const [schedFrequency, setSchedFrequency] = useState<ScheduleFrequency>('once');
-  const [schedRunAt, setSchedRunAt] = useState(() =>
-    new Date(Date.now() + 3_600_000).toISOString().slice(0, 16)
-  );
+  const [schedRunAt, setSchedRunAt] = useState(defaultScheduleTime);
 
   // Partition runs into Current (active) vs Historical (terminal)
   const currentRuns = useMemo(
@@ -151,10 +198,7 @@ export const WorkCenterPage: React.FC = () => {
     [currentRuns]
   );
 
-  const idleActiveAgents = useMemo(
-    () => activeAgents.filter((a) => !workingAgentIds.has(a.id)),
-    [activeAgents, workingAgentIds]
-  );
+  const idleActiveAgents = activeAgents.filter(a => !workingAgentIds.has(a.id));
 
   // Filtered historical runs
   const filteredHistoricalRuns = useMemo(() => {
@@ -222,7 +266,7 @@ export const WorkCenterPage: React.FC = () => {
     if (ag) setAssignRuntimeId(ag.defaultRuntimeId);
   };
 
-  const handleCreateTask = async (e: React.FormEvent) => {
+  const handleCreateTask = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const targetAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
     if (!targetAgent) {
@@ -236,6 +280,7 @@ export const WorkCenterPage: React.FC = () => {
     const res = await startTask({
       objective: assignObjective,
       inputs: assignInputs,
+      ...readWorkspace(e.currentTarget),
       agentId: targetAgent.id,
       runtimeId: assignRuntimeId || targetAgent.defaultRuntimeId,
       priority: assignPriority,
@@ -245,6 +290,7 @@ export const WorkCenterPage: React.FC = () => {
       return;
     }
     setAssignObjective('');
+    if (isHostedBackend) setCustomInputs(undefined);
     setShowAssignModal(false);
     setFeedback({
       type: 'success',
@@ -254,7 +300,7 @@ export const WorkCenterPage: React.FC = () => {
     setExpandedCurrentRunIds((prev) => ({ ...prev, [res.run.id]: true }));
   };
 
-  const handleCreateSchedule = async (e: React.FormEvent) => {
+  const handleCreateSchedule = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const ag = agents.find((a) => a.id === schedAgentId) ?? activeAgents[0];
     if (!schedName.trim() || !schedObjective.trim() || !ag) {
@@ -268,13 +314,18 @@ export const WorkCenterPage: React.FC = () => {
       name: schedName,
       objective: schedObjective,
       inputs: schedInputs,
+      ...readWorkspace(e.currentTarget),
       agentId: ag.id,
       runtimeId: ag.defaultRuntimeId,
       priority: schedPriority,
       frequency: schedFrequency,
-      runAt: schedRunAt,
+      runAt: isHostedBackend && schedFrequency === 'once' ? new Date(schedRunAt).toISOString() : schedRunAt,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
+    }).catch((e: unknown) => {
+      setFeedback({ type: 'danger', text: e instanceof Error ? e.message : 'Could not schedule task.' });
+      return null;
     });
+    if (!created) return;
     setSchedName('');
     setSchedObjective('');
     setSchedInputs('');
@@ -426,6 +477,7 @@ export const WorkCenterPage: React.FC = () => {
               disabled={activeAgents.length === 0}
               onClick={() => {
                 setSchedAgentId(activeAgents[0]?.id ?? '');
+                setFeedback(null);
                 setShowScheduleModal(true);
               }}
             >
@@ -442,6 +494,7 @@ export const WorkCenterPage: React.FC = () => {
                   setAssignAgentId(defaultAg.id);
                   setAssignRuntimeId(defaultAg.defaultRuntimeId);
                 }
+                setFeedback(null);
                 setShowAssignModal(true);
               }}
             >
@@ -487,7 +540,7 @@ export const WorkCenterPage: React.FC = () => {
                     type="button"
                     className="btn btn-primary"
                     disabled={activeAgents.length === 0}
-                    onClick={() => setShowAssignModal(true)}
+                    onClick={() => { setFeedback(null); setShowAssignModal(true); }}
                   >
                     <Send size={14} aria-hidden="true" /> Assign Task Now
                   </button>
@@ -530,7 +583,7 @@ export const WorkCenterPage: React.FC = () => {
                               size={48}
                               lifecycle={agent.lifecycle}
                               connectivity={runtime?.connectivity}
-                              executionState="running"
+                              executionState={run.state === 'waiting' ? 'waiting' : 'running'}
                               showPresence
                             />
                           )}
@@ -593,11 +646,17 @@ export const WorkCenterPage: React.FC = () => {
                         </div>
                       </div>
 
+                      {run.state === 'waiting' && run.dispatch?.approval && (
+                        <ApprovalPanel key={run.dispatch.approval.request.digest} approval={run.dispatch.approval} />
+                      )}
                       <div className="desk-bubble" style={{ marginTop: 12 }}>
                         <div className="desk-bubble-label">
                           <span>
                             Latest milestone ·{' '}
-                            {runtime?.name ?? RUNTIME_TYPE_LABELS[run.runtimeType]}
+                            {runtime?.name ?? runtimeTypeLabels[run.runtimeType]}
+                            {task?.workspace && <span style={{ textTransform: 'none', overflowWrap: 'anywhere' }}> · {workspaceLabel(task)}</span>}
+                            {run.state === 'queued' && run.dispatch && !run.dispatch.attemptId &&
+                              ` · Queued until ${new Date(run.dispatch.queueUntil).toLocaleString()}`}
                           </span>
                           <span>Started {new Date(run.startedAt).toLocaleTimeString()}</span>
                         </div>
@@ -843,13 +902,14 @@ export const WorkCenterPage: React.FC = () => {
                   value={histStateFilter}
                   onChange={(e) =>
                     setHistStateFilter(
-                      e.target.value as 'all' | 'completed' | 'failed' | 'cancelled'
+                      e.target.value
                     )
                   }
                 >
                   <option value="all">All outcomes</option>
                   <option value="completed">Completed</option>
                   <option value="failed">Failed</option>
+                  <option value="interrupted">Interrupted</option>
                   <option value="cancelled">Cancelled</option>
                 </select>
               </div>
@@ -1022,7 +1082,7 @@ export const WorkCenterPage: React.FC = () => {
                 type="button"
                 className="btn btn-primary"
                 disabled={activeAgents.length === 0}
-                onClick={() => setShowScheduleModal(true)}
+                onClick={() => { setFeedback(null); setShowScheduleModal(true); }}
               >
                 <Plus size={14} aria-hidden="true" /> Schedule Future Task
               </button>
@@ -1089,6 +1149,7 @@ export const WorkCenterPage: React.FC = () => {
                       {sc.objective}
                     </p>
 
+                    {sc.workspace && <div className="muted" style={{ overflowWrap: 'anywhere' }}>Workspace: {rt?.name} · {workspaceLabel(sc)}</div>}
                     {sc.inputs && (
                       <div className="muted">
                         <strong>Inputs:</strong> {sc.inputs}
@@ -1261,7 +1322,9 @@ export const WorkCenterPage: React.FC = () => {
                 <textarea
                   id="wc-modal-objective"
                   className="textarea"
-                  placeholder={`e.g., ${selectedAssignAgent?.name ?? 'Maya'}, audit recent commits and summarize key changes`}
+                  placeholder={isHostedSimulation
+                    ? HOSTED_TASK_EXAMPLE.objective
+                    : `e.g., ${selectedAssignAgent?.name ?? 'Maya'}, audit recent commits and summarize key changes`}
                   value={assignObjective}
                   onChange={(e) => setAssignObjective(e.target.value)}
                   autoFocus
@@ -1269,23 +1332,24 @@ export const WorkCenterPage: React.FC = () => {
               </div>
 
               <div className="field">
-                <label htmlFor="wc-modal-inputs">Target Path / Context (optional)</label>
+                <label htmlFor="wc-modal-inputs">
+                  {isHostedBackend ? 'Task Context (optional)' : 'Target Path / Context (optional)'}
+                </label>
                 <input
                   id="wc-modal-inputs"
                   className="input"
+                  placeholder={isHostedSimulation ? HOSTED_TASK_EXAMPLE.context : undefined}
                   value={assignInputs}
-                  onChange={(e) => setAssignInputs(e.target.value)}
+                  onChange={(e) => setCustomInputs(e.target.value)}
                 />
               </div>
 
               <div className="grid-two">
                 <div className="field">
                   <label htmlFor="wc-modal-runtime">
-                    Workstation (
-                    {selectedAssignAgent
-                      ? RUNTIME_TYPE_LABELS[selectedAssignAgent.runtimeType]
-                      : 'Local PC'}
-                    )
+                    {isHostedSimulation
+                      ? 'Runtime'
+                      : `Workstation (${runtimeTypeLabels[selectedAssignAgent?.runtimeType ?? 'local_pc']})`}
                   </label>
                   <select
                     id="wc-modal-runtime"
@@ -1293,6 +1357,7 @@ export const WorkCenterPage: React.FC = () => {
                     value={assignRuntimeId}
                     onChange={(e) => setAssignRuntimeId(e.target.value)}
                   >
+                    {!assignedRuntime && <option value="">Choose an available instance</option>}
                     {compatibleRuntimes.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name} ({r.connectivity})
@@ -1315,6 +1380,8 @@ export const WorkCenterPage: React.FC = () => {
                 </div>
               </div>
 
+              <WorkspacePicker runtime={assignedRuntime} />
+              {feedback?.type === 'danger' && <div role="alert">{feedback.text}</div>}
               <div className="row-between">
                 <button
                   type="button"
@@ -1323,7 +1390,7 @@ export const WorkCenterPage: React.FC = () => {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
+                <button type="submit" className="btn btn-primary" disabled={!assignedRuntime}>
                   <Send size={13} aria-hidden="true" /> Start on{' '}
                   {selectedAssignAgent?.name ?? 'Agent'}
                 </button>
@@ -1414,9 +1481,7 @@ export const WorkCenterPage: React.FC = () => {
                       const next = e.target.value as ScheduleFrequency;
                       setSchedFrequency(next);
                       if (next === 'once') {
-                        setSchedRunAt(
-                          new Date(Date.now() + 3_600_000).toISOString().slice(0, 16)
-                        );
+                        setSchedRunAt(defaultScheduleTime());
                       } else {
                         setSchedRunAt('09:00');
                       }
@@ -1435,6 +1500,7 @@ export const WorkCenterPage: React.FC = () => {
                   </label>
                   <input
                     id="sc-time"
+                    required
                     type={schedFrequency === 'once' ? 'datetime-local' : 'time'}
                     className="input"
                     value={schedRunAt}
@@ -1445,11 +1511,13 @@ export const WorkCenterPage: React.FC = () => {
 
               <div className="grid-two">
                 <div className="field">
-                  <label htmlFor="sc-inputs">Workspace Path / Inputs (optional)</label>
+                  <label htmlFor="sc-inputs">
+                    {isHostedBackend ? 'Task Context (optional)' : 'Workspace Path / Inputs (optional)'}
+                  </label>
                   <input
                     id="sc-inputs"
                     className="input"
-                    placeholder="e.g., D:\Workspace\Code\agent_team"
+                    placeholder={scheduleRuntime?.type === 'hosted_simulator' ? HOSTED_TASK_EXAMPLE.context : isHostedBackend ? 'Additional context' : `e.g., ${LOCAL_TASK_PATH}`}
                     value={schedInputs}
                     onChange={(e) => setSchedInputs(e.target.value)}
                   />
@@ -1469,6 +1537,9 @@ export const WorkCenterPage: React.FC = () => {
                 </div>
               </div>
 
+              <WorkspacePicker runtime={scheduleRuntime} />
+              {!scheduleRuntime && <div role="alert">Select an agent with an available runtime.</div>}
+              {feedback?.type === 'danger' && <div role="alert">{feedback.text}</div>}
               <div className="row-between">
                 <button
                   type="button"
@@ -1477,7 +1548,7 @@ export const WorkCenterPage: React.FC = () => {
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
+                <button type="submit" className="btn btn-primary" disabled={!scheduleRuntime}>
                   <CalendarClock size={14} aria-hidden="true" /> Save Future Task
                 </button>
               </div>

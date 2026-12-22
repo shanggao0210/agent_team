@@ -193,6 +193,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         CancellationToken ct = default)
     {
         var checkedAt = UtcNow();
+        var hosted = _runnerOptions.ExecutionMode == RunnerExecutionMode.HostedSimulation;
         if (!runtime.IsMvpSupported)
         {
             return new TestAgentConfigResult
@@ -201,7 +202,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 CheckedAt = checkedAt,
                 RuntimeName = runtime.Name,
                 Summary = $"{runtime.Name} is not connected in the MVP.",
-                Details = ["MVP supports Local PC runners only (Copilot CLI wrapped by Agency)."]
+                Details = hosted
+                    ? ["Select the hosted simulator in Execution Environments."]
+                    : ["MVP supports Local PC runners only (Copilot CLI wrapped by Agency)."]
             };
         }
 
@@ -213,11 +216,12 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 CheckedAt = checkedAt,
                 RuntimeName = runtime.Name,
                 Summary = $"Runner \"{runtime.Name}\" is currently {runtime.Connectivity}.",
-                Details =
-                [
-                    "Cannot validate or execute a test run while the Local PC runner is disconnected.",
-                    "Reconnect or run Check Health on the runner in Execution Environments and retry."
-                ]
+                Details = hosted
+                    ? ["The hosted simulator must be online before testing. Check Execution Environments."]
+                    : [
+                        "Cannot validate or execute a test run while the Local PC runner is disconnected.",
+                        "Reconnect or run Check Health on the runner in Execution Environments and retry."
+                    ]
             };
         }
 
@@ -239,7 +243,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         {
             $"Execution mode: {_runnerOptions.ExecutionMode}",
             $"Explicit tool allowlist ({allowedTools.Count}): {(allowedTools.Count > 0 ? string.Join(", ", allowedTools) : "none (prompt-only)")}",
-            "Runtime type pinned to Local PC; no automatic cross-type fallback permitted."
+            hosted
+                ? "Pinned to the hosted simulator. No workstation is connected."
+                : "Runtime type pinned to Local PC; no automatic cross-type fallback permitted."
         };
 
         return new TestAgentConfigResult
@@ -545,7 +551,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                var completedText = await HandleJsonlLineAsync(ctx, line, finalAssistantMessage, ct);
+                var completedText = await HandleJsonlLineAsync(runId, rtId, ctx.Agent.Id, ctx.OnProgressAsync, line, finalAssistantMessage, ct);
                 if (!string.IsNullOrWhiteSpace(completedText))
                 {
                     taskCompleteSummary = completedText;
@@ -567,8 +573,15 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             }
         }, ct);
 
-        await process.WaitForExitAsync(ct);
-        await Task.WhenAll(stdoutTask, stderrTask);
+        try
+        {
+            await process.WaitForExitAsync(ct);
+            await Task.WhenAll(stdoutTask, stderrTask);
+        }
+        finally
+        {
+            await EnsureStoppedAsync(process);
+        }
 
         // Determine the primary standalone deliverable content (prefer task_complete summary over earlier narration)
         var standaloneOutput = ChoosePrimaryOutput(taskCompleteSummary, finalAssistantMessage.ToString());
@@ -663,19 +676,25 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         }
     }
 
+    public static async Task EnsureStoppedAsync(Process process)
+    {
+        if (process.HasExited) return;
+        try { process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) when (process.HasExited) { return; }
+        await process.WaitForExitAsync(CancellationToken.None);
+    }
+
     private async Task<string?> HandleJsonlLineAsync(
-        RuntimeExecutionContext ctx,
+        string runId, string rtId, string agentId,
+        Func<RunProgressUpdate, CancellationToken, Task> publish,
         string line,
         StringBuilder finalAssistantMessage,
         CancellationToken ct)
     {
-        var runId = ctx.Run.Id;
-        var rtId = ctx.Runtime.Id;
-
         if (!line.TrimStart().StartsWith('{'))
         {
             // Non-JSON Agency banner / status lines go straight to console logs
-            await ctx.OnProgressAsync(new RunProgressUpdate
+            await publish(new RunProgressUpdate
             {
                 RunId = runId,
                 LogLine = $"[agency] {line}"
@@ -700,7 +719,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var model = hasData ? GetStr(data, "selectedModel") : null;
                     var cliVer = hasData ? GetStr(data, "copilotVersion") : null;
                     var summary = $"Copilot CLI session initialized{(model is not null ? $" (model: {model})" : "")}";
-                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    await publish(new RunProgressUpdate
                     {
                         RunId = runId,
                         LogLine = $"[session.start] {summary}{(cliVer is not null ? $" · CLI {cliVer}" : "")}",
@@ -715,7 +734,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var newModel = hasData ? GetStr(data, "newModel") : null;
                     if (!string.IsNullOrWhiteSpace(newModel))
                     {
-                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        await publish(new RunProgressUpdate
                         {
                             RunId = runId,
                             LogLine = $"[model] Active model: {newModel}"
@@ -729,7 +748,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var msg = hasData ? GetStr(data, "message") : null;
                     if (!string.IsNullOrWhiteSpace(msg))
                     {
-                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        await publish(new RunProgressUpdate
                         {
                             RunId = runId,
                             LogLine = $"[info] {msg}"
@@ -748,11 +767,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var label = !string.IsNullOrWhiteSpace(toolTitle)
                         ? $"{toolTitle} ({toolName})"
                         : $"Invoked tool {toolName ?? "unknown"}";
-                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    await publish(new RunProgressUpdate
                     {
                         RunId = runId,
                         LogLine = $"[tool:start] {label}",
-                        Event = NewEvent(runId, "tool_called", ctx.Agent.Id, label,
+                        Event = NewEvent(runId, "tool_called", agentId, label,
                             new() { ["toolName"] = toolName, ["toolTitle"] = toolTitle })
                     }, ct);
                     break;
@@ -762,7 +781,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 {
                     var success = hasData && data.TryGetProperty("success", out var sProp) && sProp.ValueKind == JsonValueKind.True;
                     var toolCallId = hasData ? GetStr(data, "toolCallId") : null;
-                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    await publish(new RunProgressUpdate
                     {
                         RunId = runId,
                         LogLine = $"[tool:complete] {toolCallId ?? "call"} -> {(success ? "success" : "failed")}"
@@ -782,11 +801,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
                         var preview = content.Trim();
                         if (preview.Length > 260) preview = preview[..260] + "…";
-                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        await publish(new RunProgressUpdate
                         {
                             RunId = runId,
                             LogLine = $"[assistant] {preview}",
-                            Event = NewEvent(runId, "message", ctx.Agent.Id, preview,
+                            Event = NewEvent(runId, "message", agentId, preview,
                                 new() { ["model"] = hasData ? GetStr(data, "model") : null, ["length"] = content.Length })
                         }, ct);
                     }
@@ -800,7 +819,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     {
                         var trimmed = summary.Trim();
                         var preview = trimmed.Length > 260 ? trimmed[..260] + "…" : trimmed;
-                        await ctx.OnProgressAsync(new RunProgressUpdate
+                        await publish(new RunProgressUpdate
                         {
                             RunId = runId,
                             LogLine = $"[task_complete] {preview}"
@@ -815,7 +834,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var exitCode = root.TryGetProperty("exitCode", out var ec) && ec.ValueKind == JsonValueKind.Number
                         ? ec.GetInt32()
                         : 0;
-                    await ctx.OnProgressAsync(new RunProgressUpdate
+                    await publish(new RunProgressUpdate
                     {
                         RunId = runId,
                         LogLine = $"[result] Session finished (exitCode={exitCode})"
@@ -831,7 +850,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         catch (JsonException)
         {
             _logger.LogDebug("Non-JSON stdout line from agency copilot: {Line}", line);
-            await ctx.OnProgressAsync(new RunProgressUpdate
+            await publish(new RunProgressUpdate
             {
                 RunId = runId,
                 LogLine = line

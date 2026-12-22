@@ -32,7 +32,9 @@ public sealed record RunRecord
     public required int AgentVersion { get; init; }
     public required string RuntimeId { get; init; }
     public required string RuntimeType { get; init; }
-    public required string State { get; init; } // queued | running | waiting | cancelling | completed | failed | cancelled
+    public required string State { get; init; } // queued | running | waiting | cancelling | completed | failed | cancelled | interrupted
+    public Dispatch? Dispatch { get; init; }
+    public string? Revision { get; init; }
     public required string StartedAt { get; init; }
     public string? EndedAt { get; init; }
     public string? ErrorMessage { get; init; }

@@ -32,6 +32,8 @@ const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
 const Shell: React.FC = () => {
   const {
     activeScreen,
+    runs,
+    openRunInWorkCenter,
     appMode,
     setAppMode,
     remoteApiUrl,
@@ -39,12 +41,14 @@ const Shell: React.FC = () => {
     backendConnected,
     connectionError,
     providerMismatch,
+    isHostedBackend,
     retryConnection,
     isOnboardWizardOpen,
     openOnboardWizard,
     closeOnboardWizard,
   } = useAppStore();
   const meta = SCREEN_META[activeScreen];
+  const pending = runs.filter(r => r.state === 'waiting' && r.dispatch?.approval && r.dispatch.approval.approved == null);
   const [draftRemoteUrl, setDraftRemoteUrl] = useState(remoteApiUrl);
 
   const showModeBanner =
@@ -57,9 +61,19 @@ const Shell: React.FC = () => {
         <header className="topbar">
           <div className="topbar-title-group">
             <h1>{meta.title}</h1>
-            <p>{meta.subtitle}</p>
+            <p>
+              {activeScreen === 'environments' && isHostedBackend
+                ? 'Manage your hosted simulator, Windows PCs and Dev Boxes.'
+                : meta.subtitle}
+            </p>
           </div>
           <div className="topbar-actions">
+            {pending.length > 0 && (
+              <button className="btn btn-sm" onClick={() => openRunInWorkCenter(pending[0].id)} aria-live="polite">
+                <AlertTriangle size={15} aria-hidden="true" />
+                Review approvals ({pending.length})
+              </button>
+            )}
             {activeScreen === 'environments' && (
               <button
                 type="button"
@@ -147,7 +161,7 @@ const Shell: React.FC = () => {
 
           {activeScreen === 'team' && <TeamDashboardPage />}
           {activeScreen === 'roster' && <AgentRosterPage />}
-          {activeScreen === 'work' && <WorkCenterPage />}
+          {activeScreen === 'work' && <WorkCenterPage key={appMode} />}
           {activeScreen === 'environments' && <ExecutionEnvironmentsPage />}
         </main>
       </div>

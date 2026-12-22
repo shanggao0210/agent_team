@@ -25,7 +25,6 @@ import {
   ExecutionBadge,
   LifecycleBadge,
 } from '../components/StatusBadge';
-import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { AgentDefinition } from '../types/domain';
 import { computeAgentPerformance, formatDuration, isActiveRunState } from '../utils/performance';
@@ -65,6 +64,8 @@ export const TeamDashboardPage: React.FC = () => {
   const {
     agents,
     runtimes,
+    isHostedBackend,
+    runtimeTypeLabels,
     tasks,
     runs,
     schedules,
@@ -83,10 +84,8 @@ export const TeamDashboardPage: React.FC = () => {
     text: string;
   } | null>(null);
 
-  const localRunners = runtimes.filter((r) => r.type === 'local_pc' && r.isMvpSupported);
-  const primaryLocal = localRunners[0];
-  const allLocalOffline =
-    localRunners.length > 0 && localRunners.every((r) => r.connectivity !== 'online');
+  const runners = runtimes.filter(r => r.isMvpSupported);
+  const allOffline = runners.length > 0 && runners.every(r => r.connectivity !== 'online');
 
   const archivedCount = agents.filter((a) => a.lifecycle === 'archived').length;
   const visibleTeamAgents = useMemo(
@@ -126,7 +125,7 @@ export const TeamDashboardPage: React.FC = () => {
               id: `acc-${run.id}`,
               runId: run.id,
               title: taskTitle,
-              detail: run.output || 'Completed cleanly on Local PC runner.',
+              detail: run.output || 'Task completed successfully.',
               timestamp: run.endedAt ?? run.startedAt,
               artifactNames: run.artifacts.map((art) => art.name),
             });
@@ -146,21 +145,21 @@ export const TeamDashboardPage: React.FC = () => {
             accomplishments.unshift({
               id: `live-${run.id}`,
               runId: run.id,
-              title: `In progress: ${taskTitle}`,
-              detail: latestEv?.summary ?? 'Currently executing on Local PC runner.',
+              title: `${run.state === 'queued' ? 'Queued' : run.state === 'cancelling' ? 'Cancelling' : 'In progress'}: ${taskTitle}`,
+              detail: latestEv?.summary ?? 'Task in progress.',
               timestamp: latestEv?.timestamp ?? run.startedAt,
               artifactNames: [],
               isActive: true,
             });
-          } else if (run.state === 'failed') {
+          } else if (run.state === 'failed' || run.state === 'interrupted') {
             issues.push({
               id: `fail-${run.id}`,
               severity: 'danger',
-              title: `Failed: ${taskTitle}`,
+              title: `${run.state === 'interrupted' ? 'Interrupted' : 'Failed'}: ${taskTitle}`,
               detail: run.errorMessage || 'Run terminated with an error and requires investigation.',
               timestamp: run.endedAt ?? run.startedAt,
               runId: run.id,
-              canRetry: true,
+              canRetry: run.state !== 'interrupted',
             });
           } else if (run.state === 'cancelled') {
             issues.push({
@@ -179,9 +178,10 @@ export const TeamDashboardPage: React.FC = () => {
           issues.unshift({
             id: `offline-${agent.id}`,
             severity: 'danger',
-            title: `Workstation "${runtime.name}" is ${runtime.connectivity}`,
-            detail:
-              'Pinned to Local PC and cannot run new tasks until connectivity is restored in Execution Environments.',
+            title: `${runtime.name} is ${runtime.connectivity}`,
+            detail: runtime.device?.status === 'active'
+              ? 'Tasks can queue for up to 24 hours while this runner is offline.'
+              : 'Check the runtime in Execution Environments before assigning new tasks.',
           });
         }
 
@@ -221,7 +221,7 @@ export const TeamDashboardPage: React.FC = () => {
   // Part 2: Team-wide high-level performance metrics
   const teamMetrics = useMemo(() => {
     const completed = runs.filter((r) => r.state === 'completed');
-    const failed = runs.filter((r) => r.state === 'failed');
+    const failed = runs.filter((r) => r.state === 'failed' || r.state === 'interrupted');
     const activeRuns = runs.filter((r) => isActiveRunState(r.state));
     const decisive = completed.length + failed.length;
     const deliveryRate = decisive > 0 ? Math.round((completed.length / decisive) * 100) : null;
@@ -281,7 +281,7 @@ export const TeamDashboardPage: React.FC = () => {
     if (!res.ok) {
       setFeedback({ type: 'danger', text: res.error });
     } else {
-      setFeedback({ type: 'success', text: 'Re-queued task on Local PC runner.' });
+      setFeedback({ type: 'success', text: 'Task queued again.' });
       openRunInWorkCenter(res.run.id);
     }
   };
@@ -295,14 +295,13 @@ export const TeamDashboardPage: React.FC = () => {
 
   return (
     <div className="page-content">
-      {allLocalOffline && (
+      {allOffline && (
         <div className="banner banner-danger" role="alert">
           <div className="row">
             <WifiOff size={18} aria-hidden="true" />
             <div>
-              <strong>Your Local PC workstation is offline.</strong> Teammates pinned to Local PC
-              cannot start new tasks until you reconnect—and will never silently switch to another
-              runtime type.
+              <strong>No runtimes are online.</strong>{' '}
+              Teammates cannot start new tasks until their runtime is online.
             </div>
           </div>
           <button
@@ -310,7 +309,7 @@ export const TeamDashboardPage: React.FC = () => {
             className="btn btn-sm"
             onClick={() => navigate('environments')}
           >
-            Check Workstation
+            Check runtimes
           </button>
         </div>
       )}
@@ -380,9 +379,8 @@ export const TeamDashboardPage: React.FC = () => {
               <div style={{ minWidth: 0 }}>
                 <div className="row" style={{ gap: 8 }}>
                   <strong style={{ fontSize: 15 }}>You · Team Lead</strong>
-                  {primaryLocal && (
-                    <ConnectivityBadge connectivity={primaryLocal.connectivity} />
-                  )}
+                  {runners.length === 1 && <ConnectivityBadge connectivity={runners[0].connectivity} />}
+                  {runners.length > 1 && <span>{runners.filter(r => r.connectivity === 'online').length}/{runners.length} online</span>}
                 </div>
                 <div className="muted" style={{ marginTop: 2 }}>
                   Engineering Manager · {activeAgents.length} active agent
@@ -469,9 +467,9 @@ export const TeamDashboardPage: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <span className="org-focus-label">Workstation</span>
+                              <span className="org-focus-label">{isHostedBackend ? 'Runtime' : 'Workstation'}</span>
                               <span className="org-focus-text">
-                                {runtime?.name ?? RUNTIME_TYPE_LABELS[agent.runtimeType]}
+                                {runtime?.name ?? runtimeTypeLabels[agent.runtimeType]}
                               </span>
                             </>
                           )}
@@ -514,7 +512,7 @@ export const TeamDashboardPage: React.FC = () => {
             <div>
               <h2 className="card-title">Team Performance Metrics</h2>
               <p className="card-subtitle">
-                High-level roll-up computed from persisted Local PC runs, quality reviews, and live workload.
+                Based on team runs, quality reviews, and live workload.
               </p>
             </div>
           </div>
@@ -545,7 +543,7 @@ export const TeamDashboardPage: React.FC = () => {
               </div>
             )}
             <div className="muted">
-              {teamMetrics.completedCount} completed · {teamMetrics.failedCount} failed
+              {teamMetrics.completedCount} completed · {teamMetrics.failedCount} failed or interrupted
             </div>
           </div>
 

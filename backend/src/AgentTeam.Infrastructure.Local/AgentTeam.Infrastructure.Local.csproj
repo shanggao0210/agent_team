@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <InternalsVisibleTo Include="AgentTeam.Tests" />
     <ProjectReference Include="..\AgentTeam.Core\AgentTeam.Core.csproj" />
   </ItemGroup>
 

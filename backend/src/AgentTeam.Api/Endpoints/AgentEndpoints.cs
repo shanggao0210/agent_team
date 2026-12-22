@@ -9,6 +9,11 @@ public static class AgentEndpoints
     public static RouteGroupBuilder MapAgentEndpoints(this RouteGroupBuilder api)
     {
         var group = api.MapGroup("/agents");
+        group.AddEndpointFilter(async (context, next) =>
+        {
+            try { return await next(context); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        });
 
         group.MapGet("/", async (IDataStore store, CancellationToken ct) =>
             Results.Ok(await store.GetAgentsAsync(ct)));

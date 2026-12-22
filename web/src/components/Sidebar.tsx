@@ -30,6 +30,7 @@ export const Sidebar: React.FC = () => {
     setAppMode,
     backendConnected,
     providerStatus,
+    isHostedBackend,
     providerMismatch,
     theme,
     toggleTheme,
@@ -59,7 +60,8 @@ export const Sidebar: React.FC = () => {
 
   const activeAgents = agents.filter((a) => a.lifecycle === 'active');
   const runningCount = runs.filter((r) => isActiveRunState(r.state)).length;
-  const primaryLocal = runtimes.find((r) => r.type === 'local_pc' && r.isMvpSupported);
+  const runners = runtimes.filter(r => r.isMvpSupported);
+  const primaryLocal = runners[0];
 
   const navItems: Array<{
     id: NavScreen;
@@ -214,7 +216,7 @@ export const Sidebar: React.FC = () => {
                 ? 'Demo data · Browser cache'
                 : backendConnected
                 ? `${providerStatus?.database.includes('Azure') ? 'Azure PG' : 'SQLite'} · ${
-                    providerStatus?.runnerExecutionMode ?? 'Simulated'
+                    isHostedBackend ? 'Hosted API' : providerStatus?.runnerExecutionMode ?? 'Simulated'
                   }`
                 : 'Backend offline'}
             </div>
@@ -240,12 +242,17 @@ export const Sidebar: React.FC = () => {
           </span>
         </div>
 
-        {primaryLocal && (
-          <div className="runner-pill" aria-label="Local runner status">
+        {runners.length > 1 ? (
+          <div className="runner-pill" aria-label="Runtime status">
+            <strong>Runtimes</strong>
+            <span>{runners.filter(r => r.connectivity === 'online').length}/{runners.length} online</span>
+          </div>
+        ) : primaryLocal && (
+          <div className="runner-pill" aria-label="Runtime status">
             <div>
               <div style={{ fontWeight: 700 }}>{primaryLocal.name}</div>
               <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
-                {primaryLocal.engine}
+                {primaryLocal.type === 'hosted_simulator' ? primaryLocal.availabilityLabel : primaryLocal.engine}
               </div>
             </div>
             <ConnectivityBadge connectivity={primaryLocal.connectivity} />

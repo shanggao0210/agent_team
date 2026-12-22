@@ -22,6 +22,7 @@ import {
   INITIAL_RUNTIMES,
   INITIAL_SCHEDULES,
   INITIAL_TASKS,
+  RUNTIME_TYPE_LABELS,
   getInitials,
 } from '../data/seed';
 import type {
@@ -96,6 +97,8 @@ export interface UpdateAgentInput {
 }
 
 export interface CreateTaskInput {
+  workspace?: string;
+  repositories?: string[];
   objective: string;
   inputs: string;
   agentId: string;
@@ -105,6 +108,8 @@ export interface CreateTaskInput {
 }
 
 export interface CreateScheduleInput {
+  workspace?: string;
+  repositories?: string[];
   name: string;
   objective: string;
   inputs: string;
@@ -181,6 +186,10 @@ interface AppContextValue {
   connectionError: string | null;
   providerMismatch: string | null;
   providerStatus: ProviderStatusDto | null;
+  isHostedBackend: boolean;
+  runnerApi: Pick<ReturnType<typeof createApiClient>, 'inviteDevice' | 'manageDevice' | 'reviewRepository' | 'decideApproval' | 'baseUrl'>;
+  refreshFromBackend: () => Promise<void>;
+  runtimeTypeLabels: Record<RuntimeType, string>;
   retryConnection: () => void;
   getArtifactDownloadUrl: (runId: string, artifactId: string) => string;
   theme: 'light' | 'dark';
@@ -355,6 +364,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [providerMismatch, setProviderMismatch] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusDto | null>(null);
+  const isHostedBackend =
+    appMode === 'remote' && (providerStatus ? providerStatus.runnerExecutionMode === 'HostedSimulation' : hosted);
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
 
   const timersRef = useRef<Map<string, number[]>>(new Map());
@@ -1269,8 +1280,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       availabilityLabel: 'MVP Supported',
       connectivity: 'online',
       endpoint:
-        input.connectionMode === 'outbound_pairing'
-          ? 'Outbound pairing (WebSocket / SSE)'
+        input.connectionMode === 'direct'
+          ? 'Direct (API machine)'
           : input.localBffUrl?.trim() || 'http://127.0.0.1:4173',
       connectionMode: input.connectionMode,
       launcherCommand: input.launcherCommand.trim() || 'agency copilot',
@@ -1383,6 +1394,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         connectionError,
         providerMismatch,
         providerStatus,
+        isHostedBackend,
+        runnerApi: activeClient,
+        refreshFromBackend,
+        runtimeTypeLabels: RUNTIME_TYPE_LABELS,
         retryConnection,
         getArtifactDownloadUrl,
         theme,

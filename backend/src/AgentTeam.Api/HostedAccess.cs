@@ -1,5 +1,7 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
+using AgentTeam.Api.Endpoints;
+using Microsoft.AspNetCore.Authentication;
 
 namespace AgentTeam.Api;
 
@@ -24,7 +26,9 @@ public static class HostedAccess
 
         services.AddCors(options => options.AddDefaultPolicy(policy =>
             policy.WithOrigins(origin.GetLeftPart(UriPartial.Authority)).AllowAnyHeader().AllowAnyMethod()));
-        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddScheme<AuthenticationSchemeOptions, RunnerAuthentication>("Runner", null)
+            .AddJwtBearer(options =>
         {
             options.Authority = $"https://login.microsoftonline.com/{tenant}/v2.0";
             options.Audience = audience;
@@ -32,6 +36,8 @@ public static class HostedAccess
         });
         services.AddAuthorization(options =>
         {
+            options.AddPolicy("DeviceOnly", policy =>
+                policy.AddAuthenticationSchemes("Runner").RequireAuthenticatedUser());
             options.FallbackPolicy = new AuthorizationPolicyBuilder()
                 .RequireAuthenticatedUser()
                 .RequireClaim("tid", tenant)

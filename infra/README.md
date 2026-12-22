@@ -66,7 +66,9 @@ If initialization fails or times out, the wrapper stops before releasing the new
 
 Open the printed web URL. Static assets are public; MSAL requires Entra sign-in before rendering the workspace. The API validates the tenant, audience, SPA client, signed-in owner and delegated scope on **every** endpoint, including downloads and SSE. No tokens are placed in URLs. A different tenant user cannot access the workspace.
 
-To smoke-test, select **Execution Environments → Add hosted simulator**, onboard an agent, run a task and download the simulated report. Refresh to verify persistence. The simulator does not probe the container for Agency or execute CLI commands. Real workstation pairing is not implemented.
+To smoke-test, select **Execution Environments → Add hosted simulator** and onboard an agent. Check that the wizard shows the hosted simulator and that **Task Context** starts empty in both **Assign Task** and **Brief**. Enter sample data instead of a PC path, run the task and download the simulated report. Refresh to verify the run persists and appears in team metrics. The simulator does not probe the container for Agency or execute CLI commands.
+
+For real execution, [publish and pair a Windows PC or Dev Box](../backend/README.md#pair-a-windows-pc-or-dev-box) separately. Keep the hosted API on `HostedSimulation` and one replica. The gateway uses the existing HTTPS ingress, PostgreSQL JSON records and Blob Storage; deployment does not enroll machines. Only the authenticated owner can approve invitations and decide [development actions](../backend/README.md#development-permissions-and-action-profiles). Device credentials only authorize that runner's heartbeat, progress and approval request/poll routes. Legacy hosted simulator bindings are migrated at startup without reassigning agents to real devices.
 
 ### Network and access
 

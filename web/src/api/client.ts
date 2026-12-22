@@ -1,10 +1,14 @@
 import { EventSource as AuthorizedEventSource } from 'eventsource';
 import { apiFetch, hosted } from './hostedAccess';
 import type {
+  ActionRequest,
   AgentDefinition,
   AgentLifecycle,
   AuditEvent,
   CoachingNote,
+  DeviceAction,
+  PairInvitation,
+  PairRequest,
   RunRecord,
   RunnerHostMetadata,
   RuntimeConnectivity,
@@ -110,6 +114,20 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
 
   return {
     baseUrl: apiBase,
+    decideApproval: (request: ActionRequest, approve: boolean) =>
+      requestJson<void>(`/runs/${encodeURIComponent(request.attempt.runId)}/approval`, {
+        method: 'POST', body: JSON.stringify({ request, approve }),
+      }),
+    inviteDevice: (input: PairRequest) =>
+      requestJson<PairInvitation>('/runners/invitations', { method: 'POST', body: JSON.stringify(input) }),
+    manageDevice: (id: string, action: DeviceAction, fingerprint?: string) =>
+      requestJson<RuntimeInstance>(`/runners/${encodeURIComponent(id)}/manage`, {
+        method: 'POST', body: JSON.stringify({ action, fingerprint }),
+      }),
+    reviewRepository: (id: string, alias: string, identity: string, trust: boolean) =>
+      requestJson<void>(`/runners/${encodeURIComponent(id)}/repositories`, {
+        method: 'POST', body: JSON.stringify({ alias, identity, trust }),
+      }),
     getProviders: () => requestJson<ProviderStatusDto>('/providers'),
     getState: () => requestJson<WorkspaceSnapshotDto>('/state'),
     resetWorkspace: (seedDemo = false) =>

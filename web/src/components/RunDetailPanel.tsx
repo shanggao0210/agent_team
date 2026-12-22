@@ -13,7 +13,6 @@ import {
   Star,
   Terminal,
 } from 'lucide-react';
-import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { apiFetch, hosted } from '../api/hostedAccess';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
@@ -72,6 +71,8 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     tasks,
     agents,
     runtimes,
+    isHostedBackend,
+    runtimeTypeLabels,
     retryRun,
     rateRun,
     appMode,
@@ -132,6 +133,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     : null;
 
   const handleRetry = async () => {
+    if (run.state === 'interrupted' && !window.confirm('The previous attempt may have executed. Check the device before starting another run. Continue?')) return;
     const res = await retryRun(run.id);
     if (!res.ok) {
       onFeedback?.({ type: 'danger', text: res.error });
@@ -175,9 +177,10 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
               </h3>
               {task?.inputs && (
                 <p className="card-subtitle">
-                  <strong>Inputs / Path:</strong> {task.inputs}
+                  <strong>{isHostedBackend ? 'Task Context:' : 'Inputs / Path:'}</strong> {task.inputs}
                 </p>
               )}
+              {task?.workspace && <p className="card-subtitle" style={{ overflowWrap: 'anywhere' }}>Workspace: {workspaceLabel(task)}</p>}
             </div>
           </div>
 
@@ -186,7 +189,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             className="btn btn-primary btn-sm"
             onClick={handleRetry}
           >
-            <RefreshCw size={13} aria-hidden="true" /> Re-run Safely
+            <RefreshCw size={13} aria-hidden="true" /> Re-run
           </button>
         </div>
 
@@ -203,7 +206,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
           <div className="stat-card">
             <div className="stat-label">Pinned Runtime</div>
             <div style={{ fontWeight: 600, marginTop: 4, fontSize: 13 }}>
-              {runtime?.name ?? RUNTIME_TYPE_LABELS[run.runtimeType]}
+              {runtime?.name ?? runtimeTypeLabels[run.runtimeType]}
             </div>
           </div>
 
@@ -586,3 +589,4 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     </div>
   );
 };
+import { workspaceLabel } from '../utils/workspace';

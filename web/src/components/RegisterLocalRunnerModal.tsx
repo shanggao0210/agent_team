@@ -1,10 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Copy,
   Cpu,
   FolderOpen,
   Plus,
@@ -124,11 +122,6 @@ interface RegisterLocalRunnerModalProps {
   onRegistered?: (runnerName: string) => void;
 }
 
-function generatePairingToken(): string {
-  const rand = Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-  return `at_enroll_${rand}`;
-}
-
 export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> = ({
   onClose,
   onRegistered,
@@ -137,7 +130,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
   const [step, setStep] = useState<RunnerWizardStep>(1);
   const [name, setName] = useState('');
-  const [connectionMode, setConnectionMode] = useState<RunnerConnectionMode>('outbound_pairing');
+  const [connectionMode, setConnectionMode] = useState<RunnerConnectionMode>('direct');
   const [localBffUrl, setLocalBffUrl] = useState('http://127.0.0.1:4173');
   const [launcherCommand, setLauncherCommand] = useState('agency copilot');
   const [executionProtocol, setExecutionProtocol] = useState<RunnerExecutionProtocol>('jsonl');
@@ -153,9 +146,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const [runTimeoutMinutes, setRunTimeoutMinutes] = useState(30);
   const [labelsInput, setLabelsInput] = useState('windows, local-pc');
 
-  const [pairingToken] = useState<string>(generatePairingToken);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<PreflightCheckResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -187,33 +178,6 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     scopeOption === 'full_pc'
       ? 'Anywhere on local PC (--allow-all-paths, tool-allowlisted)'
       : `Restricted to ${trimmedWorkDir || 'working directory'} (-C)`;
-
-  const enrollmentCommand = useMemo(() => {
-    const serverOrigin =
-      typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : 'https://agent-team.local';
-    const args = [
-      'agent-team-runner enroll',
-      `--server "${serverOrigin}"`,
-      `--token "${pairingToken}"`,
-      `--name "${trimmedName || 'Local PC Runner'}"`,
-      `--engine-cmd "${trimmedLauncher || 'agency copilot'}"`,
-      `--protocol ${executionProtocol}`,
-      `--cwd "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`,
-      `--max-concurrency ${maxConcurrentRuns}`,
-      `--timeout ${runTimeoutMinutes}m`,
-    ];
-    return args.join(' ');
-  }, [
-    pairingToken,
-    trimmedName,
-    trimmedLauncher,
-    executionProtocol,
-    trimmedWorkDir,
-    maxConcurrentRuns,
-    runTimeoutMinutes,
-  ]);
 
   const perRunInvocationPreview = useMemo(() => {
     const base = trimmedLauncher || 'agency copilot';
@@ -305,16 +269,6 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     setStep(2);
   };
 
-  const handleCopyEnrollment = async () => {
-    try {
-      await navigator.clipboard.writeText(enrollmentCommand);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 2000);
-    } catch {
-      setCopiedCmd(false);
-    }
-  };
-
   const handleRunPreflight = async () => {
     setChecking(true);
     try {
@@ -388,8 +342,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
               Register Local PC Runner
             </h2>
             <p className="card-subtitle">
-              Guided 3-step flow: <strong>Configure → Pair &amp; Verify → Register</strong>. Connects
-              your PC’s <strong>agency copilot</strong> CLI without exposing local tokens.
+              Guided 3-step flow: <strong>Configure → Verify → Register</strong>. Local mode runs on
+              the API machine. For outbound PC or Dev Box pairing, use the hosted application.
             </p>
           </div>
           <button
@@ -405,7 +359,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
         <div className="stepper stepper-3" role="list" aria-label="Runner registration steps">
           {[
             { num: 1, label: '1. Configure' },
-            { num: 2, label: '2. Pair & Verify' },
+            { num: 2, label: '2. Verify' },
             { num: 3, label: '3. Register' },
           ].map((s) => (
             <div
@@ -484,7 +438,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                           setNotice(null);
                         }}
                       >
-                        <option value="outbound_pairing">Outbound Pairing (Default)</option>
+                        <option value="direct">Direct (API machine)</option>
                         <option value="local_bff">Local BFF (127.0.0.1)</option>
                       </select>
                     </div>
@@ -785,7 +739,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     disabled={!trimmedName}
                     onClick={handleContinueToVerify}
                   >
-                    Continue to Pair &amp; Verify
+                    Continue to Verify
                   </button>
                 </div>
               </div>
@@ -793,38 +747,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
             {step === 2 && (
               <div className="form-grid">
-                {connectionMode === 'outbound_pairing' ? (
-                  <div className="desk-bubble" style={{ gap: 10 }}>
-                    <div className="row-between">
-                      <span className="row" style={{ gap: 6, fontWeight: 700, fontSize: 13 }}>
-                        <Terminal size={14} aria-hidden="true" />
-                        1. Pair the local runner daemon in PowerShell
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={handleCopyEnrollment}
-                      >
-                        {copiedCmd ? (
-                          <>
-                            <Check size={13} aria-hidden="true" /> Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={13} aria-hidden="true" /> Copy Command
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <pre className="terminal-box" style={{ margin: 0, fontSize: 12 }}>
-                      {enrollmentCommand}
-                    </pre>
-                    <span className="muted">
-                      Outbound-only daemon enrollment: no inbound firewall ports required, and
-                      Copilot CLI auth stays strictly on your local PC.
-                    </span>
-                  </div>
-                ) : (
+                {connectionMode === 'local_bff' && (
                   <div className="banner banner-info">
                     <div>
                       <strong>Local BFF Handshake Target:</strong>{' '}
@@ -847,8 +770,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   <div>
                     <strong>Pre-Flight &amp; Auto-Detection Check</strong>
                     <div className="muted" style={{ color: 'inherit', marginTop: 2 }}>
-                      Verifies daemon heartbeat, resolves <code>{trimmedLauncher}</code>, checks
-                      local Copilot auth, and validates <code>{trimmedWorkDir}</code>.
+                      Checks <code>{trimmedLauncher}</code>, local Copilot configuration
+                      and <code>{trimmedWorkDir}</code> on the API machine.
                     </div>
                   </div>
                   <button
@@ -890,7 +813,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     className="btn btn-primary"
                     disabled={!checkResult?.ok}
                     title={
-                      !checkResult?.ok ? 'Run and pass the handshake verification first' : undefined
+                      !checkResult?.ok ? 'Run and pass verification first' : undefined
                     }
                     onClick={() => setStep(3)}
                   >
@@ -971,7 +894,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   <ConnectivityBadge connectivity="online" />
                 ) : (
                   <span className="badge badge-neutral">
-                    <Wifi size={11} aria-hidden="true" /> Pending pairing
+                    <Wifi size={11} aria-hidden="true" /> Pending verification
                   </span>
                 )}
               </div>
@@ -980,7 +903,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 <div className="runner-spec-cell">
                   <span className="roster-config-key">Connection</span>
                   <div className="roster-config-val">
-                    {connectionMode === 'outbound_pairing' ? 'Outbound Pairing' : trimmedBffUrl}
+                    {connectionMode === 'direct' ? 'Direct (API machine)' : trimmedBffUrl}
                   </div>
                 </div>
 

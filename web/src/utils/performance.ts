@@ -54,7 +54,7 @@ export function computeAgentPerformance(
     .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
 
   const completed = agentRuns.filter((r) => r.state === 'completed');
-  const failed = agentRuns.filter((r) => r.state === 'failed');
+  const failed = agentRuns.filter((r) => r.state === 'failed' || r.state === 'interrupted');
   const cancelled = agentRuns.filter((r) => r.state === 'cancelled');
   const active = agentRuns.filter(
     (r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting' || r.state === 'cancelling'

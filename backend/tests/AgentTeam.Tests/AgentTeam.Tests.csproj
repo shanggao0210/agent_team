@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\AgentTeam.Runner\AgentTeam.Runner.csproj" />
     <ProjectReference Include="..\..\src\AgentTeam.Core\AgentTeam.Core.csproj" />
     <ProjectReference Include="..\..\src\AgentTeam.Infrastructure.Local\AgentTeam.Infrastructure.Local.csproj" />
     <ProjectReference Include="..\..\src\AgentTeam.Infrastructure.Azure\AgentTeam.Infrastructure.Azure.csproj" />

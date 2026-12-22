@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { RegisterLocalRunnerModal } from '../components/RegisterLocalRunnerModal';
+import { PairedRunners } from '../components/PairedRunners';
 import { ConnectivityBadge } from '../components/StatusBadge';
 import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
@@ -20,8 +21,7 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
   const {
     agents,
     runtimes,
-    appMode,
-    providerStatus,
+    isHostedBackend,
     registerLocalRunner,
     setRuntimeConnectivity,
     checkRuntimeHealth,
@@ -79,17 +79,17 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
     }
   };
 
-  if (appMode === 'remote' && providerStatus?.runnerExecutionMode === 'HostedSimulation') {
+  if (isHostedBackend) {
     return (
       <div className="page-content">
+        <PairedRunners />
         <section className="card">
           <h2 className="card-title">Hosted simulation</h2>
           <p>
-            Runs and artifacts are stored in Azure. No PC, Copilot CLI or local tools are connected.
-            For real Copilot runs, start Agent Team in Local mode on your PC.
+            The simulator stores sample runs and artifacts in Azure. It never uses Copilot or a paired workspace.
           </p>
           {notice && <p role="alert">{notice.text}</p>}
-          {mvpRuntimes.length ? (
+          {mvpRuntimes.some((r) => r.type === 'hosted_simulator') ? (
             <p role="status">Hosted simulator registered. You can onboard agents in Agent Roster.</p>
           ) : (
             <button type="button" className="btn btn-primary" disabled={registering} onClick={() => void addSimulator()}>

@@ -3,7 +3,7 @@ namespace AgentTeam.Core.Models;
 public sealed record RegisterLocalRunnerRequest
 {
     public required string Name { get; init; }
-    public string ConnectionMode { get; init; } = "outbound_pairing";
+    public string ConnectionMode { get; init; } = "direct";
     public string? LocalBffUrl { get; init; }
     public string LauncherCommand { get; init; } = "agency copilot";
     public string ExecutionProtocol { get; init; } = "jsonl";

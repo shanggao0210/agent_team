@@ -13,7 +13,9 @@ public sealed record RuntimeInstance
 {
     public required string Id { get; init; }
     public required string Name { get; init; }
-    public required string Type { get; init; } // local_pc | devbox | agenthive | scout
+    public required string Type { get; init; } // local_pc | devbox | hosted_simulator | agenthive | scout
+    public RunnerDevice? Device { get; init; }
+    public string? Revision { get; init; }
     public required string Engine { get; init; }
     public required bool IsMvpSupported { get; init; }
     public required string AvailabilityLabel { get; init; }

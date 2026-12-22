@@ -22,6 +22,7 @@ public interface IDataStore
     Task<RuntimeInstance?> GetRuntimeAsync(string id, CancellationToken ct = default);
     Task UpsertRuntimeAsync(RuntimeInstance runtime, CancellationToken ct = default);
     Task DeleteRuntimeAsync(string id, CancellationToken ct = default);
+    Task<bool> TryUpdateDeviceAsync(RuntimeInstance device, string expectedRevision, CancellationToken ct);
 
     // Tasks
     Task<List<TaskRecord>> GetTasksAsync(CancellationToken ct = default);
@@ -32,6 +33,10 @@ public interface IDataStore
     Task<List<RunRecord>> GetRunsAsync(CancellationToken ct = default);
     Task<RunRecord?> GetRunAsync(string id, CancellationToken ct = default);
     Task UpsertRunAsync(RunRecord run, CancellationToken ct = default);
+    Task<List<RunRecord>> GetOpenDispatchesAsync(CancellationToken ct);
+    Task<bool> TryQueueAsync(TaskRecord task, RunRecord run, AgentDefinition agent,
+        ScheduleRecord? previous, ScheduleRecord? advanced, CancellationToken ct);
+    Task<bool> TryUpdateDispatchAsync(RunRecord run, string expectedRevision, CancellationToken ct);
 
     // Schedules
     Task<List<ScheduleRecord>> GetSchedulesAsync(CancellationToken ct = default);

@@ -10,9 +10,16 @@ import type {
   ToolOption,
 } from '../types/domain';
 
+export const LOCAL_TASK_PATH = 'D:\\Workspace\\Code\\agent_team';
+export const HOSTED_TASK_EXAMPLE = {
+  objective: 'e.g., Summarize the sample results in a report',
+  context: 'e.g., 3 items completed, 1 blocked',
+};
+
 export const RUNTIME_TYPE_LABELS: Record<RuntimeType, string> = {
+  hosted_simulator: 'Hosted simulator',
   local_pc: 'Local PC',
-  devbox: 'DevBox',
+  devbox: 'Dev Box',
   agenthive: 'AgentHive',
   scout: 'Microsoft Scout',
 };
@@ -86,26 +93,74 @@ export const AVAILABLE_TOOLS: ToolOption[] = [
   },
 ];
 
+const pairedLabels: Record<string, string> = {
+  build_project: 'Build project', run_tests: 'Run tests', run_lint: 'Run lint',
+  git_commit: 'Commit edits', git_push: 'Publish branch', create_pr: 'Open pull request',
+  deploy: 'Request GitHub deployment',
+};
+
 export function getToolLabel(toolId: string): string {
-  return AVAILABLE_TOOLS.find((t) => t.id === toolId)?.name ?? toolId;
+  if (toolId.startsWith('script:')) return `Script: ${toolId.slice(7)}`;
+  return AVAILABLE_TOOLS.find((t) => t.id === toolId)?.name ?? pairedLabels[toolId] ?? toolId;
+}
+
+export function toolOptions(runtime?: RuntimeInstance): ToolOption[] {
+  if (!runtime?.device) return AVAILABLE_TOOLS;
+  const profile = runtime.device.profile;
+  if (!profile?.allowRead) return [];
+  const ids = ['fs_read', ...(profile.allowWrite ? ['fs_write'] : []), ...(profile.actions ?? [])];
+  return ids.map((id) => ({
+    id, name: getToolLabel(id), supportedInMvp: true,
+    category: id.startsWith('fs_') ? 'filesystem' : id.startsWith('git_') ? 'git' : 'shell',
+    description: id === 'fs_read' ? 'Read and search the selected workspace.'
+      : id === 'fs_write' ? 'Create and edit text files in the workspace without prompting.'
+      : id === 'git_read' ? 'Inspect local Git status and change statistics.'
+      : ['build_project', 'run_tests', 'run_lint'].includes(id) ? 'Automatically run project code in the checkout with the runner user’s Windows permissions.'
+      : id.startsWith('script:') ? 'Run a fixed native command in the live checkout after one-time owner approval.'
+      : 'Requires one-time owner approval in Work Center.',
+  }));
+}
+
+const prerequisites: Record<string, string> = {
+  git_commit: 'fs_write', git_push: 'git_commit', create_pr: 'git_push',
+};
+
+export function missingPrerequisite(id: string, grants: string[]) {
+  return id !== 'fs_read' && !grants.includes(prerequisites[id] ?? 'fs_read');
+}
+
+export function toggleTool(grants: string[], id: string, paired: boolean) {
+  if (!grants.includes(id)) return [...grants, id];
+  const remaining = grants.filter(t => t !== id);
+  if (!paired) return remaining;
+  return remaining.filter(t => {
+    while (t !== 'fs_read') {
+      t = prerequisites[t] ?? 'fs_read';
+      if (!remaining.includes(t)) return false;
+    }
+    return true;
+  });
 }
 
 export const AGENT_TEMPLATES = [
   {
     id: 'tpl-repo-analyst',
     label: 'Repository Analyst',
+    simulationPrompt: 'Simulate a repository review using sample code and commit history. Summarize the architecture and recent changes.',
     prompt:
       'Create a Repository Analyst agent that inspects local repositories, summarizes architecture and recent changes, and exports markdown reports.',
   },
   {
     id: 'tpl-ado-manager',
     label: 'ADO Manager',
+    simulationPrompt: 'Simulate an Azure DevOps sprint review using sample work items. Flag blockers and summarize progress.',
     prompt:
       'Create an ADO Manager agent that reviews Azure DevOps sprint work items, flags blocked tasks, and prepares daily status updates.',
   },
   {
     id: 'tpl-ops-triage',
     label: 'Ops & Log Investigator',
+    simulationPrompt: 'Simulate an incident investigation using sample logs. Summarize the timeline and suggest next steps.',
     prompt:
       'Create an Ops Investigator agent that scans local log files and command outputs to identify root causes and remediation steps.',
   },

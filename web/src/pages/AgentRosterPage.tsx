@@ -26,8 +26,9 @@ import {
   LifecycleBadge,
 } from '../components/StatusBadge';
 import {
-  AVAILABLE_TOOLS,
-  RUNTIME_TYPE_LABELS,
+  toolOptions,
+  missingPrerequisite,
+  toggleTool,
   getToolLabel,
 } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
@@ -40,6 +41,7 @@ export const AgentRosterPage: React.FC = () => {
   const {
     agents,
     runtimes,
+    runtimeTypeLabels,
     runs,
     updateAgent,
     rollbackAgentVersion,
@@ -49,8 +51,6 @@ export const AgentRosterPage: React.FC = () => {
     openRunInWorkCenter,
     openOnboardWizard,
   } = useAppStore();
-
-  const localRunners = runtimes.filter((r) => r.type === 'local_pc' && r.isMvpSupported);
 
   // Filters & sorting
   const [search, setSearch] = useState('');
@@ -74,6 +74,9 @@ export const AgentRosterPage: React.FC = () => {
   const [editInstructions, setEditInstructions] = useState('');
   const [editTools, setEditTools] = useState<string[]>([]);
   const [editRuntimeId, setEditRuntimeId] = useState('');
+  const compatibleRunners = runtimes.filter(r => r.type === editingAgent?.runtimeType && r.isMvpSupported);
+  const editingRuntime = compatibleRunners.find(r => r.id === editRuntimeId);
+  const editOptions = toolOptions(editingRuntime);
   const [editSummary, setEditSummary] = useState('');
   const [historyAgentId, setHistoryAgentId] = useState<string | null>(null);
 
@@ -129,17 +132,18 @@ export const AgentRosterPage: React.FC = () => {
     setEditSummary('');
   };
 
-  const saveEdit = (e: React.FormEvent) => {
+  const saveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingAgent || !editName.trim()) return;
-    updateAgent(editingAgent.id, {
-      name: editName,
-      role: editRole,
-      instructions: editInstructions,
-      allowedTools: editTools,
-      defaultRuntimeId: editRuntimeId,
-      summary: editSummary,
-    });
+    try {
+      await updateAgent(editingAgent.id, {
+        name: editName, role: editRole, instructions: editInstructions,
+        allowedTools: editTools, defaultRuntimeId: editRuntimeId, summary: editSummary,
+      });
+    } catch (error) {
+      setFeedback({ type: 'danger', text: error instanceof Error ? error.message : 'Could not update agent.' });
+      return;
+    }
     setFeedback({
       type: 'success',
       text: `Saved ${editName} configuration as v${editingAgent.currentVersion + 1}.`,
@@ -444,7 +448,7 @@ export const AgentRosterPage: React.FC = () => {
                               className={`streak-dot-btn streak-dot ${
                                 o.state === 'completed'
                                   ? 'completed'
-                                  : o.state === 'failed'
+                                  : o.state === 'failed' || o.state === 'interrupted'
                                   ? 'failed'
                                   : o.state === 'running' || o.state === 'queued'
                                   ? 'running'
@@ -474,12 +478,12 @@ export const AgentRosterPage: React.FC = () => {
                         <span className="roster-config-key">Pinned Runtime</span>
                         <div className="roster-config-val">
                           {runtime?.name ??
-                            `${RUNTIME_TYPE_LABELS[agent.runtimeType]} (${agent.defaultRuntimeId})`}
+                            `${runtimeTypeLabels[agent.runtimeType]} (${agent.defaultRuntimeId})`}
                         </div>
                       </div>
                       <div>
                         <span className="roster-config-key">
-                          Allowed Skills ({agent.allowedTools.length})
+                          {agent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Allowed Skills'} ({agent.allowedTools.length})
                         </span>
                         <div className="chip-list" style={{ marginTop: 4 }}>
                           {agent.allowedTools.length > 0 ? (
@@ -489,7 +493,7 @@ export const AgentRosterPage: React.FC = () => {
                               </span>
                             ))
                           ) : (
-                            <span className="muted">Prompt-only (no local tools)</span>
+                            <span className="muted">Prompt-only</span>
                           )}
                         </div>
                       </div>
@@ -659,15 +663,19 @@ export const AgentRosterPage: React.FC = () => {
               </div>
               <div className="field">
                 <label htmlFor="edit-runtime">
-                  Default Runtime Instance ({RUNTIME_TYPE_LABELS[editingAgent.runtimeType]})
+                  Default Runtime Instance ({runtimeTypeLabels[editingAgent.runtimeType]})
                 </label>
                 <select
                   id="edit-runtime"
                   className="select"
                   value={editRuntimeId}
-                  onChange={(e) => setEditRuntimeId(e.target.value)}
+                  onChange={(e) => {
+                    setEditRuntimeId(e.target.value);
+                    if (editingRuntime?.device || compatibleRunners.find(r => r.id === e.target.value)?.device) setEditTools([]);
+                  }}
                 >
-                  {localRunners.map((r) => (
+                  {!editingRuntime && <option value="">Choose a registered runtime</option>}
+                  {compatibleRunners.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name} ({r.connectivity})
                     </option>
@@ -675,14 +683,19 @@ export const AgentRosterPage: React.FC = () => {
                 </select>
               </div>
               <div className="field">
-                <label>Tool Allowlist</label>
+                <label>{editingAgent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Tool Allowlist'}</label>
+                {editingRuntime?.device?.profile?.allowRead && (
+                  <span className="field-hint">Read is required for other grants. Edits and native checks run automatically. Checks can execute project code as the Windows user. Scripts, Git writes and deployments require approval. Grant edit, commit, push and PR in order.</span>
+                )}
                 <div className="row">
-                  {AVAILABLE_TOOLS.map((tool) => {
+                  {!editOptions.length && <span>Prompt-only</span>}
+                  {editOptions.map((tool) => {
                     const checked = editTools.includes(tool.id);
                     return (
                       <label
                         key={tool.id}
                         className="tool-chip"
+                        title={tool.description}
                         style={{
                           display: 'inline-flex',
                           alignItems: 'center',
@@ -693,15 +706,10 @@ export const AgentRosterPage: React.FC = () => {
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={() =>
-                            setEditTools((prev) =>
-                              prev.includes(tool.id)
-                                ? prev.filter((id) => id !== tool.id)
-                                : [...prev, tool.id]
-                            )
-                          }
+                          disabled={!!editingRuntime?.device && missingPrerequisite(tool.id, editTools)}
+                          onChange={() => setEditTools(prev => toggleTool(prev, tool.id, !!editingRuntime?.device))}
                         />
-                        {tool.id}
+                        {editingRuntime?.device ? tool.name : tool.id}
                       </label>
                     );
                   })}
@@ -721,7 +729,7 @@ export const AgentRosterPage: React.FC = () => {
                 <button type="button" className="btn" onClick={() => setEditingAgent(null)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
+                <button type="submit" className="btn btn-primary" disabled={!editingRuntime}>
                   Save Version v{editingAgent.currentVersion + 1}
                 </button>
               </div>

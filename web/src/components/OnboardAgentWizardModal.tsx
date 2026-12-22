@@ -9,7 +9,9 @@ import {
 import {
   ACCENT_COLORS,
   AGENT_TEMPLATES,
-  AVAILABLE_TOOLS,
+  toolOptions,
+  missingPrerequisite,
+  toggleTool,
   AVATAR_STYLE_OPTIONS,
   generateAgentDraftFromPrompt,
   getInitials,
@@ -32,8 +34,9 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   onClose,
   onCreated,
 }) => {
-  const { runtimes, createAgent, testAgentConfig, navigate } = useAppStore();
-  const localRunners = runtimes.filter((r) => r.type === 'local_pc' && r.isMvpSupported);
+  const { runtimes, isHostedBackend, runtimeTypeLabels, createAgent, testAgentConfig, navigate } = useAppStore();
+  const runners = runtimes.filter((r) => r.isMvpSupported);
+  const defaultRunner = runners.find(r => r.type === 'hosted_simulator') ?? runners[0];
 
   const [step, setStep] = useState<WizardStep>(1);
   const [prompt, setPrompt] = useState('');
@@ -42,7 +45,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   const [draftTagline, setDraftTagline] = useState('');
   const [draftInstructions, setDraftInstructions] = useState('');
   const [draftTools, setDraftTools] = useState<string[]>([]);
-  const [draftRuntimeId, setDraftRuntimeId] = useState(localRunners[0]?.id ?? '');
+  const [draftRuntimeId, setDraftRuntimeId] = useState(defaultRunner?.id ?? '');
   const [draftAccent, setDraftAccent] = useState('#2563eb');
   const [draftStyle, setDraftStyle] = useState<AvatarStyle>('analyst');
   const [testResult, setTestResult] = useState<TestAgentResult | null>(null);
@@ -56,49 +59,62 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const selectedRunner = localRunners.find((r) => r.id === draftRuntimeId) ?? localRunners[0];
+  const selectedRunner = runners.find((r) => r.id === draftRuntimeId);
+  const isHostedSimulation = selectedRunner?.type === 'hosted_simulator' || (!selectedRunner && isHostedBackend);
+  const profile = selectedRunner?.device?.profile;
+  const tools = toolOptions(selectedRunner);
+  const runtimePicker = (
+    <select id="draft-runtime" className="select" value={draftRuntimeId} onChange={e => {
+      setDraftRuntimeId(e.target.value);
+      setTestResult(null);
+      setDraftTools([]);
+    }}>
+      {!selectedRunner && <option value="">Choose a runtime</option>}
+      {runners.map(r => (
+        <option key={r.id} value={r.id}>
+          {r.type !== 'hosted_simulator' && `${runtimeTypeLabels[r.type]} — `}{r.name} ({r.connectivity})
+        </option>
+      ))}
+    </select>
+  );
 
   const handleGenerateDraft = () => {
     const generated = generateAgentDraftFromPrompt(prompt);
     setDraftName(generated.name);
     setDraftRole(generated.role);
     setDraftTagline(generated.tagline);
-    setDraftInstructions(generated.instructions);
-    setDraftTools(generated.suggestedTools);
+    setDraftInstructions(isHostedBackend ? prompt.trim() : generated.instructions);
+    setDraftTools(profile ? [] : generated.suggestedTools);
     setDraftAccent(generated.accentColor);
     setDraftStyle(generated.avatarStyle);
-    setDraftRuntimeId(localRunners[0]?.id ?? '');
+    setDraftRuntimeId(selectedRunner?.id ?? defaultRunner?.id ?? '');
     setTestResult(null);
     setWizardNotice(null);
     setStep(2);
   };
 
   const toggleDraftTool = (toolId: string) => {
-    setDraftTools((prev) =>
-      prev.includes(toolId) ? prev.filter((id) => id !== toolId) : [...prev, toolId]
-    );
+    setDraftTools(prev => toggleTool(prev, toolId, !!profile));
     setTestResult(null);
   };
 
-  const handleSaveDraft = async () => {
-    if (!draftName.trim()) {
-      setWizardNotice('Agent name is required before saving.');
+  const save = async (lifecycle: 'draft' | 'active') => {
+    if (!draftName.trim() || !selectedRunner) {
+      setWizardNotice('An agent name and registered runtime are required.');
       return;
     }
-    const created = await createAgent({
-      name: draftName,
-      role: draftRole || 'Engineering Teammate',
-      tagline: draftTagline,
-      instructions: draftInstructions,
-      allowedTools: draftTools,
-      runtimeType: 'local_pc',
-      defaultRuntimeId: draftRuntimeId || localRunners[0]?.id || '',
-      accentColor: draftAccent,
-      avatarStyle: draftStyle,
-      lifecycle: 'draft',
-    });
-    onCreated?.(created.name, 'draft');
-    onClose();
+    try {
+      const created = await createAgent({
+        name: draftName, role: draftRole || 'Engineering Teammate', tagline: draftTagline,
+        instructions: draftInstructions, allowedTools: draftTools,
+        runtimeType: selectedRunner.type, defaultRuntimeId: selectedRunner.id,
+        accentColor: draftAccent, avatarStyle: draftStyle, lifecycle,
+      });
+      onCreated?.(created.name, lifecycle);
+      onClose();
+    } catch (e) {
+      setWizardNotice(e instanceof Error ? e.message : 'Could not save the agent.');
+    }
   };
 
   const handleRunTest = async () => {
@@ -106,23 +122,8 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     setTestResult(result);
   };
 
-  const handleActivate = async () => {
-    if (!draftName.trim()) return;
-    const created = await createAgent({
-      name: draftName,
-      role: draftRole || 'Engineering Teammate',
-      tagline: draftTagline,
-      instructions: draftInstructions,
-      allowedTools: draftTools,
-      runtimeType: 'local_pc',
-      defaultRuntimeId: draftRuntimeId || localRunners[0]?.id || '',
-      accentColor: draftAccent,
-      avatarStyle: draftStyle,
-      lifecycle: 'active',
-    });
-    onCreated?.(created.name, 'active');
-    onClose();
-  };
+  const handleSaveDraft = () => save('draft');
+  const handleActivate = () => save('active');
 
   return (
     <div
@@ -142,8 +143,8 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
               Onboard New Agent
             </h2>
             <p className="card-subtitle">
-              Guided 4-step flow: <strong>Describe → Review → Test → Activate</strong>. No tools are
-              silently granted.
+              Guided 4-step flow: <strong>Describe → Review → Test → Activate</strong>.{' '}
+              {isHostedSimulation ? 'Tool calls and results are simulated.' : 'No tools are silently granted.'}
             </p>
           </div>
           <button
@@ -191,6 +192,12 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
           <div>
             {step === 1 && (
               <div className="form-grid">
+                {isHostedBackend && runners.length > 1 && (
+                  <div className="field">
+                    <label htmlFor="draft-runtime">Default Runtime</label>
+                    {runtimePicker}
+                  </div>
+                )}
                 <div className="field">
                   <label htmlFor="agent-prompt">
                     Who do you want to add to your team?
@@ -198,7 +205,9 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <textarea
                     id="agent-prompt"
                     className="textarea"
-                    placeholder="e.g., Create an ADO Manager teammate who reviews sprint work items and flags blockers"
+                    placeholder={isHostedSimulation
+                      ? 'e.g., Simulate a sprint review using sample work items'
+                      : 'e.g., Create an ADO Manager teammate who reviews sprint work items and flags blockers'}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     autoFocus
@@ -215,7 +224,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                         key={tpl.id}
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setPrompt(tpl.prompt)}
+                        onClick={() => setPrompt(isHostedSimulation ? tpl.simulationPrompt : tpl.prompt)}
                       >
                         {tpl.label}
                       </button>
@@ -319,13 +328,14 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
 
                 <div className="field">
                   <label htmlFor="draft-runtime">
-                    Pinned Workstation Type &amp; Default Runner
+                    {isHostedSimulation ? 'Default Runtime' : 'Pinned Workstation Type & Default Runner'}
                   </label>
-                  {localRunners.length === 0 ? (
+                  {runners.length === 0 ? (
                     <div className="banner banner-warning">
                       <span>
-                        No Local PC runners registered yet. Register your PC runner in Execution
-                        Environments first so this agent can be tested and activated.
+                        {isHostedSimulation
+                          ? 'Add the hosted simulator or pair a runner in Execution Environments first.'
+                          : 'No Local PC runners registered yet. Register your PC runner in Execution Environments first so this agent can be tested and activated.'}
                       </span>
                       <button
                         type="button"
@@ -339,27 +349,23 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                       </button>
                     </div>
                   ) : (
-                    <select
-                      id="draft-runtime"
-                      className="select"
-                      value={draftRuntimeId}
-                      onChange={(e) => setDraftRuntimeId(e.target.value)}
-                    >
-                      {localRunners.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          Local PC — {r.name} ({r.connectivity})
-                        </option>
-                      ))}
-                    </select>
+                    runtimePicker
                   )}
                   <span className="field-hint">
-                    Pinned to Local PC (Copilot CLI wrapped by Agency, full local PC access)
-                    until manually changed.
+                    {profile
+                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.allowRead ? 'Select Filesystem Read to enable other grants.' : 'Prompt-only.'} ${profile.shareReports ? 'Reports are uploaded.' : 'Reports stay on the device.'}`
+                      : isHostedSimulation
+                      ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
+                      : 'Pinned to Local PC (Copilot CLI wrapped by Agency, full local PC access) until manually changed.'}
                   </span>
                 </div>
 
                 <div className="field">
-                  <label>Explicit Skill & Tool Allowlist ({draftTools.length} granted)</label>
+                  <label>
+                    {isHostedSimulation
+                      ? `Simulated Tools (${draftTools.length} selected)`
+                      : `Explicit Skill & Tool Allowlist (${draftTools.length} granted)`}
+                  </label>
                   <div
                     style={{
                       display: 'grid',
@@ -367,7 +373,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                       gap: 8,
                     }}
                   >
-                    {AVAILABLE_TOOLS.map((tool) => {
+                    {tools.map((tool) => {
                       const checked = draftTools.includes(tool.id);
                       return (
                         <label
@@ -390,18 +396,24 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                           <input
                             type="checkbox"
                             checked={checked}
+                            disabled={!!profile && missingPrerequisite(tool.id, draftTools)}
                             onChange={() => toggleDraftTool(tool.id)}
                           />
                           <span>
                             {tool.name}
-                            <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
-                              {tool.description}
-                            </div>
+                            {!isHostedSimulation && (
+                              <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
+                                {tool.description}
+                              </div>
+                            )}
                           </span>
                         </label>
                       );
                     })}
                   </div>
+                  {profile?.actions?.includes('git_commit') && (
+                    <p className="field-hint">Publishing grants build on one another: edit, commit, publish branch, then open a pull request.</p>
+                  )}
                 </div>
 
                 <div className="row-between">
@@ -415,7 +427,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={!draftName.trim()}
+                      disabled={!draftName.trim() || !selectedRunner}
                       onClick={() => setStep(3)}
                     >
                       Continue to Test
@@ -431,8 +443,10 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <div>
                     <strong>Safe Pre-Onboarding Check</strong>
                     <div className="muted" style={{ color: 'inherit', marginTop: 2 }}>
-                      Validates Local PC runner connectivity, runtime-type pinning, and explicit
-                      skills for <strong>{draftName}</strong> before activation.
+                      {isHostedSimulation
+                        ? 'Checks hosted simulator availability and simulated tools for '
+                        : 'Checks runner connectivity and permitted tools for '}
+                      <strong>{draftName}</strong> before activation.
                     </div>
                   </div>
                   <button type="button" className="btn btn-primary btn-sm" onClick={handleRunTest}>
@@ -487,7 +501,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <div>
                     <strong>{draftName} is ready to join your squad (v1)</strong>
                     <div style={{ marginTop: 4 }}>
-                      Pinned to <strong>Local PC</strong> · Skills:{' '}
+                      Pinned to <strong>{selectedRunner ? runtimeTypeLabels[selectedRunner.type] : 'Unavailable'} · {selectedRunner?.name}</strong> · {isHostedSimulation ? 'Simulated tools' : 'Skills'}:{' '}
                       <strong>{draftTools.map(getToolLabel).join(', ') || 'Prompt-only'}</strong>
                     </div>
                   </div>
@@ -563,7 +577,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                       </span>
                     ))
                   ) : (
-                    <span className="muted">No tools granted yet</span>
+                    <span className="muted">{isHostedSimulation ? 'No tools selected' : 'No tools granted yet'}</span>
                   )}
                 </div>
               </div>

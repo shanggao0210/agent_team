@@ -64,6 +64,7 @@ api.MapAgentEndpoints();
 api.MapTaskAndRunEndpoints();
 api.MapScheduleEndpoints();
 api.MapRuntimeEndpoints();
+if (hosted) api.MapRunnerEndpoints();
 
 app.Run();
 

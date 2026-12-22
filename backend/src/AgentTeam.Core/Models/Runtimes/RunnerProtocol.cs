@@ -1,0 +1,118 @@
+namespace AgentTeam.Core.Models;
+
+public sealed record PairRequest(string Name, string Type, int MaxConcurrentRuns = 1, int RunTimeoutMinutes = 30);
+public sealed record PairInvitation(string RuntimeId, string Code, DateTimeOffset ExpiresAt);
+public sealed record DeviceGrant(string RuntimeId, string Token, string Fingerprint);
+public sealed record RunnerDependency(string Name, string Status);
+public sealed record RunnerRepository(string Alias, string Provider, string[] Actions,
+    string? Identity = null, string? BaseBranch = null, bool HasOverride = false)
+{
+    public bool SameCheckout(RunnerRepository other) =>
+        Alias == other.Alias && Provider == other.Provider && Identity == other.Identity &&
+        BaseBranch == other.BaseBranch && HasOverride == other.HasOverride && Actions.SequenceEqual(other.Actions);
+}
+public sealed record RepositoryDecision(string Alias, string Identity, bool Trust);
+public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowRead, bool ShareReports,
+    string Platform, string AgencyVersion, bool Ready, bool AllowWrite = false,
+    string? ExecutionProfile = null, string[]? Actions = null, RunnerDependency[]? Dependencies = null,
+    RunnerRepository[]? Repositories = null, bool DiscoverRepositories = false)
+{
+    public List<string> Tools()
+    {
+        var tools = new List<string>();
+        if (AllowRead) tools.Add("fs_read");
+        if (AllowWrite) tools.Add("fs_write");
+        if (Actions != null) tools.AddRange(Actions);
+        return tools;
+    }
+
+    public bool Allows(IEnumerable<string> requested) =>
+        RunnerActions.HasPrerequisites(requested) && !requested.Except(Tools()).Any();
+
+    public bool AllowsRepositories(string[]? selected) => Repositories == null ? selected == null :
+        selected is { Length: > 0 } && selected.Length <= Repositories.Length &&
+        selected.Distinct().Count() == selected.Length && selected.All(alias => Repositories.Any(r => r.Alias == alias));
+
+    public bool SameRepositories(RunnerProfile other) =>
+        Repositories == null ? other.Repositories == null :
+        other.Repositories != null && Repositories.Length == other.Repositories.Length &&
+        Repositories.Zip(other.Repositories).All(pair => pair.First.SameCheckout(pair.Second));
+
+    // A queued task or recurring schedule must never follow an alias to a different checkout.
+    public string? Binding(string[]? selected) => DiscoverRepositories && AllowsRepositories(selected)
+        ? string.Join(":", selected!.Select(alias => Repositories!.Single(r => r.Alias == alias).Identity))
+        : null;
+}
+
+public static class RunnerActions
+{
+    public const int MaxRepositories = 32;
+    public const int TurnsPerRepository = 32;
+    public static bool ValidAlias(string? value) => value != null &&
+        System.Text.RegularExpressions.Regex.IsMatch(value, @"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\z");
+    public static bool ValidBranch(string? value) => value is { Length: > 0 and <= 80 } &&
+        value.Split('/').All(p => System.Text.RegularExpressions.Regex.IsMatch(p, @"\A[a-zA-Z0-9_][a-zA-Z0-9_.-]*\z") &&
+            !p.Contains("..") && !p.EndsWith('.') && !p.EndsWith(".lock", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsNativeTool(string? name) => name is "dotnet" or "npm" or "node" or "pwsh" or "powershell";
+
+    public static string[] WorkspaceActions(bool checks, bool write, bool publish) =>
+        ["git_read", .. checks ? new[] { "build_project", "run_tests", "run_lint" } : [],
+         .. write ? new[] { "git_commit" } : [], .. publish ? new[] { "git_push", "create_pr" } : []];
+
+    public static IEnumerable<string> WorkspaceTools(string[] actions)
+    {
+        yield return "git";
+        if (actions.Contains("build_project")) { yield return "dotnet"; yield return "npm"; }
+        if (actions.Contains("create_pr")) { yield return "gh"; yield return "az"; }
+    }
+
+    public static IEnumerable<string> RequiredGitTools(string[] actions, RunnerRepository[]? repositories = null)
+    {
+        if (actions.Any(IsGit)) yield return "git";
+        if (actions.Contains("deploy") || actions.Contains("create_pr") &&
+            (repositories == null || repositories.Any(r => r.Provider == "github" && r.Actions.Contains("create_pr"))))
+            yield return "gh";
+        if (repositories?.Any(r => r.Provider == "azure_devops" && r.Actions.Contains("create_pr")) == true)
+            yield return "az";
+    }
+
+    public static bool HasPrerequisites(IEnumerable<string> tools) =>
+        (!tools.Any() || tools.Contains("fs_read")) &&
+        (!tools.Contains("git_commit") || tools.Contains("fs_write")) &&
+        (!tools.Contains("git_push") || tools.Contains("git_commit")) &&
+        (!tools.Contains("create_pr") || tools.Contains("git_push"));
+
+    public static bool IsScript(string? name) => name is not null &&
+        System.Text.RegularExpressions.Regex.IsMatch(name, @"\Ascript:[a-zA-Z0-9_-]{1,32}\z");
+
+    public static bool IsCheck(string? name) => name is "build_project" or "run_tests" or "run_lint";
+    public static bool IsGit(string? name) => name is "git_read" or "git_commit" or "git_push" or "create_pr" or "deploy";
+    public static bool NeedsApproval(string? name) => IsScript(name) || (IsGit(name) && name != "git_read");
+}
+
+// The fingerprint is a verifier, not a bearer credential. Never put pairing codes or device tokens in snapshots.
+public sealed record RunnerDevice(string Status, DateTimeOffset PairUntil, string? Fingerprint = null,
+    RunnerProfile? Profile = null, string[]? TrustedRepositories = null)
+{
+    public bool AllowsRepositories(string[]? selected) => Profile?.AllowsRepositories(selected) == true &&
+        (!Profile.DiscoverRepositories || selected!.All(alias =>
+            Profile.Repositories!.Any(r => r.Alias == alias && r.Identity != null && TrustedRepositories?.Contains(r.Identity) == true)));
+}
+
+public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = null,
+    DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null);
+public sealed record Attempt(string RunId, string AttemptId);
+public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
+    string? Repository = null);
+public sealed record RunApproval(ActionRequest Request, DateTimeOffset ExpiresAt, bool? Approved = null, bool Consumed = false);
+public sealed record ApprovalDecision(ActionRequest Request, bool Approve);
+public sealed record ApprovalReply(bool? Approved);
+public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool RequestWork);
+public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
+    int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
+    string[]? Repositories = null, string? RepositoryBinding = null);
+public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job);
+public sealed record RunnerNote(string Kind, string Message, string? Report = null);
+public sealed record RunnerBatch(Attempt Attempt, int FirstSequence, RunnerNote[] Notes);
+public sealed record RunnerReceipt(int Sequence, bool Cancel);

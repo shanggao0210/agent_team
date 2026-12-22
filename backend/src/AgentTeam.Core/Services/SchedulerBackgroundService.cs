@@ -38,6 +38,7 @@ public sealed class SchedulerBackgroundService : BackgroundService
         {
             try
             {
+                await _orchestrator.ReconcileDevicesAsync(stoppingToken);
                 await CheckDueSchedulesAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -72,7 +73,7 @@ public sealed class SchedulerBackgroundService : BackgroundService
             if (dueAt > now) continue;
 
             _logger.LogInformation("Triggering due schedule {ScheduleId} ({ScheduleName})", sched.Id, sched.Name);
-            var res = await _orchestrator.TriggerScheduleNowAsync(sched.Id, ct);
+            var res = await _orchestrator.TriggerScheduleNowAsync(sched.Id, ct, sched);
             if (!res.Ok)
             {
                 _logger.LogWarning("Due schedule {ScheduleId} could not start: {Error}", sched.Id, res.Error);

@@ -181,6 +181,56 @@ public sealed class AzurePostgresDataStore : IDataStore, IAsyncDisposable
             "INSERT INTO runs (id, started_at, payload) VALUES (@id, @ts, @payload::jsonb) ON CONFLICT (id) DO UPDATE SET started_at = EXCLUDED.started_at, payload = EXCLUDED.payload;",
             run.Id, run.StartedAt, run, ct);
 
+    // ---------- Paired dispatch ----------
+
+    public async Task<bool> TryQueueAsync(TaskRecord task, RunRecord run, AgentDefinition agent,
+        ScheduleRecord? previous, ScheduleRecord? advanced, CancellationToken ct)
+    {
+        await using var conn = await DataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+        await using var update = new NpgsqlCommand("""
+            UPDATE agents SET payload = @payload::jsonb WHERE id = @id AND payload ->> 'currentTaskId' IS NULL
+            AND payload ->> 'lifecycle' = 'active' AND (payload ->> 'currentVersion')::int = @version;
+            """, conn, tx);
+        update.Parameters.AddWithValue("payload", JsonSerializer.Serialize(agent, DomainJson.Options));
+        update.Parameters.AddWithValue("id", agent.Id);
+        update.Parameters.AddWithValue("version", agent.CurrentVersion);
+        if (await update.ExecuteNonQueryAsync(ct) != 1) return false;
+        if (previous != null && advanced != null)
+        {
+            update.Parameters.Clear();
+            update.CommandText = "UPDATE schedules SET payload = @next::jsonb WHERE id = @id AND payload = @prev::jsonb;";
+            update.Parameters.AddWithValue("next", JsonSerializer.Serialize(advanced, DomainJson.Options));
+            update.Parameters.AddWithValue("prev", JsonSerializer.Serialize(previous, DomainJson.Options));
+            update.Parameters.AddWithValue("id", previous.Id);
+            if (await update.ExecuteNonQueryAsync(ct) != 1) return false;
+        }
+        await InsertAsync(conn, tx, "INSERT INTO tasks (id,created_at,payload) VALUES (@id,@ts,@payload::jsonb);", task.Id, task.CreatedAt, task, ct);
+        await InsertAsync(conn, tx, "INSERT INTO runs (id,started_at,payload) VALUES (@id,@ts,@payload::jsonb);", run.Id, run.StartedAt, run, ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    public Task<List<RunRecord>> GetOpenDispatchesAsync(CancellationToken ct) =>
+        QueryListAsync<RunRecord>("SELECT payload::text FROM runs WHERE payload ->> 'dispatch' IS NOT NULL AND payload ->> 'endedAt' IS NULL ORDER BY started_at;", ct);
+
+    public Task<bool> TryUpdateDeviceAsync(RuntimeInstance device, string expectedRevision, CancellationToken ct) =>
+        CompareExchangeAsync("UPDATE runtimes SET payload = @payload::jsonb WHERE id = @id AND payload ->> 'revision' = @revision;",
+            device.Id, device, expectedRevision, ct);
+
+    public Task<bool> TryUpdateDispatchAsync(RunRecord run, string expectedRevision, CancellationToken ct) =>
+        CompareExchangeAsync("UPDATE runs SET payload = @payload::jsonb WHERE id = @id AND payload ->> 'revision' = @revision;",
+            run.Id, run, expectedRevision, ct);
+
+    private async Task<bool> CompareExchangeAsync<T>(string sql, string id, T value, string revision, CancellationToken ct)
+    {
+        await using var cmd = DataSource.CreateCommand(sql);
+        cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(value, DomainJson.Options));
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("revision", revision);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     // ---------- Schedules ----------
 
     public Task<List<ScheduleRecord>> GetSchedulesAsync(CancellationToken ct = default)

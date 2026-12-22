@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Send, X } from 'lucide-react';
-import { RUNTIME_TYPE_LABELS } from '../data/seed';
+import { HOSTED_TASK_EXAMPLE, LOCAL_TASK_PATH } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { AgentDefinition, TaskPriority } from '../types/domain';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge } from './StatusBadge';
+import { WorkspacePicker } from './WorkspacePicker';
+import { readWorkspace } from '../utils/workspace';
 
 interface AssignTaskModalProps {
   agent: AgentDefinition;
@@ -12,16 +14,13 @@ interface AssignTaskModalProps {
 }
 
 export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose }) => {
-  const { runtimes, startTask, openRunInWorkCenter } = useAppStore();
-  const compatibleRuntimes = runtimes.filter((r) => r.type === agent.runtimeType);
+  const { runtimes, isHostedBackend, runtimeTypeLabels, startTask, openRunInWorkCenter } = useAppStore();
+  const compatibleRuntimes = runtimes.filter((r) => r.isMvpSupported && r.type === agent.runtimeType);
+  const isHostedSimulation = agent.runtimeType === 'hosted_simulator';
 
   const [objective, setObjective] = useState('');
-  const [inputs, setInputs] = useState('D:\\Workspace\\Code\\agent_team');
-  const [runtimeId, setRuntimeId] = useState(
-    compatibleRuntimes.find((r) => r.id === agent.defaultRuntimeId)?.id ??
-      compatibleRuntimes[0]?.id ??
-      ''
-  );
+  const [inputs, setInputs] = useState(isHostedBackend ? '' : LOCAL_TASK_PATH);
+  const [runtimeId, setRuntimeId] = useState(agent.defaultRuntimeId);
   const [priority, setPriority] = useState<TaskPriority>('normal');
   const [error, setError] = useState<string | null>(null);
 
@@ -35,7 +34,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
 
   const selectedRuntime = compatibleRuntimes.find((r) => r.id === runtimeId);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!objective.trim()) {
       setError(`Tell ${agent.name} what you'd like them to work on.`);
@@ -44,6 +43,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
     const res = await startTask({
       objective,
       inputs,
+      ...readWorkspace(e.currentTarget),
       agentId: agent.id,
       runtimeId,
       priority,
@@ -83,7 +83,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
                 Brief {agent.name}
               </h2>
               <p className="card-subtitle">
-                {agent.role} · Pinned to <strong>{RUNTIME_TYPE_LABELS[agent.runtimeType]}</strong>
+                {agent.role} · Pinned to <strong>{runtimeTypeLabels[agent.runtimeType]}</strong>
               </p>
             </div>
           </div>
@@ -109,7 +109,9 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
             <textarea
               id="quick-objective"
               className="textarea"
-              placeholder={`e.g., Hey ${agent.name}, summarize the local repository and highlight open risks`}
+              placeholder={isHostedSimulation
+                ? HOSTED_TASK_EXAMPLE.objective
+                : `e.g., Hey ${agent.name}, summarize the local repository and highlight open risks`}
               value={objective}
               onChange={(e) => {
                 setObjective(e.target.value);
@@ -120,24 +122,27 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
           </div>
 
           <div className="field">
-            <label htmlFor="quick-inputs">Workspace / Context Path (optional)</label>
+            <label htmlFor="quick-inputs">
+              {isHostedBackend ? 'Task Context (optional)' : 'Workspace / Context Path (optional)'}
+            </label>
             <input
               id="quick-inputs"
               className="input"
               value={inputs}
               onChange={(e) => setInputs(e.target.value)}
-              placeholder="e.g., D:\Workspace\Code\agent_team"
+              placeholder={isHostedSimulation ? HOSTED_TASK_EXAMPLE.context : isHostedBackend ? 'Additional context' : `e.g., ${LOCAL_TASK_PATH}`}
             />
             <span className="field-hint">
-              {agent.name} can access anywhere on your local PC within their configured skill
-              allowlist.
+              {selectedRuntime?.device ? 'Provide context, not a filesystem path.' : isHostedSimulation
+                ? 'Provide sample data for the simulation. The simulator cannot read files on your computer.'
+                : `${agent.name} can access anywhere on your local PC within their configured skill allowlist.`}
             </span>
           </div>
 
           <div className="grid-two">
             <div className="field">
               <label htmlFor="quick-runtime">
-                Workstation ({RUNTIME_TYPE_LABELS[agent.runtimeType]})
+                {isHostedSimulation ? 'Runtime' : `Workstation (${runtimeTypeLabels[agent.runtimeType]})`}
               </label>
               <select
                 id="quick-runtime"
@@ -148,6 +153,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
                   setError(null);
                 }}
               >
+                {!selectedRuntime && <option value="">Choose an available instance</option>}
                 {compatibleRuntimes.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name} ({r.connectivity})
@@ -157,7 +163,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
               {selectedRuntime && (
                 <div className="row" style={{ marginTop: 4 }}>
                   <ConnectivityBadge connectivity={selectedRuntime.connectivity} />
-                  <span className="muted">{selectedRuntime.engine}</span>
+                  <span className="muted">{isHostedSimulation ? selectedRuntime.availabilityLabel : selectedRuntime.engine}</span>
                 </div>
               )}
             </div>
@@ -177,11 +183,12 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
             </div>
           </div>
 
+          <WorkspacePicker runtime={selectedRuntime} />
           <div className="row-between" style={{ marginTop: 6 }}>
             <button type="button" className="btn" onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="btn btn-primary">
+            <button type="submit" className="btn btn-primary" disabled={!selectedRuntime}>
               <Send size={14} aria-hidden="true" /> Send to {agent.name}
             </button>
           </div>

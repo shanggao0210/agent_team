@@ -145,6 +145,8 @@ export const RunStateBadge: React.FC<{ state: RunState }> = ({ state }) => {
           <XCircle size={12} aria-hidden="true" /> Failed
         </span>
       );
+    case 'interrupted':
+      return <span className="badge badge-warning"><AlertCircle size={12} /> Interrupted</span>;
     case 'cancelled':
       return (
         <span className="badge badge-neutral">

@@ -33,7 +33,7 @@ public sealed record AgentDefinition
     public string? Tagline { get; init; }
     public required string Instructions { get; init; }
     public required List<string> AllowedTools { get; init; }
-    public required string RuntimeType { get; init; } // local_pc | devbox | agenthive | scout
+    public required string RuntimeType { get; init; } // local_pc | devbox | hosted_simulator | agenthive | scout
     public required string DefaultRuntimeId { get; init; }
     public required string Lifecycle { get; init; } // draft | active | paused | archived
     public required string ExecutionState { get; init; } // idle | running | waiting | blocked | failed

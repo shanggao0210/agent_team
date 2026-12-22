@@ -18,8 +18,15 @@ public static class ScheduleEndpoints
             if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(req.Objective))
                 return Results.BadRequest(new { error = "Schedule name and objective are required." });
 
-            var created = await orchestrator.CreateScheduleAsync(req, ct);
-            return Results.Created($"/api/schedules/{created.Id}", created);
+            try
+            {
+                var created = await orchestrator.CreateScheduleAsync(req, ct);
+                return Results.Created($"/api/schedules/{created.Id}", created);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
         });
 
         group.MapPost("/{id}/toggle", async (string id, TaskOrchestratorService orchestrator, CancellationToken ct) =>

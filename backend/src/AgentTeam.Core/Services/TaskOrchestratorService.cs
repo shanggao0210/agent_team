@@ -11,7 +11,7 @@ namespace AgentTeam.Core.Services;
 /// Provider-agnostic orchestrator enforcing runtime-type pinning, durable state transitions,
 /// honest cancellation, versioning/rollback, schedules, and artifact storage across Local and Azure providers.
 /// </summary>
-public sealed class TaskOrchestratorService
+public sealed partial class TaskOrchestratorService
 {
     private readonly IDataStore _dataStore;
     private readonly IArtifactStorage _artifactStorage;
@@ -31,7 +31,8 @@ public sealed class TaskOrchestratorService
         IEnumerable<IRuntimeAdapter> adapters,
         IOptions<ResourceProviderOptions> providerOptions,
         IOptions<RunnerOptions> runnerOptions,
-        ILogger<TaskOrchestratorService> logger)
+        ILogger<TaskOrchestratorService> logger,
+        TimeProvider? clock = null)
     {
         _dataStore = dataStore;
         _artifactStorage = artifactStorage;
@@ -41,6 +42,7 @@ public sealed class TaskOrchestratorService
         _providerOptions = providerOptions.Value;
         _runnerOptions = runnerOptions.Value;
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public ProviderStatusInfo GetProviderStatus() => new()
@@ -60,6 +62,12 @@ public sealed class TaskOrchestratorService
         if (existingRuntimes.Count == 0)
         {
             await ResetWorkspaceAsync(_providerOptions.SeedDemoData, ct);
+        }
+        else if (Hosted)
+        {
+            await MigrateSimulatorBindingsAsync(existingRuntimes, ct);
+            await RepairAgentStatesAsync(ct);
+            await ReconcileDevicesAsync(ct);
         }
     }
 
@@ -103,6 +111,7 @@ public sealed class TaskOrchestratorService
 
     public async Task<AgentDefinition> CreateAgentAsync(CreateAgentRequest req, CancellationToken ct = default)
     {
+        await ValidateBindingAsync(req.RuntimeType, req.DefaultRuntimeId, req.AllowedTools, ct);
         var nowIso = UtcNow();
         var id = Uid("agent");
         var name = req.Name.Trim();
@@ -162,6 +171,7 @@ public sealed class TaskOrchestratorService
         var existing = await _dataStore.GetAgentAsync(agentId, ct);
         if (existing is null) return null;
 
+        await ValidateBindingAsync(existing.RuntimeType, req.DefaultRuntimeId, req.AllowedTools, ct);
         var nowIso = UtcNow();
         var nextVersion = existing.CurrentVersion + 1;
         var name = req.Name.Trim();
@@ -207,6 +217,7 @@ public sealed class TaskOrchestratorService
         var existing = await _dataStore.GetAgentAsync(agentId, ct);
         var found = existing?.Versions.FirstOrDefault(v => v.Version == targetVersion);
         if (existing is null || found is null) return null;
+        await ValidateBindingAsync(existing.RuntimeType, found.DefaultRuntimeId ?? existing.DefaultRuntimeId, found.AllowedTools, ct);
 
         var nowIso = UtcNow();
         var nextVersion = existing.CurrentVersion + 1;
@@ -303,11 +314,29 @@ public sealed class TaskOrchestratorService
                 CheckedAt = UtcNow(),
                 RuntimeName = "Unknown runtime",
                 Summary = "Selected runtime instance was not found.",
-                Details = ["Select a registered Local PC runner before testing."]
+                Details = _runnerOptions.ExecutionMode == RunnerExecutionMode.HostedSimulation
+                    ? ["Add the hosted simulator in Execution Environments before testing."]
+                    : ["Select a registered Local PC runner before testing."]
             };
         }
 
-        if (_adapters.TryGetValue(runtime.Type, out var adapter))
+        if (runtime.Device is not null)
+        {
+            var error = CheckDevice(runtime, req.AllowedTools);
+            if (error is null && !IsOnline(runtime)) error = "Start the paired runner and check its heartbeat.";
+            return new TestAgentConfigResult
+            {
+                Ok = error is null,
+                RuntimeName = runtime.Name,
+                CheckedAt = UtcNow(),
+                Summary = error ?? $"Ready on {runtime.Name} (Agency Copilot).",
+                Details = error is null
+                    ? ["Runner heartbeat and local capabilities verified. No task was executed."]
+                    : ["Check the device and its approved workspaces in Execution Environments."]
+            };
+        }
+
+        if (_adapters.TryGetValue(AdapterType(runtime), out var adapter))
         {
             return await adapter.ValidateAsync(runtime, req.AllowedTools, req.AgentName, ct);
         }
@@ -318,13 +347,19 @@ public sealed class TaskOrchestratorService
             CheckedAt = UtcNow(),
             RuntimeName = runtime.Name,
             Summary = $"{runtime.Name} ({runtime.Type}) adapter is not connected in the MVP.",
-            Details = ["MVP supports the Local PC runner only (Copilot CLI wrapped by Agency)."]
+            Details = _runnerOptions.ExecutionMode == RunnerExecutionMode.HostedSimulation
+                ? ["Select the hosted simulator before testing."]
+                : ["MVP supports the Local PC runner only (Copilot CLI wrapped by Agency)."]
         };
     }
 
     // ---------- Tasks & Runs ----------
 
-    public async Task<StartTaskResult> StartTaskAsync(CreateTaskRequest req, CancellationToken ct = default)
+    public Task<StartTaskResult> StartTaskAsync(CreateTaskRequest req, CancellationToken ct = default)
+        => StartTaskCoreAsync(req, null, ct);
+
+    private async Task<StartTaskResult> StartTaskCoreAsync(CreateTaskRequest req, ScheduleRecord? schedule, CancellationToken ct,
+        string? retryBinding = null)
     {
         if (string.IsNullOrWhiteSpace(req.Objective))
         {
@@ -361,7 +396,16 @@ public sealed class TaskOrchestratorService
             };
         }
 
-        if (runtime.Connectivity != "online")
+        var paired = runtime.Device is not null;
+        if (paired)
+        {
+            var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories);
+            if (error is not null) return new StartTaskResult { Ok = false, Error = error };
+            if ((schedule?.RepositoryBinding ?? retryBinding) is { } expected &&
+                runtime.Device!.Profile!.Binding(req.Repositories) != expected)
+                return new StartTaskResult { Ok = false, Error = "Repository identity changed. Review and create a new task or schedule." };
+        }
+        else if (runtime.Connectivity != "online")
         {
             return new StartTaskResult
             {
@@ -370,7 +414,8 @@ public sealed class TaskOrchestratorService
             };
         }
 
-        if (!_adapters.TryGetValue(runtime.Type, out var adapter))
+        _adapters.TryGetValue(AdapterType(runtime), out var adapter);
+        if (!paired && adapter is null)
         {
             return new StartTaskResult
             {
@@ -388,6 +433,9 @@ public sealed class TaskOrchestratorService
             Id = taskId,
             Objective = req.Objective.Trim(),
             Inputs = req.Inputs.Trim(),
+            Workspace = paired ? req.Workspace : null,
+            Repositories = paired ? req.Repositories : null,
+            RepositoryBinding = runtime.Device?.Profile?.Binding(req.Repositories),
             AgentId = agent.Id,
             RuntimeId = runtime.Id,
             RuntimeType = runtime.Type,
@@ -406,6 +454,8 @@ public sealed class TaskOrchestratorService
             RuntimeId = runtime.Id,
             RuntimeType = runtime.Type,
             State = "queued",
+            Dispatch = paired ? new Dispatch(_clock.GetUtcNow().AddHours(24)) : null,
+            Revision = paired ? Revision() : null,
             StartedAt = ts,
             Logs =
             [
@@ -435,11 +485,14 @@ public sealed class TaskOrchestratorService
 
         var runningAgent = agent with
         {
-            ExecutionState = "running",
+            ExecutionState = paired ? "waiting" : "running",
             CurrentTaskId = taskId,
             LastRunId = runId,
             LastActivityAt = ts
         };
+
+        if (paired)
+            return await QueueDeviceTaskAsync(task, run, runningAgent, schedule, ct);
 
         await _dataStore.UpsertTaskAsync(task, ct);
         await _dataStore.UpsertRunAsync(run, ct);
@@ -453,7 +506,7 @@ public sealed class TaskOrchestratorService
         {
             try
             {
-                await adapter.StartRunAsync(ctx, CancellationToken.None);
+                await adapter!.StartRunAsync(ctx, CancellationToken.None);
             }
             catch (Exception ex)
             {
@@ -579,6 +632,8 @@ public sealed class TaskOrchestratorService
         var run = await _dataStore.GetRunAsync(runId, ct);
         if (run is null) return new CancelRunResult { Ok = false, Message = "Run not found." };
 
+        if (run.Dispatch is not null) return await CancelDispatchAsync(runId, ct);
+
         if (run.State is "completed" or "failed" or "cancelled")
         {
             return new CancelRunResult { Ok = false, Message = $"Run is already in terminal state \"{run.State}\"." };
@@ -602,7 +657,7 @@ public sealed class TaskOrchestratorService
             };
         }
 
-        if (!_adapters.TryGetValue(runtime.Type, out var adapter))
+        if (!_adapters.TryGetValue(AdapterType(runtime), out var adapter))
         {
             return new CancelRunResult { Ok = false, Message = $"No runtime adapter available for \"{runtime.Type}\"." };
         }
@@ -654,21 +709,24 @@ public sealed class TaskOrchestratorService
         var task = await _dataStore.GetTaskAsync(run.TaskId, ct);
         if (task is null) return new StartTaskResult { Ok = false, Error = "Original task not found." };
 
-        return await StartTaskAsync(new CreateTaskRequest
+        return await StartTaskCoreAsync(new CreateTaskRequest
         {
             Objective = task.Objective,
             Inputs = task.Inputs,
+            Workspace = task.Workspace,
+            Repositories = task.Repositories,
             AgentId = task.AgentId,
             RuntimeId = task.RuntimeId,
             Priority = task.Priority,
             ScheduleId = task.ScheduleId
-        }, ct);
+        }, null, ct, task.RepositoryBinding);
     }
 
     public async Task<RunRecord?> RateRunAsync(string runId, RateRunRequest req, CancellationToken ct = default)
     {
         var run = await _dataStore.GetRunAsync(runId, ct);
         if (run is null) return null;
+        if (run.Dispatch is not null && run.EndedAt is null) return null;
 
         var clamped = Math.Clamp(req.Rating, 1, 5);
         var updated = run with
@@ -701,6 +759,19 @@ public sealed class TaskOrchestratorService
 
     public async Task<ScheduleRecord> CreateScheduleAsync(CreateScheduleRequest req, CancellationToken ct = default)
     {
+        var runtime = await _dataStore.GetRuntimeAsync(req.RuntimeId, ct);
+        if (Hosted || runtime?.Device is not null)
+        {
+            var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
+            if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
+                throw new ArgumentException("Schedule must match the agent's runtime type.");
+            await ValidateBindingAsync(agent.RuntimeType, runtime.Id, agent.AllowedTools, ct);
+            if (runtime.Device is not null)
+            {
+                var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories);
+                if (error is not null) throw new ArgumentException(error);
+            }
+        }
         var nowIso = UtcNow();
         var record = new ScheduleRecord
         {
@@ -708,6 +779,9 @@ public sealed class TaskOrchestratorService
             Name = req.Name.Trim(),
             Objective = req.Objective.Trim(),
             Inputs = req.Inputs.Trim(),
+            Workspace = runtime?.Device is not null ? req.Workspace : null,
+            Repositories = runtime?.Device is not null ? req.Repositories : null,
+            RepositoryBinding = runtime?.Device?.Profile?.Binding(req.Repositories),
             AgentId = req.AgentId,
             RuntimeId = req.RuntimeId,
             Priority = req.Priority,
@@ -715,7 +789,7 @@ public sealed class TaskOrchestratorService
             RunAt = req.RunAt,
             Timezone = string.IsNullOrWhiteSpace(req.Timezone) ? TimeZoneInfo.Local.Id : req.Timezone,
             Enabled = true,
-            NextOccurrenceAt = ComputeNextOccurrence(req.Frequency, req.RunAt),
+            NextOccurrenceAt = ComputeNextOccurrence(req.Frequency, req.RunAt, runtime?.Device is null ? null : req.Timezone),
             CreatedAt = nowIso
         };
 
@@ -744,30 +818,30 @@ public sealed class TaskOrchestratorService
         await NotifyAsync("state_changed", scheduleId, ct);
     }
 
-    public async Task<StartTaskResult> TriggerScheduleNowAsync(string scheduleId, CancellationToken ct = default)
+    public async Task<StartTaskResult> TriggerScheduleNowAsync(string scheduleId, CancellationToken ct = default,
+        ScheduleRecord? due = null)
     {
         var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
         if (sched is null) return new StartTaskResult { Ok = false, Error = "Schedule not found." };
+        if (due != null && (!sched.Enabled || due with { Repositories = sched.Repositories } != sched ||
+            !(due.Repositories ?? []).SequenceEqual(sched.Repositories ?? [])))
+            return new StartTaskResult { Ok = false, Error = "Schedule changed since polling." };
 
-        var res = await StartTaskAsync(new CreateTaskRequest
+        var res = await StartTaskCoreAsync(new CreateTaskRequest
         {
             Objective = sched.Objective,
             Inputs = sched.Inputs,
+            Workspace = sched.Workspace,
+            Repositories = sched.Repositories,
             AgentId = sched.AgentId,
             RuntimeId = sched.RuntimeId,
             Priority = sched.Priority,
             ScheduleId = sched.Id
-        }, ct);
+        }, sched, ct);
 
-        if (res.Ok && res.Run is not null)
+        if (res.Ok && res.Run is { Dispatch: null })
         {
-            var updated = sched with
-            {
-                LastRunId = res.Run.Id,
-                LastTriggeredAt = UtcNow(),
-                Enabled = sched.Frequency == "once" ? false : sched.Enabled,
-                NextOccurrenceAt = ComputeNextOccurrence(sched.Frequency, sched.RunAt)
-            };
+            var updated = AdvanceSchedule(sched, res.Run.Id);
             await _dataStore.UpsertScheduleAsync(updated, ct);
             await NotifyAsync("state_changed", scheduleId, ct);
         }
@@ -775,12 +849,18 @@ public sealed class TaskOrchestratorService
         return res;
     }
 
+    private static ScheduleRecord AdvanceSchedule(ScheduleRecord sched, string runId) => sched with
+    {
+        LastRunId = runId, LastTriggeredAt = UtcNow(), Enabled = sched.Frequency != "once" && sched.Enabled,
+        NextOccurrenceAt = ComputeNextOccurrence(sched.Frequency, sched.RunAt, sched.Workspace is null ? null : sched.Timezone)
+    };
+
     // ---------- Runtimes ----------
 
     public async Task<RuntimeInstance?> SetRuntimeConnectivityAsync(string runtimeId, string connectivity, CancellationToken ct = default)
     {
         var rt = await _dataStore.GetRuntimeAsync(runtimeId, ct);
-        if (rt is null) return null;
+        if (rt is null || rt.Device is not null) return null;
 
         var updated = rt with
         {
@@ -818,7 +898,21 @@ public sealed class TaskOrchestratorService
         var rt = await _dataStore.GetRuntimeAsync(runtimeId, ct);
         if (rt is null) return null;
 
-        if (!_adapters.TryGetValue(rt.Type, out var adapter))
+        if (rt.Device is not null)
+        {
+            var online = IsOnline(rt);
+            return new RuntimeHealthCheckResult
+            {
+                Runtime = rt,
+                Check = new VerifyLocalRunnerResult
+                {
+                    Ok = online, CheckedAt = UtcNow(),
+                    Summary = online ? "Recent runner heartbeat received." : "No healthy paired runner heartbeat.",
+                    Details = [$"Last heartbeat: {rt.LastHeartbeatAt ?? "never"}"]
+                }
+            };
+        }
+        if (!_adapters.TryGetValue(AdapterType(rt), out var adapter))
         {
             return new RuntimeHealthCheckResult
             {
@@ -875,6 +969,8 @@ public sealed class TaskOrchestratorService
         {
             return new DeleteRuntimeResult { Ok = false, Error = "Runtime instance was not found." };
         }
+        if (rt.Device is not null)
+            return new DeleteRuntimeResult { Ok = false, Error = "Revoke paired runners in Execution Environments." };
         if (!rt.IsMvpSupported)
         {
             return new DeleteRuntimeResult
@@ -911,7 +1007,7 @@ public sealed class TaskOrchestratorService
             {
                 Id = Uid("rt-sim"),
                 Name = req.Name.Trim(),
-                Type = "local_pc",
+                Type = "hosted_simulator",
                 Engine = "Hosted simulator",
                 IsMvpSupported = true,
                 AvailabilityLabel = "Simulation only",
@@ -932,8 +1028,8 @@ public sealed class TaskOrchestratorService
 
     private static RuntimeInstance CreateLocalRunner(RegisterLocalRunnerRequest req)
     {
-        var endpoint = req.ConnectionMode == "outbound_pairing"
-            ? "Outbound pairing (WebSocket / SSE)"
+        var endpoint = req.ConnectionMode != "local_bff"
+            ? "Direct (API machine)"
             : string.IsNullOrWhiteSpace(req.LocalBffUrl) ? "http://127.0.0.1:4173" : req.LocalBffUrl.Trim();
 
         return new RuntimeInstance
@@ -946,7 +1042,7 @@ public sealed class TaskOrchestratorService
             AvailabilityLabel = "MVP Supported",
             Connectivity = "online",
             Endpoint = endpoint,
-            ConnectionMode = req.ConnectionMode,
+            ConnectionMode = req.ConnectionMode == "local_bff" ? "local_bff" : "direct",
             LauncherCommand = string.IsNullOrWhiteSpace(req.LauncherCommand) ? "agency copilot" : req.LauncherCommand.Trim(),
             ExecutionProtocol = req.ExecutionProtocol,
             DefaultWorkingDir = string.IsNullOrWhiteSpace(req.DefaultWorkingDir) ? @"D:\Workspace\Code" : req.DefaultWorkingDir.Trim(),
@@ -978,7 +1074,7 @@ public sealed class TaskOrchestratorService
 
     // ---------- Helpers ----------
 
-    public static string ComputeNextOccurrence(string frequency, string runAt)
+    public static string ComputeNextOccurrence(string frequency, string runAt, string? timezone = null)
     {
         var now = DateTimeOffset.UtcNow;
         if (frequency == "once")
@@ -992,6 +1088,18 @@ public sealed class TaskOrchestratorService
             return now.AddHours(1).ToString("O");
         }
 
+        if (!string.IsNullOrEmpty(timezone))
+        {
+            if (!TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var zone) ||
+                !TimeOnly.TryParseExact(runAt, "HH:mm", out var time) || frequency is not ("daily" or "weekly"))
+                throw new ArgumentException("Choose a valid time and timezone for the recurring task.");
+            var today = TimeZoneInfo.ConvertTime(now, zone).Date;
+            var nextLocal = DateTime.SpecifyKind(today + time.ToTimeSpan(), DateTimeKind.Unspecified);
+            if (nextLocal <= TimeZoneInfo.ConvertTime(now, zone).DateTime)
+                nextLocal = nextLocal.AddDays(frequency == "weekly" ? 7 : 1);
+            while (zone.IsInvalidTime(nextLocal)) nextLocal = nextLocal.AddMinutes(1);
+            return TimeZoneInfo.ConvertTimeToUtc(nextLocal, zone).ToString("O");
+        }
         var parts = runAt.Split(':');
         var hh = parts.Length > 0 && int.TryParse(parts[0], out var h) ? h : 9;
         var mm = parts.Length > 1 && int.TryParse(parts[1], out var m) ? m : 0;

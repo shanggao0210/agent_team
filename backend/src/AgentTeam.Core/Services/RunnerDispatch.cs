@@ -1,0 +1,296 @@
+using System.Text;
+using AgentTeam.Core.Models;
+
+namespace AgentTeam.Core.Services;
+
+public sealed partial class TaskOrchestratorService
+{
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _wake = new();
+
+    private SemaphoreSlim WakeSignal(string id) => _wake.GetOrAdd(id, _ => new SemaphoreSlim(0, 1));
+
+    public Task WaitForWorkAsync(string id, CancellationToken ct) =>
+        WakeSignal(id).WaitAsync(TimeSpan.FromSeconds(20), ct);
+
+    private async Task<StartTaskResult> QueueDeviceTaskAsync(TaskRecord task, RunRecord run, AgentDefinition agent,
+        ScheduleRecord? schedule, CancellationToken ct)
+    {
+        await _dispatchGate.WaitAsync(ct);
+        try
+        {
+            var rt = await _dataStore.GetRuntimeAsync(task.RuntimeId, ct);
+            if (rt?.Device?.Status != "active")
+                return new() { Ok = false, Error = "Runner is no longer active." };
+            if (CheckWorkspace(rt, task.Workspace, task.Repositories) != null ||
+                task.RepositoryBinding != rt.Device.Profile!.Binding(task.Repositories))
+                return new() { Ok = false, Error = "Workspace or checkout trust changed. Refresh and retry." };
+            var open = await _dataStore.GetOpenDispatchesAsync(ct);
+            if (open.Any(r => r.AgentId == agent.Id))
+                return new() { Ok = false, Error = "This agent already has a queued or active task." };
+
+            var advanced = schedule is null ? null : AdvanceSchedule(schedule, run.Id);
+            if (!await _dataStore.TryQueueAsync(task, run, agent, schedule, advanced, ct))
+                return new() { Ok = false, Error = "Agent or schedule changed before queueing. Refresh and retry." };
+            var signal = WakeSignal(rt.Id);
+            if (signal.CurrentCount == 0) signal.Release();
+            await AuditAsync("task.queued", "run", run.Id, $"Queued for {rt.Name} / {task.Workspace}", ct);
+            await NotifyAsync("run_updated", run.Id, ct);
+            return new() { Ok = true, Run = run, Task = task };
+        }
+        finally { _dispatchGate.Release(); }
+    }
+
+    public async Task<RunnerReply?> PulseAsync(string id, RunnerPulse pulse, CancellationToken ct)
+    {
+        if (!Hosted || pulse.Profile is null || !ValidProfile(pulse.Profile) || pulse.Active is not { Length: <= 4 })
+            return null;
+        await _dispatchGate.WaitAsync(ct);
+        try
+        {
+            var rt = await _dataStore.GetRuntimeAsync(id, ct);
+            if (rt?.Device is not { Status: "active", Profile: { } registered } device ||
+                registered.Type != pulse.Profile.Type || registered.AllowRead != pulse.Profile.AllowRead ||
+                registered.AllowWrite != pulse.Profile.AllowWrite || registered.ExecutionProfile != pulse.Profile.ExecutionProfile ||
+                registered.DiscoverRepositories != pulse.Profile.DiscoverRepositories ||
+                (!registered.DiscoverRepositories && !registered.SameRepositories(pulse.Profile)) ||
+                !(registered.Actions ?? []).SequenceEqual(pulse.Profile.Actions ?? []) ||
+                !(registered.Dependencies ?? []).Select(d => d.Name).SequenceEqual((pulse.Profile.Dependencies ?? []).Select(d => d.Name)) ||
+                ((registered.AllowWrite || registered.Actions != null) && !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces)) ||
+                registered.ShareReports != pulse.Profile.ShareReports) return null;
+
+            var now = _clock.GetUtcNow();
+            var inventoryChanged = !registered.SameRepositories(pulse.Profile);
+            if (inventoryChanged && pulse.Active.Length != 0) return null;
+            var open = (await _dataStore.GetOpenDispatchesAsync(ct)).Where(r => r.RuntimeId == id).ToList();
+            if (inventoryChanged && (!pulse.Profile.Ready || open.Any(r => r.Dispatch!.AttemptId != null)))
+            {
+                // A restarting runner may have no scan yet or an old lease awaiting reconciliation.
+                pulse = pulse with { Profile = pulse.Profile with { Repositories = registered.Repositories, Ready = false } };
+                inventoryChanged = false;
+            }
+            if (inventoryChanged)
+            {
+                // Inventory comes from the device. Only the authenticated owner can add trust.
+                device = device with
+                {
+                    TrustedRepositories = registered.Repositories!.Where(r =>
+                        device.TrustedRepositories?.Contains(r.Identity!) == true &&
+                        pulse.Profile.Repositories!.Any(r.SameCheckout)).Select(r => r.Identity!).ToArray()
+                };
+            }
+            var heartbeat = rt with
+            {
+                Connectivity = pulse.Profile.Ready ? "online" : "unknown",
+                AvailabilityLabel = pulse.Profile.Ready ? "Online" : "Degraded",
+                LastHeartbeatAt = now.ToString("O"), Revision = Revision(),
+                Device = device with { Profile = pulse.Profile }
+            };
+            if (!await _dataStore.TryUpdateDeviceAsync(heartbeat, rt.Revision!, ct)) return null;
+            if (inventoryChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
+                !(registered.Dependencies ?? []).SequenceEqual(pulse.Profile.Dependencies ?? []) ||
+                !DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var previous) || previous.Minute != now.Minute)
+                await NotifyAsync("state_changed", id, ct);
+
+            var renewed = new List<Attempt>();
+            var cancel = new List<Attempt>();
+            foreach (var run in open.Where(r => r.Dispatch!.AttemptId != null))
+            {
+                var dispatch = run.Dispatch!;
+                var attempt = new Attempt(run.Id, dispatch.AttemptId!);
+                if (!pulse.Active.Contains(attempt) || dispatch.LeaseUntil <= now) continue;
+                var next = run with { Dispatch = dispatch with { LeaseUntil = now.AddSeconds(90) }, Revision = Revision() };
+                if (!await _dataStore.TryUpdateDispatchAsync(next, run.Revision!, ct)) continue;
+                renewed.Add(attempt);
+                if (run.State == "cancelling") cancel.Add(attempt);
+            }
+            RunnerJob? job = null;
+            if (pulse.RequestWork && pulse.Profile.Ready && open.Count(r => r.Dispatch!.AttemptId != null) < rt.MaxConcurrentRuns)
+            {
+                foreach (var run in open.Where(r => r.Dispatch!.AttemptId is null && r.Dispatch.QueueUntil > now))
+                {
+                    job = await TryClaimAsync(heartbeat, run, ct);
+                    if (job is not null) break;
+                }
+            }
+            return new(renewed.ToArray(), cancel.ToArray(), job);
+        }
+        finally { _dispatchGate.Release(); }
+    }
+
+    private async Task<RunnerJob?> TryClaimAsync(RuntimeInstance rt, RunRecord run, CancellationToken ct)
+    {
+        var task = await _dataStore.GetTaskAsync(run.TaskId, ct);
+        var agent = await _dataStore.GetAgentAsync(run.AgentId, ct);
+        var version = agent?.Versions.SingleOrDefault(v => v.Version == run.AgentVersion);
+        if (task is null || agent?.Lifecycle != "active" || version is null ||
+            agent.RuntimeType != rt.Type || version.RuntimeType != rt.Type || task.RuntimeId != rt.Id || run.RuntimeType != rt.Type ||
+            CheckDevice(rt, version.AllowedTools) != null || CheckWorkspace(rt, task.Workspace, task.Repositories) != null ||
+            task.RepositoryBinding != rt.Device!.Profile!.Binding(task.Repositories))
+        {
+            await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
+            return null;
+        }
+        var attempt = new Attempt(run.Id, Revision());
+        var leased = run with
+        {
+            Revision = Revision(),
+            Dispatch = run.Dispatch! with { AttemptId = attempt.AttemptId, LeaseUntil = _clock.GetUtcNow().AddSeconds(90) }
+        };
+        if (!await _dataStore.TryUpdateDispatchAsync(leased, run.Revision!, ct)) return null;
+        return new(attempt, rt.Type, task.Workspace!, version.Name, version.Role, version.Version,
+            version.Instructions, [.. version.AllowedTools], task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
+            task.Repositories, task.RepositoryBinding);
+    }
+
+    public async Task<RunnerReceipt?> ReportAsync(string id, RunnerBatch batch, CancellationToken ct)
+    {
+        if (!Hosted || batch.Attempt is not { RunId.Length: > 0, AttemptId.Length: > 0 } ||
+            batch.FirstSequence < 1 || batch.Notes is not { Length: > 0 and <= 32 }) return null;
+        await _dispatchGate.WaitAsync(ct);
+        try
+        {
+            var rt = await _dataStore.GetRuntimeAsync(id, ct);
+            var run = await _dataStore.GetRunAsync(batch.Attempt.RunId, ct);
+            if (rt?.Device is not { Status: "active", Profile: { } profile } || run?.Dispatch is not { } dispatch ||
+                run.RuntimeId != id || batch.Attempt.AttemptId != dispatch.AttemptId) return null;
+            if (run.EndedAt is null && dispatch.LeaseUntil <= _clock.GetUtcNow()) return null;
+            if (batch.FirstSequence <= dispatch.Sequence)
+                return batch.FirstSequence + batch.Notes.Length - 1 <= dispatch.Sequence
+                    ? new(dispatch.Sequence, run.State == "cancelling" || run.EndedAt != null) : null;
+            if (run.EndedAt != null || batch.FirstSequence != dispatch.Sequence + 1) return null;
+
+            var updated = run;
+            for (var i = 0; i < batch.Notes.Length; i++)
+            {
+                var note = batch.Notes[i];
+                if (updated.EndedAt != null || note is not { Message.Length: > 0 and <= 2048 } ||
+                    note.Kind is not ("started" or "message" or "tool_called" or "completed" or "failed" or "cancelled" or "interrupted"))
+                    return null;
+                if (note.Kind == "cancelled" && run.State != "cancelling") return null;
+                if (note.Kind == "completed" && (updated.State == "waiting" || dispatch.Approval?.Approved == false)) return null;
+                if (note.Kind is "completed" or "failed" or "cancelled" or "interrupted" &&
+                    i != batch.Notes.Length - 1) return null;
+                if (updated.Dispatch!.Sequence == 0 && note.Kind == "completed") return null;
+                if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
+                if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
+                if (note.Report != null)
+                {
+                    if (!profile.ShareReports || note.Kind != "completed" ||
+                        Encoding.UTF8.GetByteCount(note.Report) is 0 or > 131072) return null;
+                    var artifactId = $"report-{dispatch.AttemptId}";
+                    var name = $"{run.Id}-output.md";
+                    var stored = await _artifactStorage.PutTextAsync(run.Id, artifactId, name, "text/markdown", note.Report, ct);
+                    updated = updated with
+                    {
+                        Artifacts = [new ArtifactRecord
+                        {
+                            Id = artifactId, RunId = run.Id, CreatedAt = UtcNow(), Name = name,
+                            MimeType = "text/markdown", SizeBytes = stored.SizeBytes, StorageKey = stored.StorageKey, Content = note.Report
+                        }]
+                    };
+                    updated = AppendEvent(updated, "artifact_created", $"Saved {name}");
+                }
+                updated = AppendEvent(updated, note.Kind, note.Message);
+                updated = updated with { Dispatch = updated.Dispatch! with { Sequence = updated.Dispatch.Sequence + 1 } };
+            }
+            if (!await SaveDispatchAsync(run, updated, ct)) return null;
+            return new(updated.Dispatch!.Sequence, updated.State == "cancelling");
+        }
+        finally { _dispatchGate.Release(); }
+    }
+
+    private RunRecord AppendEvent(RunRecord run, string kind, string text)
+    {
+        var now = _clock.GetUtcNow().ToString("O");
+        var terminal = kind is "completed" or "failed" or "interrupted" or "cancelled";
+        var state = terminal ? kind : kind switch
+        {
+            "started" when run.State != "cancelling" => "running",
+            "approval_requested" => "waiting",
+            "approval_consumed" => "running",
+            "cancel_requested" => "cancelling",
+            _ => run.State
+        };
+        return run with
+        {
+            State = state, EndedAt = terminal ? now : null,
+            Dispatch = terminal || state == "cancelling" ? run.Dispatch! with { Approval = null } : run.Dispatch,
+            ErrorMessage = state is "failed" or "interrupted" ? text : null,
+            Output = state == "completed" ? text : null,
+            Logs = [.. run.Logs, $"[{now}] [{run.RuntimeId}] {text}"],
+            Events = [.. run.Events, new RunEvent
+            {
+                Id = Uid("evt"), RunId = run.Id, Timestamp = now, Sequence = run.Events.Count + 1,
+                Type = kind, Summary = text, Actor = run.RuntimeId, RawPayload = []
+            }]
+        };
+    }
+
+    // Recover if the API stopped between committing a run transition and projecting it onto the agent.
+    private async Task RepairAgentStatesAsync(CancellationToken ct)
+    {
+        foreach (var agent in await _dataStore.GetAgentsAsync(ct))
+        {
+            if (agent.CurrentTaskId == null || agent.LastRunId == null) continue;
+            var run = await _dataStore.GetRunAsync(agent.LastRunId, ct);
+            if (run?.Dispatch != null && run.TaskId == agent.CurrentTaskId)
+                await ProjectAgentAsync(run, agent, ct);
+        }
+    }
+
+    private async Task ProjectAgentAsync(RunRecord run, AgentDefinition agent, CancellationToken ct)
+    {
+        var state = run.State switch
+        {
+            "queued" or "waiting" => "waiting",
+            "interrupted" or "failed" => "failed",
+            "completed" or "cancelled" => "idle",
+            _ => "running"
+        };
+        if (agent.CurrentTaskId != run.TaskId || (run.EndedAt is null && state == agent.ExecutionState)) return;
+        await _dataStore.UpsertAgentAsync(agent with
+        {
+            CurrentTaskId = run.EndedAt == null ? run.TaskId : null,
+            ExecutionState = state, LastActivityAt = _clock.GetUtcNow().ToString("O")
+        }, ct);
+    }
+
+    private async Task<bool> SaveDispatchAsync(RunRecord old, RunRecord next, CancellationToken ct)
+    {
+        if (!await _dataStore.TryUpdateDispatchAsync(next with { Revision = Revision() }, old.Revision!, ct)) return false;
+        if (old.State != next.State)
+        {
+            var agent = await _dataStore.GetAgentAsync(next.AgentId, ct);
+            if (agent != null) await ProjectAgentAsync(next, agent, ct);
+            await AuditAsync($"run.{next.State}", "run", next.Id, $"Runner {next.RuntimeId}: {next.State}", ct);
+        }
+        await NotifyAsync("run_updated", next.Id, ct);
+        return true;
+    }
+
+    private Task<bool> InterruptAsync(RunRecord run, string reason, CancellationToken ct) =>
+        SaveDispatchAsync(run, run.Dispatch!.AttemptId is null
+            ? AppendEvent(run, "failed", reason)
+            : AppendEvent(run, "interrupted", $"{reason} Execution outcome unknown. Check the device before retrying."), ct);
+
+    private async Task<CancelRunResult> CancelDispatchAsync(string id, CancellationToken ct)
+    {
+        await _dispatchGate.WaitAsync(ct);
+        try
+        {
+            var run = await _dataStore.GetRunAsync(id, ct);
+            if (run?.Dispatch is null || run.EndedAt != null)
+                return new() { Ok = false, Message = "Run is no longer active." };
+            var queued = run.Dispatch.AttemptId is null;
+            var message = queued ? "Cancelled before dispatch." : "Cancellation requested. Waiting for device confirmation.";
+            if (run.State != "cancelling")
+            {
+                var next = AppendEvent(run, queued ? "cancelled" : "cancel_requested", message);
+                if (!await SaveDispatchAsync(run, next with { CancelRequestedAt = UtcNow() }, ct))
+                    return new() { Ok = false, Message = "Run changed. Refresh before cancelling." };
+            }
+            return new() { Ok = true, Message = message };
+        }
+        finally { _dispatchGate.Release(); }
+    }
+}

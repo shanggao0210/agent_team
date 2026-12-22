@@ -10,10 +10,54 @@ export type RunState =
   | 'waiting'
   | 'cancelling'
   | 'completed'
+  | 'interrupted'
   | 'failed'
   | 'cancelled';
 
-export type RuntimeType = 'local_pc' | 'devbox' | 'agenthive' | 'scout';
+export type RuntimeType = 'local_pc' | 'devbox' | 'hosted_simulator' | 'agenthive' | 'scout';
+
+export interface PairRequest {
+  type: 'local_pc' | 'devbox';
+  name: string;
+  maxConcurrentRuns: number;
+  runTimeoutMinutes: number;
+}
+
+export interface PairInvitation {
+  runtimeId: string;
+  code: string;
+  expiresAt: string;
+}
+
+export type DeviceAction = 'approve' | 'enable' | 'disable' | 'revoke';
+
+export interface RunnerDevice {
+  status: 'invited' | 'pending' | 'active' | 'disabled' | 'revoked' | 'expired';
+  pairUntil: string;
+  fingerprint?: string;
+  trustedRepositories?: string[];
+  profile?: {
+    workspaces: string[];
+    allowRead: boolean;
+    allowWrite?: boolean;
+    executionProfile?: string;
+    actions?: string[];
+    dependencies?: { name: 'dotnet' | 'node' | 'npm' | 'pwsh' | 'powershell' | 'gh' | 'git' | 'az'; status: 'found' | 'missing' }[];
+    discoverRepositories?: boolean;
+    repositories?: {
+      alias: string;
+      provider: 'github' | 'azure_devops';
+      actions: string[];
+      identity?: string;
+      baseBranch?: string;
+      hasOverride?: boolean;
+    }[];
+    shareReports: boolean;
+    platform: string;
+    agencyVersion: string;
+    ready: boolean;
+  };
+}
 
 export type AvatarStyle = 'analyst' | 'coordinator' | 'ops' | 'builder' | 'monogram';
 
@@ -26,6 +70,12 @@ export type EventType =
   | 'message'
   | 'tool_called'
   | 'artifact_created'
+  | 'cancel_requested'
+  | 'approval_requested'
+  | 'approval_approved'
+  | 'approval_rejected'
+  | 'approval_consumed'
+  | 'interrupted'
   | 'blocked'
   | 'completed'
   | 'failed'
@@ -83,7 +133,7 @@ export interface AgentDefinition {
   updatedAt: string;
 }
 
-export type RunnerConnectionMode = 'outbound_pairing' | 'local_bff';
+export type RunnerConnectionMode = 'direct' | 'outbound_pairing' | 'local_bff';
 
 export type RunnerExecutionProtocol = 'jsonl' | 'acp';
 
@@ -99,6 +149,7 @@ export interface RunnerHostMetadata {
 
 export interface RuntimeInstance {
   id: string;
+  device?: RunnerDevice;
   name: string;
   type: RuntimeType;
   engine: string;
@@ -147,8 +198,25 @@ export interface ArtifactRecord {
   content: string;
 }
 
+export interface ActionRequest {
+  repository?: string;
+  attempt: { runId: string; attemptId: string };
+  number: number;
+  tool: string;
+  description: string;
+  digest: string;
+}
+
+export interface RunApproval {
+  request: ActionRequest;
+  expiresAt: string;
+  approved?: boolean | null;
+  consumed: boolean;
+}
+
 export interface RunRecord {
   id: string;
+  dispatch?: { queueUntil: string; attemptId?: string; leaseUntil?: string; sequence: number; approval?: RunApproval };
   taskId: string;
   agentId: string;
   agentVersion: number;
@@ -170,6 +238,8 @@ export interface RunRecord {
 
 export interface TaskRecord {
   id: string;
+  workspace?: string;
+  repositories?: string[];
   objective: string;
   inputs: string;
   agentId: string;
@@ -185,6 +255,8 @@ export type ScheduleFrequency = 'once' | 'daily' | 'weekly' | 'hourly';
 
 export interface ScheduleRecord {
   id: string;
+  workspace?: string;
+  repositories?: string[];
   name: string;
   objective: string;
   inputs: string;
