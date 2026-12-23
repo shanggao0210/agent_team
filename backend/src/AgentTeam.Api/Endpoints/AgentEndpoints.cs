@@ -39,6 +39,18 @@ public static class AgentEndpoints
             return updated is null ? Results.NotFound() : Results.Ok(updated);
         });
 
+        group.MapDelete("/{id}", async (string id, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+        {
+            var result = await orchestrator.DeleteAgentAsync(id, ct);
+            if (result == DeleteAgentResult.NotFound) return Results.NotFound(new { error = "Agent not found." });
+            if (result == DeleteAgentResult.Busy)
+                return Results.Conflict(new { error = "Finish or cancel all queued and active runs before deleting this agent." });
+            if (result == DeleteAgentResult.ArtifactCleanupFailed)
+                return Results.Json(new { error = "Artifact cleanup was incomplete. The agent is still on the roster. Check storage access and retry deletion." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            return Results.NoContent();
+        });
+
         group.MapPost("/{id}/rollback", async (string id, RollbackVersionRequest req, TaskOrchestratorService orchestrator, CancellationToken ct) =>
         {
             var updated = await orchestrator.RollbackAgentVersionAsync(id, req.TargetVersion, ct);

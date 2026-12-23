@@ -10,7 +10,7 @@ public sealed partial class TaskOrchestratorService
     {
         if (!Hosted || request.Attempt is not { RunId.Length: > 0, AttemptId.Length: > 0 } ||
             request.Number < 1 || !RunnerActions.NeedsApproval(request.Tool) ||
-            request.Description is not { Length: > 0 and <= 512 } || request.Description.Any(char.IsControl) ||
+            request.Description is not { Length: > 0 and <= ActionRequest.MaxDescriptionLength } || request.Description.Any(char.IsControl) ||
             request.Digest is not { Length: 64 } || !Regex.IsMatch(request.Digest, @"\A[A-F0-9]{64}\z")) return null;
         await _dispatchGate.WaitAsync(ct);
         try

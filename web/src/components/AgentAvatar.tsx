@@ -1,10 +1,7 @@
 import React from 'react';
-import type {
-  AgentLifecycle,
-  AvatarStyle,
-  ExecutionState,
-  RuntimeConnectivity,
-} from '../types/domain';
+import type { AvatarStyle } from '../types/domain';
+import type { AgentStatus } from '../utils/performance';
+import { agentIndicators, indicators } from './agentIndicators';
 
 interface AgentAvatarProps {
   name: string;
@@ -12,10 +9,8 @@ interface AgentAvatarProps {
   accentColor: string;
   avatarStyle?: AvatarStyle;
   size?: number;
-  lifecycle?: AgentLifecycle;
-  connectivity?: RuntimeConnectivity;
-  executionState?: ExecutionState;
-  showPresence?: boolean;
+  status?: AgentStatus;
+  decorative?: boolean;
 }
 
 const PALETTES: Record<string, [string, string]> = {
@@ -31,47 +26,29 @@ function getGradient(accent: string): [string, string] {
   return PALETTES[accent] ?? [accent, '#60a5fa'];
 }
 
-function getPresenceClass(
-  lifecycle?: AgentLifecycle,
-  connectivity?: RuntimeConnectivity,
-  executionState?: ExecutionState
-): { cls: string; label: string } {
-  if (lifecycle === 'archived') return { cls: 'presence-muted', label: 'Archived' };
-  if (lifecycle === 'paused') return { cls: 'presence-amber', label: 'Paused' };
-  if (lifecycle === 'draft') return { cls: 'presence-muted', label: 'Draft' };
-  if (connectivity && connectivity !== 'online') {
-    return { cls: 'presence-red', label: 'Runner offline' };
-  }
-  if (executionState === 'running') {
-    return { cls: 'presence-working', label: 'Working on a task' };
-  }
-  if (executionState === 'failed') {
-    return { cls: 'presence-red', label: 'Last run failed' };
-  }
-  return { cls: 'presence-online', label: 'Available' };
-}
-
 export const AgentAvatar: React.FC<AgentAvatarProps> = ({
   name,
   initials,
   accentColor,
   avatarStyle = 'analyst',
   size = 48,
-  lifecycle,
-  connectivity,
-  executionState,
-  showPresence = false,
+  status,
+  decorative,
 }) => {
   const [from, to] = getGradient(accentColor);
   const gradId = `av-${name.replace(/[^a-z0-9]/gi, '').toLowerCase()}-${size}`;
-  const presence = getPresenceClass(lifecycle, connectivity, executionState);
-  const isWorking = executionState === 'running' && connectivity === 'online';
+  const keys = status ? agentIndicators(status, true) : [];
+  const primary = keys[0];
+  const Marker = primary && indicators[primary].Icon;
+  const label = keys.map(key => indicators[key].label).join(' · ');
 
   return (
     <div
-      className={`teammate-avatar-wrap ${isWorking ? 'is-working' : ''}`}
+      className={`teammate-avatar-wrap ${primary === 'running' ? 'is-working' : ''}`}
       style={{ width: size, height: size }}
-      aria-label={showPresence ? `${name} (${presence.label})` : name}
+      role="img"
+      aria-hidden={decorative}
+      aria-label={label ? `${name} (${label})` : name}
     >
       <svg
         width={size}
@@ -178,12 +155,10 @@ export const AgentAvatar: React.FC<AgentAvatarProps> = ({
         )}
       </svg>
 
-      {showPresence && (
-        <span
-          className={`presence-dot ${presence.cls}`}
-          title={presence.label}
-          aria-hidden="true"
-        />
+      {Marker && (
+        <span className={`presence-dot presence-${primary}`} title={label} aria-hidden="true">
+          <Marker size={14} strokeWidth={3} fill={primary === 'available' ? 'currentColor' : 'none'} />
+        </span>
       )}
     </div>
   );

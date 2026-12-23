@@ -116,7 +116,8 @@ export function toolOptions(runtime?: RuntimeInstance): ToolOption[] {
       : id === 'fs_write' ? 'Create and edit text files in the workspace without prompting.'
       : id === 'git_read' ? 'Inspect local Git status and change statistics.'
       : ['build_project', 'run_tests', 'run_lint'].includes(id) ? 'Automatically run project code in the checkout with the runner user’s Windows permissions.'
-      : id.startsWith('script:') ? 'Run a fixed native command in the live checkout after one-time owner approval.'
+      : id.startsWith('script:') ? 'Run a fixed native command in the task checkout after one-time owner approval.'
+      : id === 'git_commit' ? 'Use a temporary checkout of committed HEAD, ignoring local edits. Only approved commits persist.'
       : 'Requires one-time owner approval in Work Center.',
   }));
 }

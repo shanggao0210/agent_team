@@ -7,7 +7,7 @@ Deliver a usable, polished **browser-based personal Agent Team control panel**: 
 ### Must have (MVP)
 1. **Team dashboard:** agent cards, roles, status, runtime, current task, last run, search/filter.
 2. **Agent Roster & creation wizard:** describe → generated draft → review instructions/tools/runtime type/permissions → save → test → activate.
-3. **Agent management:** edit, duplicate, pause/archive; agent versions recorded.
+3. **Agent management:** edit, duplicate, pause, archive/restore, and delete. Archive preserves versions and work history. Permanent deletion requires confirmation showing the affected tasks, runs, artifacts and schedules, and is blocked until all queued or active runs finish or are cancelled.
 4. **Task Work Center:** create/assign/run/cancel immediate tasks and manage one-time or recurring scheduled agent tasks; queued/running/waiting/completed/failed/cancelled states.
 5. **Execution detail:** milestone timeline, logs, output, artifacts, timestamps, errors, retry when safe.
 6. **Local runner adapter:** real execution through a local runner backed by Copilot CLI wrapped by Agency, with access anywhere on the local PC; no fake task progress.
@@ -45,7 +45,15 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 ### US-03 Monitor team
 **As a user**, I see which agents are available and what they are doing.
 - Status reflects actual runtime events; stale connectivity is marked unknown/offline.
+- Available means an active agent with a ready, online default runtime and no active work. A prior failure is separate from connectivity. Approved offline devices may queue work without counting as available.
+- Agent cards distinguish lifecycle, runner connectivity and current work. Queued is distinct from running, and waiting for approval requires a pending decision. A failed or interrupted last finished run is a secondary note, never the presence indicator.
+- Local and Remote show Live only after the event stream opens and a fresh snapshot arrives. During reconnection the last workspace and sync time remain visible. Selecting the current mode does not reset it.
+- Settings > Danger Zone requires explicit confirmation to restore the browser demo or clear the connected Local or Remote workspace.
 - Agent and task states are not conflated.
+- Starting or retrying a task opens its own run in Work Center, with the live trace expanded for active runs.
+- Use **Assign Task** throughout the app. **Active** shows elapsed time, latest activity and runner status; **History** shows finished runs. Both support copying a run link and searching logs.
+- A run link follows the run into History after completion. Refresh and browser Back/Forward restore the selected run and filters. Links omit search text and require access to the same workspace.
+- Keep outputs, timeline and logs separate. Markdown reports open in Preview with Raw, Copy and Download available. Failed runs show the cause, next steps and Retry together.
 - A completed run remains inspectable after reload.
 
 ### US-04 Safe cancellation
@@ -55,7 +63,9 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 
 ### US-05 Scheduled task
 **As a user**, I schedule a recurring or one-time task for an active agent.
-- Schedule persists across browser refresh and backend restart, and can be edited, paused, or cancelled.
+- **Scheduled** supports editing, pausing, resuming and confirmed deletion. Edits preserve the schedule ID, creation time, run history and pause state across refresh and backend restart. Deleting a schedule does not delete past runs.
+- Weekly schedules use the selected weekday and time in the saved time zone. Running early does not move subsequent runs to another weekday.
+- Preview the next run and time zone before saving. Hourly schedules choose a minute (`:00`–`:59`): at 10:14, `:15` means 10:15; at 10:15 or later it means 11:15. Subsequent runs stay on that minute in the saved time zone.
 - Each triggered occurrence creates a durable run with visible status, logs, and outputs.
 
 ## 5. Suggested implementation backlog

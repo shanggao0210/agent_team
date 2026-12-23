@@ -20,14 +20,11 @@ import {
 import { AgentAvatar } from '../components/AgentAvatar';
 import { AgentPerformanceDrawer } from '../components/AgentPerformanceDrawer';
 import { AssignTaskModal } from '../components/AssignTaskModal';
-import {
-  ConnectivityBadge,
-  ExecutionBadge,
-  LifecycleBadge,
-} from '../components/StatusBadge';
+import { AgentStatusBadges, ConnectivityBadge } from '../components/StatusBadge';
+import { indicators } from '../components/agentIndicators';
 import { useAppStore } from '../store/AppStore';
 import type { AgentDefinition } from '../types/domain';
-import { computeAgentPerformance, formatDuration, isActiveRunState } from '../utils/performance';
+import { computeAgentPerformance, formatDuration, isActiveRunState, needsApproval } from '../utils/performance';
 
 function formatRelative(iso?: string): string {
   if (!iso) return 'Just joined';
@@ -63,6 +60,8 @@ interface StandupIssue {
 export const TeamDashboardPage: React.FC = () => {
   const {
     agents,
+    agentStatuses,
+    availableAgents,
     runtimes,
     isHostedBackend,
     runtimeTypeLabels,
@@ -107,7 +106,8 @@ export const TeamDashboardPage: React.FC = () => {
     return agents
       .filter((a) => a.lifecycle !== 'archived')
       .map((agent) => {
-        const runtime = runtimes.find((r) => r.id === agent.defaultRuntimeId);
+        const status = agentStatuses[agent.id];
+        const runtime = runtimes.find((r) => r.id === (status.activeRun?.runtimeId ?? agent.defaultRuntimeId));
         const perf = perfByAgent.get(agent.id)!;
         const agentRuns = runs
           .filter((r) => r.agentId === agent.id)
@@ -140,12 +140,20 @@ export const TeamDashboardPage: React.FC = () => {
                 runId: run.id,
               });
             }
+          } else if (needsApproval(run)) {
+            issues.unshift({
+              id: `approval-${run.id}`,
+              severity: 'warning',
+              title: `Waiting for approval: ${taskTitle}`,
+              detail: 'Review the requested action in Work Center.',
+              runId: run.id,
+            });
           } else if (isActiveRunState(run.state)) {
             const latestEv = run.events[run.events.length - 1];
             accomplishments.unshift({
               id: `live-${run.id}`,
               runId: run.id,
-              title: `${run.state === 'queued' ? 'Queued' : run.state === 'cancelling' ? 'Cancelling' : 'In progress'}: ${taskTitle}`,
+              title: `${indicators[run.state].label}: ${taskTitle}`,
               detail: latestEv?.summary ?? 'Task in progress.',
               timestamp: latestEv?.timestamp ?? run.startedAt,
               artifactNames: [],
@@ -174,12 +182,21 @@ export const TeamDashboardPage: React.FC = () => {
           }
         });
 
-        if (runtime && runtime.connectivity !== 'online') {
+        if (status.activity === 'blocked') {
+          issues.unshift({
+            id: `blocked-${agent.id}`,
+            severity: 'danger',
+            title: 'Work is blocked',
+            detail: 'Check the agent and runner before assigning more work.',
+          });
+        }
+
+        if (status.connectivity !== 'online' || status.activity === 'unready') {
           issues.unshift({
             id: `offline-${agent.id}`,
-            severity: 'danger',
-            title: `${runtime.name} is ${runtime.connectivity}`,
-            detail: runtime.device?.status === 'active'
+            severity: 'warning',
+            title: indicators[status.activity === 'unready' ? 'unready' : status.connectivity].label,
+            detail: runtime?.device?.status === 'active' && status.connectivity !== 'online'
               ? 'Tasks can queue for up to 24 hours while this runner is offline.'
               : 'Check the runtime in Execution Environments before assigning new tasks.',
           });
@@ -210,13 +227,13 @@ export const TeamDashboardPage: React.FC = () => {
 
         return {
           agent,
-          runtime,
+          status,
           perf,
           accomplishments,
           issues,
         };
       });
-  }, [agents, runs, tasks, runtimes, perfByAgent]);
+  }, [agents, agentStatuses, runs, tasks, runtimes, perfByAgent]);
 
   // Part 2: Team-wide high-level performance metrics
   const teamMetrics = useMemo(() => {
@@ -246,8 +263,8 @@ export const TeamDashboardPage: React.FC = () => {
           )
         : null;
 
-    const workingAgentsCount = activeAgents.filter((a) => a.executionState === 'running').length;
-    const availableAgentsCount = Math.max(0, activeAgents.length - workingAgentsCount);
+    const workingAgentsCount = activeAgents.filter(a => agentStatuses[a.id].activity === 'running').length;
+    const availableAgentsCount = availableAgents.length;
     const activeSchedulesCount = schedules.filter((s) => s.enabled).length;
     const totalIssues = standupByAgent.reduce((sum, entry) => sum + entry.issues.length, 0);
     const agentsWithIssues = standupByAgent.filter((entry) => entry.issues.length > 0).length;
@@ -267,7 +284,7 @@ export const TeamDashboardPage: React.FC = () => {
       totalIssues,
       agentsWithIssues,
     };
-  }, [runs, activeAgents, schedules, standupByAgent]);
+  }, [runs, agentStatuses, availableAgents, activeAgents, schedules, standupByAgent]);
 
   const visibleStandups =
     standupFilter === 'attention'
@@ -282,7 +299,7 @@ export const TeamDashboardPage: React.FC = () => {
       setFeedback({ type: 'danger', text: res.error });
     } else {
       setFeedback({ type: 'success', text: 'Task queued again.' });
-      openRunInWorkCenter(res.run.id);
+      openRunInWorkCenter(res.run);
     }
   };
 
@@ -405,10 +422,11 @@ export const TeamDashboardPage: React.FC = () => {
                 className={`org-branches ${visibleTeamAgents.length === 1 ? 'single-branch' : ''}`}
               >
                 {visibleTeamAgents.map((agent) => {
-                  const runtime = runtimes.find((r) => r.id === agent.defaultRuntimeId);
-                  const currentTask = tasks.find((t) => t.id === agent.currentTaskId);
+                  const status = agentStatuses[agent.id];
+                  const runtime = runtimes.find(r => r.id === (status.activeRun?.runtimeId ?? agent.defaultRuntimeId));
+                  const currentTask = tasks.find(t => t.id === (status.activeRun?.taskId ?? agent.currentTaskId));
                   const perf = perfByAgent.get(agent.id)!;
-                  const isWorking = agent.executionState === 'running';
+                  const isWorking = status.activity === 'running';
 
                   const standingClass =
                     perf.standing === 'top_performer'
@@ -440,10 +458,8 @@ export const TeamDashboardPage: React.FC = () => {
                             accentColor={agent.accentColor}
                             avatarStyle={agent.avatarStyle}
                             size={44}
-                            lifecycle={agent.lifecycle}
-                            connectivity={runtime?.connectivity}
-                            executionState={agent.executionState}
-                            showPresence
+                            status={status}
+                            decorative
                           />
                           <div style={{ minWidth: 0 }}>
                             <div className="org-agent-name">{agent.name}</div>
@@ -452,8 +468,7 @@ export const TeamDashboardPage: React.FC = () => {
                         </div>
 
                         <div className="row" style={{ gap: 6 }}>
-                          <LifecycleBadge lifecycle={agent.lifecycle} />
-                          <ExecutionBadge state={agent.executionState} />
+                          <AgentStatusBadges status={status} />
                           <span className={`badge ${standingClass}`}>
                             <Award size={11} aria-hidden="true" /> {perf.standingLabel}
                           </span>
@@ -482,7 +497,7 @@ export const TeamDashboardPage: React.FC = () => {
                             disabled={agent.lifecycle !== 'active'}
                             onClick={() => setAssignTarget(agent)}
                           >
-                            <Send size={11} aria-hidden="true" /> Brief
+                            <Send size={11} aria-hidden="true" /> Assign Task
                           </button>
                           <button
                             type="button"
@@ -519,7 +534,7 @@ export const TeamDashboardPage: React.FC = () => {
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => navigate('work', { workTab: 'historical' })}
+            onClick={() => navigate('work', { workTab: 'history' })}
           >
             Inspect Run History <ArrowUpRight size={13} aria-hidden="true" />
           </button>
@@ -583,7 +598,7 @@ export const TeamDashboardPage: React.FC = () => {
 
           <div className="team-kpi-card">
             <div className="team-kpi-head">
-              <span className="stat-label">Live Team Capacity</span>
+              <span className="stat-label">Team Capacity</span>
               <Activity size={15} aria-hidden="true" style={{ color: 'var(--accent)' }} />
             </div>
             <div className="team-kpi-value">
@@ -684,7 +699,7 @@ export const TeamDashboardPage: React.FC = () => {
           </div>
         ) : (
           <div className="standup-list">
-            {visibleStandups.map(({ agent, runtime, accomplishments, issues }) => (
+            {visibleStandups.map(({ agent, status, accomplishments, issues }) => (
               <article
                 key={agent.id}
                 className="standup-agent-card"
@@ -698,10 +713,8 @@ export const TeamDashboardPage: React.FC = () => {
                       accentColor={agent.accentColor}
                       avatarStyle={agent.avatarStyle}
                       size={42}
-                      lifecycle={agent.lifecycle}
-                      connectivity={runtime?.connectivity}
-                      executionState={agent.executionState}
-                      showPresence
+                      status={status}
+                      decorative
                     />
                     <div>
                       <div className="row" style={{ gap: 8 }}>
@@ -709,7 +722,7 @@ export const TeamDashboardPage: React.FC = () => {
                         <span className="muted" style={{ fontSize: 12.5 }}>
                           {agent.role}
                         </span>
-                        <ExecutionBadge state={agent.executionState} />
+                        <AgentStatusBadges status={status} compact />
                       </div>
                       <div className="muted" style={{ marginTop: 2 }}>
                         Last update: {formatRelative(agent.lastActivityAt)}
@@ -752,7 +765,7 @@ export const TeamDashboardPage: React.FC = () => {
                     </div>
                     {accomplishments.length === 0 ? (
                       <div className="standup-empty">
-                        No completed deliverables yet — ready for a task brief.
+                        No completed deliverables yet.
                       </div>
                     ) : (
                       <ul className="standup-items">

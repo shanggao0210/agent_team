@@ -1,138 +1,49 @@
 import React from 'react';
 import {
-  Activity,
   AlertCircle,
   CheckCircle2,
-  Clock,
-  PauseCircle,
-  Wifi,
-  WifiOff,
   XCircle,
-  HelpCircle,
 } from 'lucide-react';
 import type {
   AgentLifecycle,
-  ExecutionState,
-  RunState,
+  RunRecord,
   RuntimeConnectivity,
 } from '../types/domain';
+import { isActiveRunState, needsApproval, type AgentStatus } from '../utils/performance';
+import { agentIndicators, indicators } from './agentIndicators';
 
-export const LifecycleBadge: React.FC<{ lifecycle: AgentLifecycle }> = ({ lifecycle }) => {
-  switch (lifecycle) {
-    case 'active':
-      return (
-        <span className="badge badge-success" title="Agent lifecycle">
-          <CheckCircle2 size={12} aria-hidden="true" /> Active
-        </span>
-      );
-    case 'draft':
-      return (
-        <span className="badge badge-info" title="Agent lifecycle">
-          <Clock size={12} aria-hidden="true" /> Draft
-        </span>
-      );
-    case 'paused':
-      return (
-        <span className="badge badge-warning" title="Agent lifecycle">
-          <PauseCircle size={12} aria-hidden="true" /> Paused
-        </span>
-      );
-    case 'archived':
-      return (
-        <span className="badge badge-neutral" title="Agent lifecycle">
-          Archived
-        </span>
-      );
+function Indicator({ kind, title }: { kind: keyof typeof indicators; title: string }) {
+  const { label, Icon, tone } = indicators[kind];
+  const historical = kind === 'failed' || kind === 'interrupted';
+  return (
+    <span className={`agent-indicator ${historical ? 'last-run-issue' : 'badge'} badge-${tone}`} title={title}>
+      <Icon size={12} aria-hidden="true" fill={kind === 'available' ? 'currentColor' : 'none'} /> {label}
+    </span>
+  );
+}
+
+export function LifecycleBadge({ lifecycle }: { lifecycle: AgentLifecycle }) {
+  return <Indicator kind={lifecycle} title="Agent lifecycle" />;
+}
+
+export function ConnectivityBadge({ connectivity }: { connectivity: RuntimeConnectivity }) {
+  return <Indicator kind={connectivity} title="Runtime connectivity" />;
+}
+
+export function AgentStatusBadges({ status, compact }: { status: AgentStatus; compact?: boolean }) {
+  return agentIndicators(status, compact).map(kind => {
+    const title = kind === status.lifecycle ? 'Agent lifecycle'
+      : kind === status.connectivity || kind === 'unready' ? 'Runtime connectivity'
+      : kind === status.lastIssue ? 'Last finished run' : 'Current work';
+    return <Indicator key={kind} kind={kind} title={title} />;
+  });
+}
+
+export const RunStateBadge: React.FC<{ run: RunRecord }> = ({ run }) => {
+  if (isActiveRunState(run.state)) {
+    return <Indicator kind={needsApproval(run) ? 'approval' : run.state} title="Run state" />;
   }
-};
-
-export const ConnectivityBadge: React.FC<{ connectivity: RuntimeConnectivity }> = ({
-  connectivity,
-}) => {
-  switch (connectivity) {
-    case 'online':
-      return (
-        <span className="badge badge-success" title="Runtime connectivity">
-          <Wifi size={12} aria-hidden="true" /> Online
-        </span>
-      );
-    case 'offline':
-      return (
-        <span className="badge badge-danger" title="Runtime connectivity">
-          <WifiOff size={12} aria-hidden="true" /> Offline
-        </span>
-      );
-    case 'unknown':
-      return (
-        <span className="badge badge-warning" title="Runtime connectivity">
-          <HelpCircle size={12} aria-hidden="true" /> Unknown
-        </span>
-      );
-  }
-};
-
-export const ExecutionBadge: React.FC<{ state: ExecutionState }> = ({ state }) => {
-  switch (state) {
-    case 'running':
-      return (
-        <span className="badge badge-info" title="Execution state">
-          <Activity size={12} aria-hidden="true" /> Running
-        </span>
-      );
-    case 'waiting':
-      return (
-        <span className="badge badge-warning" title="Execution state">
-          <Clock size={12} aria-hidden="true" /> Waiting
-        </span>
-      );
-    case 'blocked':
-      return (
-        <span className="badge badge-warning" title="Execution state">
-          <AlertCircle size={12} aria-hidden="true" /> Blocked
-        </span>
-      );
-    case 'failed':
-      return (
-        <span className="badge badge-danger" title="Execution state">
-          <XCircle size={12} aria-hidden="true" /> Failed
-        </span>
-      );
-    case 'idle':
-    default:
-      return (
-        <span className="badge badge-neutral" title="Execution state">
-          Idle
-        </span>
-      );
-  }
-};
-
-export const RunStateBadge: React.FC<{ state: RunState }> = ({ state }) => {
-  switch (state) {
-    case 'queued':
-      return (
-        <span className="badge badge-neutral">
-          <Clock size={12} aria-hidden="true" /> Queued
-        </span>
-      );
-    case 'running':
-      return (
-        <span className="badge badge-info">
-          <Activity size={12} aria-hidden="true" /> Running
-        </span>
-      );
-    case 'waiting':
-      return (
-        <span className="badge badge-warning">
-          <Clock size={12} aria-hidden="true" /> Waiting
-        </span>
-      );
-    case 'cancelling':
-      return (
-        <span className="badge badge-warning">
-          <Clock size={12} aria-hidden="true" /> Cancelling…
-        </span>
-      );
+  switch (run.state) {
     case 'completed':
       return (
         <span className="badge badge-success">

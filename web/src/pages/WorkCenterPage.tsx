@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -11,6 +11,7 @@ import {
   Layers,
   ListFilter,
   Pause,
+  Pencil,
   Play,
   Plus,
   Search,
@@ -26,7 +27,8 @@ import { AssignTaskModal } from '../components/AssignTaskModal';
 import { WorkspacePicker } from '../components/WorkspacePicker';
 import { readWorkspace, workspaceLabel } from '../utils/workspace';
 import { RunDetailPanel } from '../components/RunDetailPanel';
-import { ConnectivityBadge, RunStateBadge } from '../components/StatusBadge';
+import { CopyRunLink, RunLogs } from '../components/RunTools';
+import { AgentStatusBadges, ConnectivityBadge, RunStateBadge } from '../components/StatusBadge';
 import { getToolLabel, HOSTED_TASK_EXAMPLE, LOCAL_TASK_PATH } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type {
@@ -34,13 +36,26 @@ import type {
   RunRecord,
   RunApproval,
   ScheduleFrequency,
+  ScheduleRecord,
   TaskPriority,
 } from '../types/domain';
-import { formatDuration, isActiveRunState } from '../utils/performance';
+import { formatDuration, getAgentStatus, isActiveRunState } from '../utils/performance';
+import { nextOccurrence, scheduleWeekday, weekdays } from '../utils/schedule';
 
-function defaultScheduleTime() {
-  const next = new Date(Date.now() + 3_600_000);
+function defaultScheduleTime(next = new Date(Date.now() + 3_600_000)) {
   return new Date(next.getTime() - next.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+function RunDuration({ startedAt }: { startedAt: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = now - Date.parse(startedAt);
+  return <span title={`Started ${new Date(startedAt).toLocaleString()}`}>
+    <Clock size={13} aria-hidden="true" /> Elapsed <strong>{elapsed < 1000 ? '<1s' : formatDuration(elapsed)}</strong>
+  </span>;
 }
 
 function formatCountdown(iso: string): string {
@@ -106,6 +121,8 @@ function ApprovalPanel({ approval }: { approval: RunApproval }) {
 export const WorkCenterPage: React.FC = () => {
   const {
     agents,
+    agentStatuses,
+    availableAgents,
     runtimes,
     isHostedBackend,
     runtimeTypeLabels,
@@ -114,12 +131,12 @@ export const WorkCenterPage: React.FC = () => {
     schedules,
     activeWorkTab,
     setActiveWorkTab,
-    selectedRunId,
+    workRoute,
     setSelectedRunId,
+    setWorkFilters,
     openRunInWorkCenter,
-    startTask,
     cancelRun,
-    createSchedule,
+    saveSchedule,
     toggleScheduleEnabled,
     deleteSchedule,
     triggerScheduleNow,
@@ -127,56 +144,72 @@ export const WorkCenterPage: React.FC = () => {
   } = useAppStore();
 
   const activeAgents = agents.filter((a) => a.lifecycle === 'active');
+  const { runId: selectedRunId, filters: workFilters } = workRoute;
 
   const [feedback, setFeedback] = useState<{
     type: 'info' | 'danger' | 'success';
     text: string;
   } | null>(null);
 
-  // Current view state
-  const [expandedCurrentRunIds, setExpandedCurrentRunIds] = useState<Record<string, boolean>>({});
   const [liveTraceMode, setLiveTraceMode] = useState<'split' | 'console' | 'milestones'>('split');
   const [showAllLiveEvents, setShowAllLiveEvents] = useState(false);
-  const [quickBriefAgent, setQuickBriefAgent] = useState<AgentDefinition | null>(null);
-  const [showAssignModal, setShowAssignModal] = useState(false);
+  const [openTraces, setOpenTraces] = useState<string[]>([]);
+  const [assignment, setAssignment] = useState<AgentDefinition | null>(null);
+  const {
+    historyAgent, outcome: histStateFilter, search: histSearch, grouped: histGroupByAgent,
+    scheduleAgent: scheduledAgentId, scheduleType: futureTypeFilter,
+  } = workFilters;
+  const histAgentFilter = agents.some(a => a.id === historyAgent) ? historyAgent : 'all';
+  const futureAgentFilter = agents.some(a => a.id === scheduledAgentId) ? scheduledAgentId : 'all';
 
-  // Assign modal form state (general picker)
-  const [assignAgentId, setAssignAgentId] = useState(activeAgents[0]?.id ?? '');
-  const selectedAssignAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
-  const compatibleRuntimes = runtimes.filter(
-    (r) => r.isMvpSupported && r.type === selectedAssignAgent?.runtimeType
-  );
-  const [assignRuntimeId, setAssignRuntimeId] = useState(
-    selectedAssignAgent?.defaultRuntimeId ?? compatibleRuntimes[0]?.id ?? ''
-  );
-  const [assignObjective, setAssignObjective] = useState('');
-  const [customInputs, setCustomInputs] = useState<string>();
-  const assignedRuntime = compatibleRuntimes.find(r => r.id === assignRuntimeId);
-  const isHostedSimulation = assignedRuntime?.type === 'hosted_simulator';
-  const assignInputs = customInputs ?? (isHostedBackend ? '' : LOCAL_TASK_PATH);
-  const [assignPriority, setAssignPriority] = useState<TaskPriority>('normal');
-
-  // Historical view state
-  const [histAgentFilter, setHistAgentFilter] = useState<string>('all');
-  const [histStateFilter, setHistStateFilter] = useState('all');
-  const [histSearch, setHistSearch] = useState('');
-  const [histGroupByAgent, setHistGroupByAgent] = useState(true);
-
-  // Future view state
-  const [futureAgentFilter, setFutureAgentFilter] = useState<string>('all');
-  const [futureTypeFilter, setFutureTypeFilter] = useState<'all' | 'once' | 'recurring' | 'paused'>('all');
   const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [editing, setEditing] = useState<ScheduleRecord>();
+  const [deleting, setDeleting] = useState<ScheduleRecord>();
+  const [pending, setPending] = useState(false);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
   const [schedName, setSchedName] = useState('');
   const [schedObjective, setSchedObjective] = useState('');
   const [schedInputs, setSchedInputs] = useState('');
   const [schedAgentId, setSchedAgentId] = useState(activeAgents[0]?.id ?? '');
   const scheduleAgent = activeAgents.find(a => a.id === schedAgentId);
-  const scheduleRuntime = runtimes.find(r => r.isMvpSupported && r.id === scheduleAgent?.defaultRuntimeId);
+  const runtimeId = editing && editing.agentId === schedAgentId ? editing.runtimeId : scheduleAgent?.defaultRuntimeId;
+  const scheduleRuntime = runtimes.find(r => r.isMvpSupported && r.id === runtimeId && r.type === scheduleAgent?.runtimeType);
   const [schedPriority, setSchedPriority] = useState<TaskPriority>('normal');
   const [schedFrequency, setSchedFrequency] = useState<ScheduleFrequency>('once');
+  const [weekday, setWeekday] = useState(0);
   const [schedRunAt, setSchedRunAt] = useState(defaultScheduleTime);
+  const [previewTime, setPreviewTime] = useState(() => new Date());
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const scheduleZone = editing?.timezone && editing.timezone !== 'Local' ? editing.timezone : timezone;
+  const displayZone = schedFrequency === 'once' ? timezone : scheduleZone;
+  const dayOfWeek = schedFrequency === 'weekly' ? weekday : undefined;
+  const nextRun = useMemo(() => showScheduleModal
+    ? nextOccurrence(schedFrequency, schedRunAt, previewTime, dayOfWeek, scheduleZone) : null,
+    [showScheduleModal, schedFrequency, schedRunAt, previewTime, dayOfWeek, scheduleZone]);
 
-  // Partition runs into Current (active) vs Historical (terminal)
+  useEffect(() => {
+    if (!showScheduleModal) return;
+    const timer = window.setTimeout(() => setPreviewTime(new Date()), 60_000 - Date.now() % 60_000);
+    return () => window.clearTimeout(timer);
+  }, [showScheduleModal, previewTime]);
+
+  const openSchedule = (schedule?: ScheduleRecord) => {
+    setEditing(schedule);
+    setSchedName(schedule?.name ?? '');
+    setSchedObjective(schedule?.objective ?? '');
+    setSchedInputs(schedule?.inputs ?? '');
+    setSchedPriority(schedule?.priority ?? 'normal');
+    setSchedAgentId(schedule?.agentId ?? activeAgents[0]?.id ?? '');
+    setSchedFrequency(schedule?.frequency ?? 'once');
+    setWeekday(schedule ? scheduleWeekday(schedule) : new Date().getDay());
+    setSchedRunAt(!schedule ? defaultScheduleTime()
+      : schedule.frequency === 'once' ? defaultScheduleTime(new Date(schedule.nextOccurrenceAt))
+      : schedule.frequency === 'hourly' ? `00:${schedule.runAt.slice(-2)}` : schedule.runAt);
+    setPreviewTime(new Date());
+    setFeedback(null);
+    setShowScheduleModal(true);
+  };
+
   const currentRuns = useMemo(
     () =>
       runs
@@ -193,12 +226,13 @@ export const WorkCenterPage: React.FC = () => {
     [runs]
   );
 
-  const workingAgentIds = useMemo(
-    () => new Set(currentRuns.map((r) => r.agentId)),
-    [currentRuns]
-  );
-
-  const idleActiveAgents = activeAgents.filter(a => !workingAgentIds.has(a.id));
+  const selectedCard = useRef<HTMLElement>(null);
+  const selectedCurrentId = currentRuns.find(run => run.id === selectedRunId)?.id;
+  useEffect(() => {
+    if (activeWorkTab !== 'active' || !selectedCurrentId) return;
+    selectedCard.current?.focus({ preventScroll: true });
+    selectedCard.current?.scrollIntoView({ block: 'start' });
+  }, [activeWorkTab, selectedCurrentId, workRoute]);
 
   // Filtered historical runs
   const filteredHistoricalRuns = useMemo(() => {
@@ -237,12 +271,9 @@ export const WorkCenterPage: React.FC = () => {
     return groups;
   }, [filteredHistoricalRuns, agents]);
 
-  const selectedHistoricalRun = useMemo(() => {
-    if (filteredHistoricalRuns.length === 0) return null;
-    return (
-      filteredHistoricalRuns.find((r) => r.id === selectedRunId) ?? filteredHistoricalRuns[0]
-    );
-  }, [filteredHistoricalRuns, selectedRunId]);
+  const selectedHistoricalRun = selectedRunId
+    ? historicalRuns.find(run => run.id === selectedRunId) : filteredHistoricalRuns[0];
+  const selectedOutsideFilter = selectedHistoricalRun && !filteredHistoricalRuns.includes(selectedHistoricalRun);
 
   // Filtered future tasks sorted chronologically
   const filteredFutureSchedules = useMemo(() => {
@@ -260,80 +291,64 @@ export const WorkCenterPage: React.FC = () => {
       );
   }, [schedules, futureAgentFilter, futureTypeFilter]);
 
-  const handleAssignAgentSelect = (nextId: string) => {
-    setAssignAgentId(nextId);
-    const ag = agents.find((a) => a.id === nextId);
-    if (ag) setAssignRuntimeId(ag.defaultRuntimeId);
+  const openAssignment = () => {
+    setFeedback(null);
+    setAssignment(availableAgents[0] ?? activeAgents[0]);
   };
 
-  const handleCreateTask = async (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveSchedule = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const targetAgent = agents.find((a) => a.id === assignAgentId) ?? activeAgents[0];
-    if (!targetAgent) {
-      setFeedback({ type: 'danger', text: 'No active agent available to take this task.' });
-      return;
-    }
-    if (!assignObjective.trim()) {
-      setFeedback({ type: 'danger', text: 'Describe what you want your teammate to work on.' });
-      return;
-    }
-    const res = await startTask({
-      objective: assignObjective,
-      inputs: assignInputs,
-      ...readWorkspace(e.currentTarget),
-      agentId: targetAgent.id,
-      runtimeId: assignRuntimeId || targetAgent.defaultRuntimeId,
-      priority: assignPriority,
-    });
-    if (!res.ok) {
-      setFeedback({ type: 'danger', text: res.error });
-      return;
-    }
-    setAssignObjective('');
-    if (isHostedBackend) setCustomInputs(undefined);
-    setShowAssignModal(false);
-    setFeedback({
-      type: 'success',
-      text: `Assigned task to ${targetAgent.name}. Tracking live in Current view.`,
-    });
-    setActiveWorkTab('current');
-    setExpandedCurrentRunIds((prev) => ({ ...prev, [res.run.id]: true }));
-  };
-
-  const handleCreateSchedule = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const ag = agents.find((a) => a.id === schedAgentId) ?? activeAgents[0];
-    if (!schedName.trim() || !schedObjective.trim() || !ag) {
+    if (pending) return;
+    if (!schedName.trim() || !schedObjective.trim() || !scheduleAgent || !scheduleRuntime) {
       setFeedback({
         type: 'danger',
         text: 'Provide a task title, objective, and assigned agent.',
       });
       return;
     }
-    const created = await createSchedule({
+    const next = nextOccurrence(schedFrequency, schedRunAt, new Date(), dayOfWeek, scheduleZone);
+    if (!next) {
+      setFeedback({ type: 'danger', text: 'Choose a valid future time.' });
+      return;
+    }
+    setPending(true);
+    const saved = await saveSchedule({
       name: schedName,
       objective: schedObjective,
       inputs: schedInputs,
       ...readWorkspace(e.currentTarget),
-      agentId: ag.id,
-      runtimeId: ag.defaultRuntimeId,
+      agentId: scheduleAgent.id,
+      runtimeId: scheduleRuntime.id,
       priority: schedPriority,
       frequency: schedFrequency,
-      runAt: isHostedBackend && schedFrequency === 'once' ? new Date(schedRunAt).toISOString() : schedRunAt,
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local',
-    }).catch((e: unknown) => {
+      dayOfWeek,
+      runAt: schedFrequency === 'once' ? next.toISOString() : schedRunAt,
+      timezone: scheduleZone,
+    }, editing?.id).catch((e: unknown) => {
       setFeedback({ type: 'danger', text: e instanceof Error ? e.message : 'Could not schedule task.' });
       return null;
     });
-    if (!created) return;
-    setSchedName('');
-    setSchedObjective('');
-    setSchedInputs('');
+    setPending(false);
+    if (!saved) return;
     setShowScheduleModal(false);
     setFeedback({
       type: 'success',
-      text: `Scheduled "${created.name}" (${formatFrequencyLabel(created.frequency)}) for ${ag.name}.`,
+      text: `${editing ? 'Updated' : 'Scheduled'} "${saved.name}" for ${scheduleAgent.name}.${saved.enabled ? '' : ' Schedule remains paused.'}`,
     });
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting || pending) return;
+    setPending(true);
+    try {
+      await deleteSchedule(deleting.id);
+      deleteDialog.current?.close();
+      setFeedback({ type: 'success', text: `Deleted "${deleting.name}".` });
+    } catch (error) {
+      setFeedback({ type: 'danger', text: error instanceof Error ? error.message : 'Could not delete schedule.' });
+    } finally {
+      setPending(false);
+    }
   };
 
   const renderHistoricalRunItem = (run: RunRecord, showAgentAvatar: boolean) => {
@@ -363,7 +378,7 @@ export const WorkCenterPage: React.FC = () => {
                 size={26}
               />
             )}
-            <RunStateBadge state={run.state} />
+            <RunStateBadge run={run} />
             {showAgentAvatar && (
               <strong style={{ fontSize: 12.5 }}>{agent?.name ?? run.agentId}</strong>
             )}
@@ -376,7 +391,7 @@ export const WorkCenterPage: React.FC = () => {
           </span>
         </div>
 
-        <div className="history-run-title">{task?.objective ?? run.taskId}</div>
+        <div className="history-run-title task-objective">{task?.objective ?? run.taskId}</div>
 
         <div className="row" style={{ gap: 10, fontSize: 11.5, color: 'var(--text-muted)' }}>
           <span>
@@ -411,8 +426,8 @@ export const WorkCenterPage: React.FC = () => {
   };
 
   return (
-    <div className="page-content">
-      {feedback && (
+    <div className="page-content work-center">
+      {feedback && !showScheduleModal && !deleting && (
         <div
           className={`banner ${
             feedback.type === 'danger'
@@ -434,69 +449,63 @@ export const WorkCenterPage: React.FC = () => {
         </div>
       )}
 
-      {/* Three Work Center Tabs: Current | Historical | Future */}
+      {selectedRunId && !runs.some(run => run.id === selectedRunId) && (
+        <div role="alert" className="banner banner-warning">
+          This run was not found in this workspace.
+          <button className="btn btn-sm" onClick={() => setSelectedRunId(null)}>Dismiss</button>
+        </div>
+      )}
+
       <div className="row-between">
         <div className="tabs" role="tablist" aria-label="Work Center views">
           <button
             type="button"
             role="tab"
-            aria-selected={activeWorkTab === 'current'}
-            className={`tab-btn ${activeWorkTab === 'current' ? 'active' : ''}`}
-            onClick={() => setActiveWorkTab('current')}
+            aria-selected={activeWorkTab === 'active'}
+            className={`tab-btn ${activeWorkTab === 'active' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('active')}
           >
             <Activity size={14} aria-hidden="true" />
-            Current ({currentRuns.length})
+            Active ({currentRuns.length})
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={activeWorkTab === 'historical'}
-            className={`tab-btn ${activeWorkTab === 'historical' ? 'active' : ''}`}
-            onClick={() => setActiveWorkTab('historical')}
+            aria-selected={activeWorkTab === 'history'}
+            className={`tab-btn ${activeWorkTab === 'history' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('history')}
           >
             <History size={14} aria-hidden="true" />
-            Historical ({historicalRuns.length})
+            History ({historicalRuns.length})
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={activeWorkTab === 'future'}
-            className={`tab-btn ${activeWorkTab === 'future' ? 'active' : ''}`}
-            onClick={() => setActiveWorkTab('future')}
+            aria-selected={activeWorkTab === 'scheduled'}
+            className={`tab-btn ${activeWorkTab === 'scheduled' ? 'active' : ''}`}
+            onClick={() => setActiveWorkTab('scheduled')}
           >
             <CalendarClock size={14} aria-hidden="true" />
-            Future ({schedules.length})
+            Scheduled ({schedules.length})
           </button>
         </div>
 
         <div className="row">
-          {activeWorkTab === 'future' ? (
+          {activeWorkTab === 'scheduled' ? (
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={activeAgents.length === 0}
-              onClick={() => {
-                setSchedAgentId(activeAgents[0]?.id ?? '');
-                setFeedback(null);
-                setShowScheduleModal(true);
-              }}
+              onClick={() => openSchedule()}
             >
-              <Plus size={14} aria-hidden="true" /> Schedule Future Task
+              <Plus size={14} aria-hidden="true" /> Schedule Task
             </button>
           ) : (
             <button
               type="button"
               className="btn btn-primary btn-sm"
               disabled={activeAgents.length === 0}
-              onClick={() => {
-                const defaultAg = activeAgents[0];
-                if (defaultAg) {
-                  setAssignAgentId(defaultAg.id);
-                  setAssignRuntimeId(defaultAg.defaultRuntimeId);
-                }
-                setFeedback(null);
-                setShowAssignModal(true);
-              }}
+              onClick={openAssignment}
             >
               <Send size={13} aria-hidden="true" /> Assign Task
             </button>
@@ -504,24 +513,23 @@ export const WorkCenterPage: React.FC = () => {
         </div>
       </div>
 
-      {/* ================= TAB 1: CURRENT VIEW ================= */}
-      {activeWorkTab === 'current' && (
+      {activeWorkTab === 'active' && (
         <>
           <section className="card" aria-label="Active tasks currently running">
             <div className="card-header">
               <div>
                 <h2 className="card-title">
-                  Currently In Progress ({currentRuns.length})
+                  Active Tasks ({currentRuns.length})
                 </h2>
                 <p className="card-subtitle">
-                  Live view of which agent is actively working on which task right now.
+                  Open a live trace to follow milestones and search console output.
                 </p>
               </div>
               {historicalRuns.length > 0 && (
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setActiveWorkTab('historical')}
+                  onClick={() => setActiveWorkTab('history')}
                 >
                   View Completed Runs <ArrowUpRight size={12} aria-hidden="true" />
                 </button>
@@ -532,24 +540,25 @@ export const WorkCenterPage: React.FC = () => {
               <div className="empty-state">
                 <h3>No tasks running right now</h3>
                 <p>
-                  All active agents are currently available. Assign a new task or trigger a future
-                  scheduled routine.
+                  {availableAgents.length > 0
+                    ? 'Assign a new task or trigger a scheduled routine.'
+                    : 'No agents are ready to start a task immediately.'}
                 </p>
                 <div className="row" style={{ justifyContent: 'center' }}>
                   <button
                     type="button"
                     className="btn btn-primary"
                     disabled={activeAgents.length === 0}
-                    onClick={() => { setFeedback(null); setShowAssignModal(true); }}
+                    onClick={openAssignment}
                   >
-                    <Send size={14} aria-hidden="true" /> Assign Task Now
+                    <Send size={14} aria-hidden="true" /> Assign Task
                   </button>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => setActiveWorkTab('future')}
+                    onClick={() => setActiveWorkTab('scheduled')}
                   >
-                    Browse Future Tasks
+                    Browse Scheduled Tasks
                   </button>
                 </div>
               </div>
@@ -560,7 +569,8 @@ export const WorkCenterPage: React.FC = () => {
                   const agent = agents.find((a) => a.id === run.agentId);
                   const runtime = runtimes.find((r) => r.id === run.runtimeId);
                   const latestEvent = run.events[run.events.length - 1];
-                  const isExpanded = !!expandedCurrentRunIds[run.id];
+                  const isSelected = selectedCurrentId === run.id;
+                  const isExpanded = isSelected || openTraces.includes(run.id);
                   const canCancel =
                     run.state === 'queued' ||
                     run.state === 'running' ||
@@ -569,11 +579,13 @@ export const WorkCenterPage: React.FC = () => {
                   return (
                     <article
                       key={run.id}
-                      className="current-task-card"
+                      ref={isSelected ? selectedCard : undefined}
+                      tabIndex={-1}
+                      className={`current-task-card${isSelected ? ' selected' : ''}`}
                       aria-label={`Active task for ${agent?.name ?? run.agentId}`}
                     >
                       <div className="row-between" style={{ alignItems: 'flex-start' }}>
-                        <div className="row" style={{ gap: 14, flexWrap: 'nowrap' }}>
+                        <div className="row" style={{ gap: 14, alignItems: 'flex-start', flexWrap: 'nowrap' }}>
                           {agent && (
                             <AgentAvatar
                               name={agent.name}
@@ -581,10 +593,7 @@ export const WorkCenterPage: React.FC = () => {
                               accentColor={agent.accentColor}
                               avatarStyle={agent.avatarStyle}
                               size={48}
-                              lifecycle={agent.lifecycle}
-                              connectivity={runtime?.connectivity}
-                              executionState={run.state === 'waiting' ? 'waiting' : 'running'}
-                              showPresence
+                              status={getAgentStatus(agent, runtime, run)}
                             />
                           )}
                           <div>
@@ -593,12 +602,12 @@ export const WorkCenterPage: React.FC = () => {
                                 {agent?.name ?? run.agentId}
                               </strong>
                               {agent && <span className="muted">{agent.role}</span>}
-                              <RunStateBadge state={run.state} />
+                              <RunStateBadge run={run} />
                               {task?.priority === 'high' && (
                                 <span className="badge badge-danger">High Priority</span>
                               )}
                             </div>
-                            <h3 className="card-title" style={{ fontSize: 15.5 }}>
+                            <h3 className="card-title task-objective" style={{ fontSize: 15.5 }}>
                               {task?.objective ?? run.taskId}
                             </h3>
                             {task?.inputs && (
@@ -613,12 +622,18 @@ export const WorkCenterPage: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            onClick={() =>
-                              setExpandedCurrentRunIds((prev) => ({
-                                ...prev,
-                                [run.id]: !prev[run.id],
-                              }))
-                            }
+                            aria-expanded={isExpanded}
+                            onClick={() => {
+                              if (isExpanded) {
+                                setOpenTraces(ids => ids.filter(id => id !== run.id));
+                                if (isSelected) setSelectedRunId(null);
+                              } else {
+                                if (selectedCurrentId && !openTraces.includes(selectedCurrentId)) {
+                                  setOpenTraces(ids => [...ids, selectedCurrentId]);
+                                }
+                                setSelectedRunId(run.id);
+                              }
+                            }}
                           >
                             <Terminal size={12} aria-hidden="true" />
                             {isExpanded ? 'Hide Live Trace' : 'Live Trace'}
@@ -628,6 +643,7 @@ export const WorkCenterPage: React.FC = () => {
                               <ChevronDown size={13} aria-hidden="true" />
                             )}
                           </button>
+                          <CopyRunLink runId={run.id} />
                           {canCancel && (
                             <button
                               type="button"
@@ -649,15 +665,17 @@ export const WorkCenterPage: React.FC = () => {
                       {run.state === 'waiting' && run.dispatch?.approval && (
                         <ApprovalPanel key={run.dispatch.approval.request.digest} approval={run.dispatch.approval} />
                       )}
-                      <div className="desk-bubble" style={{ marginTop: 12 }}>
+                      <div className="row active-run-meta">
+                        <RunDuration startedAt={run.startedAt} />
+                        <span>Runner <strong>{runtime?.name ?? runtimeTypeLabels[run.runtimeType]}</strong></span>
+                        <ConnectivityBadge connectivity={runtime?.connectivity ?? 'unknown'} />
+                        {task?.workspace && <span>Workspace: {workspaceLabel(task)}</span>}
+                        {run.state === 'queued' && run.dispatch && !run.dispatch.attemptId &&
+                          <span>Queued until {new Date(run.dispatch.queueUntil).toLocaleString()}</span>}
+                      </div>
+                      <div className="desk-bubble">
                         <div className="desk-bubble-label">
-                          <span>
-                            Latest milestone ·{' '}
-                            {runtime?.name ?? runtimeTypeLabels[run.runtimeType]}
-                            {task?.workspace && <span style={{ textTransform: 'none', overflowWrap: 'anywhere' }}> · {workspaceLabel(task)}</span>}
-                            {run.state === 'queued' && run.dispatch && !run.dispatch.attemptId &&
-                              ` · Queued until ${new Date(run.dispatch.queueUntil).toLocaleString()}`}
-                          </span>
+                          <span>Latest activity · {new Date(latestEvent?.timestamp ?? run.startedAt).toLocaleString()}</span>
                           <span>Started {new Date(run.startedAt).toLocaleTimeString()}</span>
                         </div>
                         <div className="row-between">
@@ -762,9 +780,7 @@ export const WorkCenterPage: React.FC = () => {
                                   <div className="stat-label" style={{ marginBottom: 8 }}>
                                     Live Console Output ({run.logs.length} lines)
                                   </div>
-                                  <pre className="terminal-box live-console-box">
-                                    {run.logs.join('\n')}
-                                  </pre>
+                                  <RunLogs logs={run.logs} />
                                 </div>
                               )}
                             </div>
@@ -783,10 +799,10 @@ export const WorkCenterPage: React.FC = () => {
             <div className="card-header">
               <div>
                 <h2 className="card-title">
-                  Available Agents ({idleActiveAgents.length})
+                  Available Agents ({availableAgents.length})
                 </h2>
                 <p className="card-subtitle">
-                  Active teammates not currently running a task — ready for immediate delegation.
+                  Active teammates with a ready runner and no work in progress.
                 </p>
               </div>
             </div>
@@ -802,13 +818,13 @@ export const WorkCenterPage: React.FC = () => {
                   Open Agent Roster
                 </button>
               </div>
-            ) : idleActiveAgents.length === 0 ? (
+            ) : availableAgents.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>
-                Every active teammate is currently working on a task above.
+                Check active tasks and runner status in Execution Environments.
               </p>
             ) : (
               <div className="idle-agent-grid">
-                {idleActiveAgents.map((member) => {
+                {availableAgents.map((member) => {
                   const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
                   return (
                     <div key={member.id} className="idle-agent-card">
@@ -819,14 +835,15 @@ export const WorkCenterPage: React.FC = () => {
                           accentColor={member.accentColor}
                           avatarStyle={member.avatarStyle}
                           size={38}
-                          lifecycle={member.lifecycle}
-                          connectivity={rt?.connectivity}
-                          executionState="idle"
-                          showPresence
+                          status={agentStatuses[member.id]}
+                          decorative
                         />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 700, fontSize: 14 }}>{member.name}</div>
                           <div className="muted">{member.role}</div>
+                          <div className="row">
+                            <AgentStatusBadges status={agentStatuses[member.id]} compact />
+                          </div>
                         </div>
                       </div>
                       <div className="row" style={{ gap: 8 }}>
@@ -834,9 +851,9 @@ export const WorkCenterPage: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => setQuickBriefAgent(member)}
+                          onClick={() => setAssignment(member)}
                         >
-                          <Send size={12} aria-hidden="true" /> Brief
+                          <Send size={12} aria-hidden="true" /> Assign Task
                         </button>
                       </div>
                     </div>
@@ -848,8 +865,7 @@ export const WorkCenterPage: React.FC = () => {
         </>
       )}
 
-      {/* ================= TAB 2: HISTORICAL VIEW (WITH MERGED RUN DETAIL) ================= */}
-      {activeWorkTab === 'historical' && (
+      {activeWorkTab === 'history' && (
         <>
           <div className="card" style={{ padding: '14px 18px' }}>
             <div className="filter-bar">
@@ -873,7 +889,7 @@ export const WorkCenterPage: React.FC = () => {
                     aria-label="Search historical tasks"
                     placeholder="Search completed tasks or run IDs…"
                     value={histSearch}
-                    onChange={(e) => setHistSearch(e.target.value)}
+                    onChange={(e) => setWorkFilters({ search: e.target.value })}
                   />
                 </div>
 
@@ -882,7 +898,7 @@ export const WorkCenterPage: React.FC = () => {
                   style={{ width: 'auto' }}
                   aria-label="Filter historical runs by agent"
                   value={histAgentFilter}
-                  onChange={(e) => setHistAgentFilter(e.target.value)}
+                  onChange={(e) => setWorkFilters({ historyAgent: e.target.value })}
                 >
                   <option value="all">All Agents ({historicalRuns.length})</option>
                   {agents.map((a) => {
@@ -900,11 +916,7 @@ export const WorkCenterPage: React.FC = () => {
                   style={{ width: 'auto' }}
                   aria-label="Filter historical runs by status"
                   value={histStateFilter}
-                  onChange={(e) =>
-                    setHistStateFilter(
-                      e.target.value
-                    )
-                  }
+                  onChange={(e) => setWorkFilters({ outcome: e.target.value })}
                 >
                   <option value="all">All outcomes</option>
                   <option value="completed">Completed</option>
@@ -918,7 +930,7 @@ export const WorkCenterPage: React.FC = () => {
                 <button
                   type="button"
                   className={`btn btn-sm ${histGroupByAgent ? 'btn-primary' : ''}`}
-                  onClick={() => setHistGroupByAgent((v) => !v)}
+                  onClick={() => setWorkFilters({ grouped: !histGroupByAgent })}
                 >
                   {histGroupByAgent ? (
                     <>
@@ -934,7 +946,15 @@ export const WorkCenterPage: React.FC = () => {
             </div>
           </div>
 
-          {filteredHistoricalRuns.length === 0 ? (
+          {selectedOutsideFilter && (
+            <div className="banner banner-info">
+              This run is outside your history filters.
+              <button type="button" className="btn btn-sm" onClick={() => openRunInWorkCenter(selectedHistoricalRun)}>
+                Show in History
+              </button>
+            </div>
+          )}
+          {filteredHistoricalRuns.length === 0 && !selectedHistoricalRun ? (
             <div className="empty-state">
               <h3>No historical runs match your filter</h3>
               <p>
@@ -946,11 +966,7 @@ export const WorkCenterPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => {
-                    setHistAgentFilter('all');
-                    setHistStateFilter('all');
-                    setHistSearch('');
-                  }}
+                  onClick={() => setWorkFilters({ historyAgent: 'all', outcome: 'all', search: '' })}
                 >
                   Clear Filters
                 </button>
@@ -1008,12 +1024,10 @@ export const WorkCenterPage: React.FC = () => {
               <div className="history-detail-pane">
                 {selectedHistoricalRun && (
                   <RunDetailPanel
+                    key={selectedHistoricalRun.id}
                     run={selectedHistoricalRun}
                     onFeedback={setFeedback}
-                    onRetryStarted={(newRunId) => {
-                      setActiveWorkTab('current');
-                      setExpandedCurrentRunIds((prev) => ({ ...prev, [newRunId]: true }));
-                    }}
+                    onRetryStarted={openRunInWorkCenter}
                   />
                 )}
               </div>
@@ -1022,8 +1036,7 @@ export const WorkCenterPage: React.FC = () => {
         </>
       )}
 
-      {/* ================= TAB 3: FUTURE VIEW ================= */}
-      {activeWorkTab === 'future' && (
+      {activeWorkTab === 'scheduled' && (
         <>
           <div className="card" style={{ padding: '14px 18px' }}>
             <div className="filter-bar">
@@ -1031,9 +1044,9 @@ export const WorkCenterPage: React.FC = () => {
                 <select
                   className="select"
                   style={{ width: 'auto' }}
-                  aria-label="Filter future tasks by agent"
+                  aria-label="Filter scheduled tasks by agent"
                   value={futureAgentFilter}
-                  onChange={(e) => setFutureAgentFilter(e.target.value)}
+                  onChange={(e) => setWorkFilters({ scheduleAgent: e.target.value })}
                 >
                   <option value="all">All Agents ({schedules.length})</option>
                   {agents.map((a) => {
@@ -1049,15 +1062,11 @@ export const WorkCenterPage: React.FC = () => {
                 <select
                   className="select"
                   style={{ width: 'auto' }}
-                  aria-label="Filter future tasks by type"
+                  aria-label="Filter scheduled tasks by type"
                   value={futureTypeFilter}
-                  onChange={(e) =>
-                    setFutureTypeFilter(
-                      e.target.value as 'all' | 'once' | 'recurring' | 'paused'
-                    )
-                  }
+                  onChange={(e) => setWorkFilters({ scheduleType: e.target.value })}
                 >
-                  <option value="all">All future tasks</option>
+                  <option value="all">All scheduled tasks</option>
                   <option value="once">One-time assigned</option>
                   <option value="recurring">Recurring routines</option>
                   <option value="paused">Paused only</option>
@@ -1073,7 +1082,7 @@ export const WorkCenterPage: React.FC = () => {
 
           {filteredFutureSchedules.length === 0 ? (
             <div className="empty-state">
-              <h3>No future tasks scheduled</h3>
+              <h3>{schedules.length ? 'No schedules match these filters' : 'No tasks scheduled'}</h3>
               <p>
                 Schedule a one-time future assignment or recurring routine so your agents stay
                 proactive.
@@ -1082,9 +1091,9 @@ export const WorkCenterPage: React.FC = () => {
                 type="button"
                 className="btn btn-primary"
                 disabled={activeAgents.length === 0}
-                onClick={() => { setFeedback(null); setShowScheduleModal(true); }}
+                onClick={() => openSchedule()}
               >
-                <Plus size={14} aria-hidden="true" /> Schedule Future Task
+                <Plus size={14} aria-hidden="true" /> Schedule Task
               </button>
             </div>
           ) : (
@@ -1104,10 +1113,7 @@ export const WorkCenterPage: React.FC = () => {
                             accentColor={ag.accentColor}
                             avatarStyle={ag.avatarStyle}
                             size={40}
-                            lifecycle={ag.lifecycle}
-                            connectivity={rt?.connectivity}
-                            executionState={ag.executionState}
-                            showPresence
+                            status={agentStatuses[ag.id]}
                           />
                         )}
                         <div>
@@ -1145,7 +1151,7 @@ export const WorkCenterPage: React.FC = () => {
                       )}
                     </div>
 
-                    <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
+                    <p className="task-objective" style={{ margin: 0, fontSize: 13.5, color: 'var(--text-secondary)' }}>
                       {sc.objective}
                     </p>
 
@@ -1161,12 +1167,17 @@ export const WorkCenterPage: React.FC = () => {
                         <span>
                           {sc.frequency === 'once'
                             ? 'Scheduled one-time execution'
-                            : `Cadence: ${sc.frequency} (${sc.runAt})`}
+                            : sc.frequency === 'hourly'
+                            ? `Every hour at :${sc.runAt.slice(-2)}`
+                            : sc.frequency === 'weekly'
+                            ? `Every ${weekdays[scheduleWeekday(sc)]} at ${sc.runAt}`
+                            : `Daily at ${sc.runAt}`}
                         </span>
                         <span>{sc.timezone}</span>
                       </div>
                       <div style={{ fontWeight: 600 }}>
-                        Next run: {new Date(sc.nextOccurrenceAt).toLocaleString()}
+                        {sc.enabled ? 'Next run' : 'Scheduled time'}: {new Date(sc.nextOccurrenceAt).toLocaleString()}
+                        {sc.timezone !== timezone && ` (${timezone})`}
                       </div>
                       {sc.lastRunId && (
                         <div className="row-between" style={{ marginTop: 4 }}>
@@ -1199,23 +1210,23 @@ export const WorkCenterPage: React.FC = () => {
                           } else {
                             setFeedback({
                               type: 'success',
-                              text: `Started "${sc.name}" now. Tracking live in Current view.`,
+                              text: `Started "${sc.name}".`,
                             });
-                            setActiveWorkTab('current');
-                            setExpandedCurrentRunIds((prev) => ({
-                              ...prev,
-                              [res.run.id]: true,
-                            }));
+                            openRunInWorkCenter(res.run);
                           }
                         }}
                       >
                         <Play size={12} aria-hidden="true" /> Run Now
                       </button>
                       <div className="row">
+                        <button className="btn btn-sm" type="button" onClick={() => openSchedule(sc)}>
+                          <Pencil size={12} aria-hidden="true" /> Edit
+                        </button>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => toggleScheduleEnabled(sc.id)}
+                          onClick={() => toggleScheduleEnabled(sc.id).catch((error: unknown) =>
+                            setFeedback({ type: 'danger', text: error instanceof Error ? error.message : 'Could not change schedule.' }))}
                         >
                           <Pause size={12} aria-hidden="true" />{' '}
                           {sc.enabled ? 'Pause' : 'Resume'}
@@ -1224,7 +1235,11 @@ export const WorkCenterPage: React.FC = () => {
                           type="button"
                           className="btn btn-danger btn-sm"
                           aria-label={`Delete schedule ${sc.name}`}
-                          onClick={() => deleteSchedule(sc.id)}
+                          onClick={() => {
+                            setFeedback(null);
+                            setDeleting(sc);
+                            deleteDialog.current?.showModal();
+                          }}
                         >
                           <Trash2 size={12} aria-hidden="true" />
                         </button>
@@ -1238,198 +1253,61 @@ export const WorkCenterPage: React.FC = () => {
         </>
       )}
 
-      {/* Assign Task Modal (from Current / Historical toolbar) */}
-      {showAssignModal && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="wc-assign-title"
-          onClick={() => setShowAssignModal(false)}
-        >
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="card-header">
-              <div>
-                <h2 id="wc-assign-title" className="card-title">
-                  Assign Task Now
-                </h2>
-                <p className="card-subtitle">
-                  Hand off an immediate brief to an active agent. Live progress appears in Current.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                aria-label="Close assign task modal"
-                onClick={() => setShowAssignModal(false)}
-              >
-                <X size={16} aria-hidden="true" />
-              </button>
-            </div>
-
-            <form className="form-grid" onSubmit={handleCreateTask}>
-              <div className="field">
-                <label>Assign to Agent</label>
-                <div className="row">
-                  {activeAgents.map((member) => {
-                    const selected = member.id === (selectedAssignAgent?.id ?? '');
-                    const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
-                    return (
-                      <button
-                        key={member.id}
-                        type="button"
-                        onClick={() => handleAssignAgentSelect(member.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 9,
-                          padding: '7px 11px',
-                          borderRadius: 10,
-                          border: `1.5px solid ${
-                            selected ? 'var(--accent)' : 'var(--border-subtle)'
-                          }`,
-                          background: selected ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                          color: 'var(--text-primary)',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                        }}
-                      >
-                        <AgentAvatar
-                          name={member.name}
-                          initials={member.avatarInitials}
-                          accentColor={member.accentColor}
-                          avatarStyle={member.avatarStyle}
-                          size={28}
-                          lifecycle={member.lifecycle}
-                          connectivity={rt?.connectivity}
-                          executionState={member.executionState}
-                          showPresence
-                        />
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: 12.5 }}>{member.name}</div>
-                          <div className="muted" style={{ fontSize: 11 }}>
-                            {member.role}
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="field">
-                <label htmlFor="wc-modal-objective">Task Objective</label>
-                <textarea
-                  id="wc-modal-objective"
-                  className="textarea"
-                  placeholder={isHostedSimulation
-                    ? HOSTED_TASK_EXAMPLE.objective
-                    : `e.g., ${selectedAssignAgent?.name ?? 'Maya'}, audit recent commits and summarize key changes`}
-                  value={assignObjective}
-                  onChange={(e) => setAssignObjective(e.target.value)}
-                  autoFocus
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="wc-modal-inputs">
-                  {isHostedBackend ? 'Task Context (optional)' : 'Target Path / Context (optional)'}
-                </label>
-                <input
-                  id="wc-modal-inputs"
-                  className="input"
-                  placeholder={isHostedSimulation ? HOSTED_TASK_EXAMPLE.context : undefined}
-                  value={assignInputs}
-                  onChange={(e) => setCustomInputs(e.target.value)}
-                />
-              </div>
-
-              <div className="grid-two">
-                <div className="field">
-                  <label htmlFor="wc-modal-runtime">
-                    {isHostedSimulation
-                      ? 'Runtime'
-                      : `Workstation (${runtimeTypeLabels[selectedAssignAgent?.runtimeType ?? 'local_pc']})`}
-                  </label>
-                  <select
-                    id="wc-modal-runtime"
-                    className="select"
-                    value={assignRuntimeId}
-                    onChange={(e) => setAssignRuntimeId(e.target.value)}
-                  >
-                    {!assignedRuntime && <option value="">Choose an available instance</option>}
-                    {compatibleRuntimes.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name} ({r.connectivity})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label htmlFor="wc-modal-priority">Priority</label>
-                  <select
-                    id="wc-modal-priority"
-                    className="select"
-                    value={assignPriority}
-                    onChange={(e) => setAssignPriority(e.target.value as TaskPriority)}
-                  >
-                    <option value="low">Low</option>
-                    <option value="normal">Normal</option>
-                    <option value="high">High</option>
-                  </select>
-                </div>
-              </div>
-
-              <WorkspacePicker runtime={assignedRuntime} />
-              {feedback?.type === 'danger' && <div role="alert">{feedback.text}</div>}
-              <div className="row-between">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setShowAssignModal(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={!assignedRuntime}>
-                  <Send size={13} aria-hidden="true" /> Start on{' '}
-                  {selectedAssignAgent?.name ?? 'Agent'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+      {assignment && (
+        <AssignTaskModal agent={assignment} chooseAgent onClose={() => setAssignment(null)} />
       )}
 
-      {/* Schedule Future Task Modal */}
+      <dialog className="modal-panel delete-dialog" ref={deleteDialog} aria-labelledby="delete-schedule-title"
+        onClose={() => setDeleting(undefined)}
+        onKeyDown={event => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          if (!pending) event.currentTarget.close();
+        }}
+        onCancel={e => { if (pending) e.preventDefault(); }}>
+        <h2 id="delete-schedule-title" className="card-title">Delete schedule?</h2>
+        <p>Delete <strong>{deleting?.name}</strong> permanently? This stops future runs but keeps run history.</p>
+        {feedback?.type === 'danger' && <p role="alert">{feedback.text}</p>}
+        <div className="row-between">
+          <button className="btn" disabled={pending} onClick={() => deleteDialog.current?.close()}>Cancel</button>
+          <button className="btn btn-danger" disabled={pending} onClick={confirmDelete}>
+            {pending ? 'Deleting…' : 'Delete Schedule'}
+          </button>
+        </div>
+      </dialog>
+
       {showScheduleModal && (
         <div
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
           aria-labelledby="wc-sched-title"
-          onClick={() => setShowScheduleModal(false)}
+          onClick={() => { if (!pending) setShowScheduleModal(false); }}
+          onKeyDown={event => { if (event.key === 'Escape' && !pending) setShowScheduleModal(false); }}
         >
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
               <div>
                 <h2 id="wc-sched-title" className="card-title">
-                  Schedule Future Task
+                  {editing ? 'Edit Schedule' : 'Schedule Task'}
                 </h2>
                 <p className="card-subtitle">
-                  Assign a one-time future task or set up a recurring routine for a teammate.
+                  {editing ? `Changes keep run history and leave the schedule ${editing.enabled ? 'enabled' : 'paused'}.`
+                    : 'Assign a one-time task or a recurring routine.'}
                 </p>
               </div>
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
                 aria-label="Close schedule modal"
+                disabled={pending}
                 onClick={() => setShowScheduleModal(false)}
               >
                 <X size={16} aria-hidden="true" />
               </button>
             </div>
 
-            <form className="form-grid" onSubmit={handleCreateSchedule}>
+            <form className="form-grid" onSubmit={handleSaveSchedule}>
               <div className="grid-two">
                 <div className="field">
                   <label htmlFor="sc-name">Task / Routine Name</label>
@@ -1450,6 +1328,7 @@ export const WorkCenterPage: React.FC = () => {
                     value={schedAgentId}
                     onChange={(e) => setSchedAgentId(e.target.value)}
                   >
+                    {!scheduleAgent && <option value={schedAgentId} disabled>Choose an active agent</option>}
                     {activeAgents.map((a) => (
                       <option key={a.id} value={a.id}>
                         {a.name} — {a.role}
@@ -1483,7 +1362,7 @@ export const WorkCenterPage: React.FC = () => {
                       if (next === 'once') {
                         setSchedRunAt(defaultScheduleTime());
                       } else {
-                        setSchedRunAt('09:00');
+                        setSchedRunAt(next === 'hourly' ? '00:00' : '09:00');
                       }
                     }}
                   >
@@ -1496,17 +1375,41 @@ export const WorkCenterPage: React.FC = () => {
 
                 <div className="field">
                   <label htmlFor="sc-time">
-                    {schedFrequency === 'once' ? 'Future Date & Time' : 'Time of Day'}
+                    {schedFrequency === 'once' ? 'Future Date & Time'
+                      : schedFrequency === 'hourly' ? 'Minute of each hour' : 'Time of Day'}
                   </label>
-                  <input
-                    id="sc-time"
-                    required
-                    type={schedFrequency === 'once' ? 'datetime-local' : 'time'}
-                    className="input"
-                    value={schedRunAt}
-                    onChange={(e) => setSchedRunAt(e.target.value)}
-                  />
+                  {schedFrequency === 'hourly' ? (
+                    <select id="sc-time" className="select" value={schedRunAt}
+                      onChange={e => setSchedRunAt(e.target.value)}>
+                      {Array.from({ length: 60 }, (_, i) => {
+                        const minute = String(i).padStart(2, '0');
+                        return <option key={minute} value={`00:${minute}`}>:{minute}</option>;
+                      })}
+                    </select>
+                  ) : (
+                    <input
+                      id="sc-time"
+                      required
+                      type={schedFrequency === 'once' ? 'datetime-local' : 'time'}
+                      className="input"
+                      value={schedRunAt}
+                      onChange={(e) => setSchedRunAt(e.target.value)}
+                    />
+                  )}
                 </div>
+              </div>
+              {schedFrequency === 'weekly' && (
+                <div className="field">
+                  <label htmlFor="sc-day">Day of Week</label>
+                  <select className="select" id="sc-day" value={weekday} onChange={e => setWeekday(Number(e.target.value))}>
+                    {weekdays.map((day, index) => <option key={day} value={index}>{day}</option>)}
+                  </select>
+                </div>
+              )}
+              <div className="desk-bubble" role="status">
+                {nextRun ? `${editing?.enabled === false ? 'Next if resumed' : 'Next run'}: ${nextRun.toLocaleString(undefined, { timeZone: displayZone })}`
+                  : 'Choose a valid future time.'}
+                {' '}({displayZone})
               </div>
 
               <div className="grid-two">
@@ -1537,19 +1440,21 @@ export const WorkCenterPage: React.FC = () => {
                 </div>
               </div>
 
-              <WorkspacePicker runtime={scheduleRuntime} />
+              {scheduleRuntime && <div className="muted">Runner: {scheduleRuntime.name} · {scheduleRuntime.connectivity}</div>}
+              <WorkspacePicker runtime={scheduleRuntime} schedule={editing} />
               {!scheduleRuntime && <div role="alert">Select an agent with an available runtime.</div>}
               {feedback?.type === 'danger' && <div role="alert">{feedback.text}</div>}
               <div className="row-between">
                 <button
                   type="button"
                   className="btn"
+                  disabled={pending}
                   onClick={() => setShowScheduleModal(false)}
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary" disabled={!scheduleRuntime}>
-                  <CalendarClock size={14} aria-hidden="true" /> Save Future Task
+                <button type="submit" className="btn btn-primary" disabled={pending || !scheduleRuntime || !nextRun}>
+                  <CalendarClock size={14} aria-hidden="true" /> {pending ? 'Saving…' : editing ? 'Save Changes' : 'Save Schedule'}
                 </button>
               </div>
             </form>
@@ -1557,12 +1462,6 @@ export const WorkCenterPage: React.FC = () => {
         </div>
       )}
 
-      {quickBriefAgent && (
-        <AssignTaskModal
-          agent={quickBriefAgent}
-          onClose={() => setQuickBriefAgent(null)}
-        />
-      )}
     </div>
   );
 };

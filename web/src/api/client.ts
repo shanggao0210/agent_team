@@ -112,6 +112,14 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
     return data as T;
   }
 
+  async function requestWorkspace(path: string, init?: RequestInit) {
+    const data = await requestJson<WorkspaceSnapshotDto>(path, init);
+    if (!data || ![data.agents, data.runtimes, data.tasks, data.runs, data.schedules, data.auditEvents].every(Array.isArray)) {
+      throw new Error('The API did not return a complete workspace. Refresh before trying again.');
+    }
+    return data;
+  }
+
   return {
     baseUrl: apiBase,
     decideApproval: (request: ActionRequest, approve: boolean) =>
@@ -129,9 +137,9 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         method: 'POST', body: JSON.stringify({ alias, identity, trust }),
       }),
     getProviders: () => requestJson<ProviderStatusDto>('/providers'),
-    getState: () => requestJson<WorkspaceSnapshotDto>('/state'),
+    getState: () => requestWorkspace('/state'),
     resetWorkspace: (seedDemo = false) =>
-      requestJson<WorkspaceSnapshotDto>(`/reset?seedDemo=${seedDemo ? 'true' : 'false'}`, {
+      requestWorkspace(`/reset?seedDemo=${seedDemo ? 'true' : 'false'}`, {
         method: 'POST',
       }),
 
@@ -163,6 +171,9 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         method: 'PATCH',
         body: JSON.stringify({ lifecycle }),
       }),
+
+    deleteAgent: (agentId: string) =>
+      requestJson<void>(`/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' }),
 
     addCoachingNote: (agentId: string, category: CoachingNote['category'], text: string) =>
       requestJson<AgentDefinition>(`/agents/${encodeURIComponent(agentId)}/coaching-notes`, {
@@ -198,9 +209,9 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         body: JSON.stringify({ rating }),
       }),
 
-    createSchedule: (input: CreateScheduleInput) =>
-      requestJson<ScheduleRecord>('/schedules', {
-        method: 'POST',
+    saveSchedule: (input: CreateScheduleInput, scheduleId?: string) =>
+      requestJson<ScheduleRecord>(scheduleId ? `/schedules/${encodeURIComponent(scheduleId)}` : '/schedules', {
+        method: scheduleId ? 'PUT' : 'POST',
         body: JSON.stringify(input),
       }),
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { lazy, Suspense, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -17,8 +17,38 @@ import { apiFetch, hosted } from '../api/hostedAccess';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
 import { formatDuration } from '../utils/performance';
+import { workspaceLabel } from '../utils/workspace';
 import { AgentAvatar } from './AgentAvatar';
+import { CopyRunLink, RunLogs } from './RunTools';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
+
+const MarkdownReport = lazy(() => import('./MarkdownReport'));
+
+function ArtifactPreview({ artifact }: { artifact: ArtifactRecord }) {
+  const [raw, setRaw] = useState(false);
+  const markdown = /\.(md|markdown)$/i.test(artifact.name) || /^text\/(x-)?markdown\b/i.test(artifact.mimeType);
+  return <>
+    {markdown && (
+      <div className="row preview-modes" role="group" aria-label={`View ${artifact.name}`}>
+        <button type="button" className={`btn btn-sm ${!raw ? 'btn-primary' : ''}`}
+          aria-pressed={!raw} onClick={() => setRaw(false)}>Preview</button>
+        <button type="button" className={`btn btn-sm ${raw ? 'btn-primary' : ''}`}
+          aria-pressed={raw} onClick={() => setRaw(true)}>Raw</button>
+      </div>
+    )}
+    {markdown && !raw
+      ? <Suspense fallback={<p role="status">Loading preview…</p>}><MarkdownReport content={artifact.content} /></Suspense>
+      : <pre className="code-block artifact-preview-box">{artifact.content}</pre>}
+  </>;
+}
+
+function nextStep(run: RunRecord, offline: boolean) {
+  if (run.state === 'interrupted') return 'Check the device for partial changes before retrying. The previous attempt may have executed.';
+  if (offline) return 'Reconnect the runner in Execution Environments and check its status before retrying.';
+  if (/rate limit|429|too many requests/i.test(run.errorMessage ?? '')) return 'Wait for the service rate limit to reset, then retry. Reduce the batch size if it happens again.';
+  if (/workspace|checkout|repository/i.test(run.errorMessage ?? '')) return 'Verify the selected workspace and repository permissions in Execution Environments before retrying.';
+  return 'Check the last timeline event and logs, correct any input or runner issue, then retry.';
+}
 
 function isDiagnosticArtifact(art: ArtifactRecord): boolean {
   const lower = art.name.toLowerCase();
@@ -58,7 +88,7 @@ async function downloadArtifact(
 
 interface RunDetailPanelProps {
   run: RunRecord;
-  onRetryStarted?: (newRunId: string) => void;
+  onRetryStarted?: (run: RunRecord) => void;
   onFeedback?: (msg: { type: 'info' | 'danger' | 'success'; text: string }) => void;
 }
 
@@ -70,13 +100,13 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const {
     tasks,
     agents,
+    agentStatuses,
     runtimes,
     isHostedBackend,
     runtimeTypeLabels,
     retryRun,
     rateRun,
     appMode,
-    backendConnected,
     getArtifactDownloadUrl,
   } = useAppStore();
   const [activeTab, setActiveTab] = useState<'artifacts' | 'timeline' | 'logs'>('artifacts');
@@ -84,13 +114,16 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
   const [expandedDiagnosticIds, setExpandedDiagnosticIds] = useState<Record<string, boolean>>({});
   const [copiedArtId, setCopiedArtId] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState('');
+  const needsRetry = run.state === 'failed' || run.state === 'interrupted';
 
   const task = tasks.find((t) => t.id === run.taskId);
   const agent = agents.find((a) => a.id === run.agentId);
   const runtime = runtimes.find((r) => r.id === run.runtimeId);
 
   const handleDownload = (artifact: ArtifactRecord) =>
-    downloadArtifact(artifact, appMode !== 'simulate' && backendConnected, getArtifactDownloadUrl)
+    downloadArtifact(artifact, appMode !== 'simulate', getArtifactDownloadUrl)
       .catch((error: unknown) => onFeedback?.({
         type: 'danger',
         text: error instanceof Error ? error.message : 'Artifact download failed.',
@@ -124,7 +157,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
       setCopiedArtId(art.id);
       window.setTimeout(() => setCopiedArtId(null), 1800);
     } catch {
-      // clipboard unavailable
+      onFeedback?.({ type: 'danger', text: 'Clipboard unavailable. Download the original file instead.' });
     }
   };
 
@@ -134,17 +167,24 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
 
   const handleRetry = async () => {
     if (run.state === 'interrupted' && !window.confirm('The previous attempt may have executed. Check the device before starting another run. Continue?')) return;
-    const res = await retryRun(run.id);
-    if (!res.ok) {
-      onFeedback?.({ type: 'danger', text: res.error });
-    } else {
-      onFeedback?.({
-        type: 'success',
-        text: `Retried task on ${runtime?.name ?? run.runtimeId}. Switched to Current view.`,
-      });
-      onRetryStarted?.(res.run.id);
+    setRetrying(true);
+    setRetryError('');
+    try {
+      const res = await retryRun(run.id);
+      if (!res.ok) setRetryError(res.error);
+      else onRetryStarted?.(res.run);
+    } catch (error) {
+      setRetryError(error instanceof Error ? error.message : 'Could not start another run.');
+    } finally {
+      setRetrying(false);
     }
   };
+
+  const retryButton = (
+    <button type="button" className={`btn ${needsRetry ? 'btn-primary' : 'btn-sm'}`} onClick={handleRetry} disabled={retrying}>
+      <RefreshCw size={13} aria-hidden="true" /> {retrying ? 'Starting…' : needsRetry ? 'Retry' : 'Re-run'}
+    </button>
+  );
 
   return (
     <div className="run-detail-panel" aria-label={`Run detail for ${run.id}`}>
@@ -159,20 +199,17 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                 accentColor={agent.accentColor}
                 avatarStyle={agent.avatarStyle}
                 size={48}
-                lifecycle={agent.lifecycle}
-                connectivity={runtime?.connectivity}
-                executionState={agent.executionState}
-                showPresence
+                status={agentStatuses[agent.id]}
               />
             )}
             <div style={{ minWidth: 0 }}>
               <div className="row" style={{ marginBottom: 6 }}>
                 <span className="mono muted">{run.id}</span>
-                <RunStateBadge state={run.state} />
+                <RunStateBadge run={run} />
                 {agent && <LifecycleBadge lifecycle={agent.lifecycle} />}
                 {runtime && <ConnectivityBadge connectivity={runtime.connectivity} />}
               </div>
-              <h3 className="card-title" style={{ lineHeight: 1.35 }}>
+              <h3 className="card-title task-objective" style={{ lineHeight: 1.35 }}>
                 {task?.objective ?? run.taskId}
               </h3>
               {task?.inputs && (
@@ -184,13 +221,15 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={handleRetry}
-          >
-            <RefreshCw size={13} aria-hidden="true" /> Re-run
-          </button>
+          <div className="row">
+            <CopyRunLink runId={run.id} />
+            {!needsRetry && retryButton}
+            {deliverableArtifacts.length === 1 && (
+              <button type="button" className="btn btn-primary" onClick={() => void handleDownload(deliverableArtifacts[0])}>
+                <Download size={15} aria-hidden="true" /> Download {/\.(md|markdown)$/i.test(deliverableArtifacts[0].name) ? 'report' : 'output'}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Metadata & Quality Rating */}
@@ -255,13 +294,20 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
           </div>
         </div>
 
-        {run.errorMessage && (
-          <div className="banner banner-danger" style={{ marginTop: 14 }} role="alert">
-            <span>
-              <strong>Error:</strong> {run.errorMessage}
-            </span>
+        {(needsRetry || run.errorMessage) && (
+          <div className="banner banner-danger run-failure" role="alert">
+            <div>
+              <strong>{run.state === 'interrupted' ? 'Interrupted' : 'Failure cause'}:</strong>{' '}
+              {run.errorMessage || 'No error message was recorded.'}
+              {needsRetry && <p><strong>Next steps:</strong> {nextStep(run, runtime?.connectivity === 'offline')}</p>}
+            </div>
+            <div className="row">
+              <button type="button" className="btn btn-sm" onClick={() => setActiveTab('logs')}>View logs</button>
+              {needsRetry && retryButton}
+            </div>
           </div>
         )}
+        {retryError && <p className="banner banner-danger" role="alert">{retryError}</p>}
 
         {run.attentionNote && (
           <div className="banner banner-warning" style={{ marginTop: 12 }}>
@@ -275,7 +321,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
         )}
 
         {run.output && (
-          <div className="banner banner-success" style={{ marginTop: 12 }}>
+          <div className={`banner ${needsRetry ? 'banner-info' : 'banner-success'}`} style={{ marginTop: 12 }}>
             <div style={{ flex: 1 }}>
               <strong>Output Summary</strong>
               <div style={{ marginTop: 4, whiteSpace: 'pre-wrap' }}>{run.output}</div>
@@ -394,14 +440,14 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn btn-primary btn-sm"
+                                  className="btn btn-primary"
                                   onClick={() => void handleDownload(art)}
                                 >
-                                  <Download size={13} aria-hidden="true" /> Download
+                                  <Download size={15} aria-hidden="true" /> Download
                                 </button>
                               </div>
                             </div>
-                            <pre className="code-block artifact-preview-box">{art.content}</pre>
+                            <ArtifactPreview artifact={art} />
                           </div>
                         ))}
                       </div>
@@ -579,14 +625,9 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             </div>
           )}
 
-          {activeTab === 'logs' && (
-            <pre className="terminal-box live-console-box" aria-label="Execution logs">
-              {run.logs.length > 0 ? run.logs.join('\n') : 'No console logs captured for this run.'}
-            </pre>
-          )}
+          {activeTab === 'logs' && <RunLogs logs={run.logs} />}
         </div>
       </div>
     </div>
   );
 };
-import { workspaceLabel } from '../utils/workspace';

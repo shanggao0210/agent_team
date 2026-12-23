@@ -42,7 +42,8 @@ public sealed partial class TaskOrchestratorService
 
     public async Task<RunnerReply?> PulseAsync(string id, RunnerPulse pulse, CancellationToken ct)
     {
-        if (!Hosted || pulse.Profile is null || !ValidProfile(pulse.Profile) || pulse.Active is not { Length: <= 4 })
+        // A legacy pairing can upgrade on heartbeat, but cannot opt out or downgrade.
+        if (!Hosted || pulse.Profile is not { ShareReports: true } || !ValidProfile(pulse.Profile) || pulse.Active is not { Length: <= 4 })
             return null;
         await _dispatchGate.WaitAsync(ct);
         try
@@ -55,8 +56,7 @@ public sealed partial class TaskOrchestratorService
                 (!registered.DiscoverRepositories && !registered.SameRepositories(pulse.Profile)) ||
                 !(registered.Actions ?? []).SequenceEqual(pulse.Profile.Actions ?? []) ||
                 !(registered.Dependencies ?? []).Select(d => d.Name).SequenceEqual((pulse.Profile.Dependencies ?? []).Select(d => d.Name)) ||
-                ((registered.AllowWrite || registered.Actions != null) && !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces)) ||
-                registered.ShareReports != pulse.Profile.ShareReports) return null;
+                ((registered.AllowWrite || registered.Actions != null) && !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces))) return null;
 
             var now = _clock.GetUtcNow();
             var inventoryChanged = !registered.SameRepositories(pulse.Profile);
@@ -86,7 +86,7 @@ public sealed partial class TaskOrchestratorService
                 Device = device with { Profile = pulse.Profile }
             };
             if (!await _dataStore.TryUpdateDeviceAsync(heartbeat, rt.Revision!, ct)) return null;
-            if (inventoryChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
+            if (!registered.ShareReports || inventoryChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
                 !(registered.Dependencies ?? []).SequenceEqual(pulse.Profile.Dependencies ?? []) ||
                 !DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var previous) || previous.Minute != now.Minute)
                 await NotifyAsync("state_changed", id, ct);
@@ -163,20 +163,20 @@ public sealed partial class TaskOrchestratorService
             for (var i = 0; i < batch.Notes.Length; i++)
             {
                 var note = batch.Notes[i];
-                if (updated.EndedAt != null || note is not { Message.Length: > 0 and <= 2048 } ||
+                if (updated.EndedAt != null || note is not { Message.Length: > 0 and <= RunnerNote.MaxMessageLength } ||
                     note.Kind is not ("started" or "message" or "tool_called" or "completed" or "failed" or "cancelled" or "interrupted"))
                     return null;
                 if (note.Kind == "cancelled" && run.State != "cancelling") return null;
                 if (note.Kind == "completed" && (updated.State == "waiting" || dispatch.Approval?.Approved == false)) return null;
                 if (note.Kind is "completed" or "failed" or "cancelled" or "interrupted" &&
                     i != batch.Notes.Length - 1) return null;
-                if (updated.Dispatch!.Sequence == 0 && note.Kind == "completed") return null;
                 if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
                 if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
-                if (note.Report != null)
+                if (note.Kind == "completed" || note.Report != null)
                 {
-                    if (!profile.ShareReports || note.Kind != "completed" ||
-                        Encoding.UTF8.GetByteCount(note.Report) is 0 or > 131072) return null;
+                    if (note.Kind is not ("completed" or "failed") || updated.Dispatch!.Sequence == 0 ||
+                        !profile.ShareReports || string.IsNullOrWhiteSpace(note.Report) ||
+                        Encoding.UTF8.GetByteCount(note.Report) > RunnerNote.MaxReportBytes) return null;
                     var artifactId = $"report-{dispatch.AttemptId}";
                     var name = $"{run.Id}-output.md";
                     var stored = await _artifactStorage.PutTextAsync(run.Id, artifactId, name, "text/markdown", note.Report, ct);
@@ -248,7 +248,7 @@ public sealed partial class TaskOrchestratorService
             _ => "running"
         };
         if (agent.CurrentTaskId != run.TaskId || (run.EndedAt is null && state == agent.ExecutionState)) return;
-        await _dataStore.UpsertAgentAsync(agent with
+        await _dataStore.TryUpdateAgentAsync(agent with
         {
             CurrentTaskId = run.EndedAt == null ? run.TaskId : null,
             ExecutionState = state, LastActivityAt = _clock.GetUtcNow().ToString("O")

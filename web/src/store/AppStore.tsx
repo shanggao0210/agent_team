@@ -48,13 +48,22 @@ import type {
   TaskRecord,
   WorkCenterTab,
 } from '../types/domain';
-import { isActiveRunState } from '../utils/performance';
+import { getTeamStatus, type AgentStatus } from '../utils/performance';
+import { nextOccurrence, scheduleWeekday } from '../utils/schedule';
+import { useNavigation } from './useNavigation';
 
 const SIMULATE_STORAGE_KEY = 'agent-team-simulate-state-v1';
 const APP_MODE_KEY = 'agent-team-app-mode';
 const LAST_ENV_MODE_KEY = 'agent-team-last-env-mode';
 const REMOTE_API_URL_KEY = 'agent-team-remote-api-url';
 const THEME_KEY = 'agent-team-mvp-theme';
+
+interface WorkspaceConnection {
+  client: ReturnType<typeof createApiClient>;
+  active: boolean;
+  version: number;
+  stream?: ReturnType<WorkspaceConnection['client']['openEventStream']>;
+}
 
 interface PersistedState {
   agents: AgentDefinition[];
@@ -117,6 +126,7 @@ export interface CreateScheduleInput {
   runtimeId: string;
   priority: TaskPriority;
   frequency: ScheduleFrequency;
+  dayOfWeek?: number;
   runAt: string;
   timezone: string;
 }
@@ -168,6 +178,8 @@ export interface NavigateOptions {
 }
 
 interface AppContextValue {
+  agentStatuses: Record<string, AgentStatus>;
+  availableAgents: AgentDefinition[];
   agents: AgentDefinition[];
   runtimes: RuntimeInstance[];
   tasks: TaskRecord[];
@@ -176,19 +188,22 @@ interface AppContextValue {
   auditEvents: AuditEvent[];
   activeScreen: NavScreen;
   activeWorkTab: WorkCenterTab;
-  selectedRunId: string | null;
+  workRoute: ReturnType<typeof useNavigation>['workRoute'];
+  setWorkFilters: ReturnType<typeof useNavigation>['setWorkFilters'];
   isOnboardWizardOpen: boolean;
   appMode: AppMode;
   setAppMode: (mode: AppMode) => void;
   remoteApiUrl: string;
   setRemoteApiUrl: (url: string) => void;
   backendConnected: boolean;
+  syncStatus: 'connecting' | 'live' | 'reconnecting' | 'stale';
+  lastSyncedAt: Date | null;
   connectionError: string | null;
   providerMismatch: string | null;
   providerStatus: ProviderStatusDto | null;
   isHostedBackend: boolean;
   runnerApi: Pick<ReturnType<typeof createApiClient>, 'inviteDevice' | 'manageDevice' | 'reviewRepository' | 'decideApproval' | 'baseUrl'>;
-  refreshFromBackend: () => Promise<void>;
+  refreshFromBackend: () => Promise<PersistedState | undefined>;
   runtimeTypeLabels: Record<RuntimeType, string>;
   retryConnection: () => void;
   getArtifactDownloadUrl: (runId: string, artifactId: string) => string;
@@ -196,7 +211,7 @@ interface AppContextValue {
   navigate: (screen: NavScreen, options?: NavigateOptions) => void;
   setActiveWorkTab: (tab: WorkCenterTab) => void;
   setSelectedRunId: (runId: string | null) => void;
-  openRunInWorkCenter: (runId: string) => void;
+  openRunInWorkCenter: (run: string | RunRecord) => void;
   openOnboardWizard: () => void;
   closeOnboardWizard: () => void;
   toggleTheme: () => void;
@@ -205,6 +220,7 @@ interface AppContextValue {
   rollbackAgentVersion: (agentId: string, targetVersion: number) => Promise<void>;
   duplicateAgent: (agentId: string) => Promise<AgentDefinition | null>;
   setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) => Promise<void>;
+  deleteAgent: (agentId: string) => Promise<void>;
   testAgentConfig: (
     runtimeId: string,
     allowedTools: string[],
@@ -217,7 +233,7 @@ interface AppContextValue {
   retryRun: (
     runId: string
   ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
-  createSchedule: (input: CreateScheduleInput) => Promise<ScheduleRecord>;
+  saveSchedule: (input: CreateScheduleInput, scheduleId?: string) => Promise<ScheduleRecord>;
   toggleScheduleEnabled: (scheduleId: string) => Promise<void>;
   deleteSchedule: (scheduleId: string) => Promise<void>;
   triggerScheduleNow: (
@@ -244,28 +260,6 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-}
-
-function computeNextOccurrence(frequency: ScheduleFrequency, runAt: string): string {
-  const now = new Date();
-  if (frequency === 'once') {
-    const parsed = new Date(runAt);
-    return Number.isNaN(parsed.getTime())
-      ? new Date(now.getTime() + 3_600_000).toISOString()
-      : parsed.toISOString();
-  }
-  if (frequency === 'hourly') {
-    return new Date(now.getTime() + 3_600_000).toISOString();
-  }
-  const [hhStr, mmStr] = runAt.split(':');
-  const hh = Number(hhStr) || 9;
-  const mm = Number(mmStr) || 0;
-  const next = new Date(now);
-  next.setHours(hh, mm, 0, 0);
-  if (next <= now) {
-    next.setDate(next.getDate() + (frequency === 'weekly' ? 7 : 1));
-  }
-  return next.toISOString();
 }
 
 function parseAppMode(raw?: string | null): AppMode | null {
@@ -351,16 +345,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [state, setState] = useState<PersistedState>(() =>
     loadInitialAppMode() === 'simulate' ? loadSimulateState() : EMPTY_STATE
   );
-  const [activeScreen, setActiveScreen] = useState<NavScreen>('team');
-  const [activeWorkTab, setActiveWorkTab] = useState<WorkCenterTab>('current');
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => {
-    if (loadInitialAppMode() !== 'simulate') return null;
-    const initialRuns = loadSimulateState().runs;
-    const firstHistorical = initialRuns.find((r) => !isActiveRunState(r.state));
-    return firstHistorical?.id ?? initialRuns[0]?.id ?? null;
-  });
+  const { showRun, resetNavigation, ...navigation } = useNavigation(state.runs);
   const [isOnboardWizardOpen, setIsOnboardWizardOpen] = useState(false);
   const [backendConnected, setBackendConnected] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<AppContextValue['syncStatus']>('connecting');
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [providerMismatch, setProviderMismatch] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusDto | null>(null);
@@ -370,7 +359,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const timersRef = useRef<Map<string, number[]>>(new Map());
   const cancelledRunsRef = useRef<Set<string>>(new Set());
-  const refreshTimerRef = useRef<number | null>(null);
+  const teamStatus = useMemo(
+    () => getTeamStatus(state.agents, state.runtimes, state.runs),
+    [state.agents, state.runtimes, state.runs]
+  );
 
   const activeClient = useMemo(() => {
     if (appMode === 'remote' && remoteApiUrl.trim()) {
@@ -379,7 +371,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return createApiClient('/api');
   }, [appMode, remoteApiUrl]);
 
-  const setAppMode = useCallback((nextMode: AppMode) => {
+  const connectionRef = useRef<WorkspaceConnection | null>(null);
+
+  const setAppMode = (nextMode: AppMode) => {
+    if (nextMode === appMode) return;
+    resetNavigation(navigation.activeScreen);
+    setLastSyncedAt(null);
+    setSyncStatus('connecting');
     try {
       localStorage.setItem(APP_MODE_KEY, nextMode);
     } catch {
@@ -393,20 +391,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setProviderStatus(null);
       setConnectionError(null);
       setProviderMismatch(null);
-      const firstHistorical = sim.runs.find((r) => !isActiveRunState(r.state));
-      setSelectedRunId(firstHistorical?.id ?? sim.runs[0]?.id ?? null);
     } else {
       setState(EMPTY_STATE);
-      setSelectedRunId(null);
       setBackendConnected(false);
       setProviderStatus(null);
       setConnectionError(null);
       setProviderMismatch(null);
     }
-  }, []);
+  };
 
   const setRemoteApiUrl = useCallback((url: string) => {
     const trimmed = url.trim();
+    if (trimmed !== remoteApiUrl) {
+      setState(EMPTY_STATE);
+      setLastSyncedAt(null);
+      setBackendConnected(false);
+      setProviderStatus(null);
+    }
     try {
       if (trimmed) {
         localStorage.setItem(REMOTE_API_URL_KEY, trimmed);
@@ -417,111 +418,117 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // ignore
     }
     setRemoteApiUrlState(trimmed);
+    setSyncStatus('connecting');
+    setConnectNonce((n) => n + 1);
+  }, [remoteApiUrl]);
+
+  const retryConnection = useCallback(() => {
+    setSyncStatus('connecting');
     setConnectNonce((n) => n + 1);
   }, []);
 
-  const retryConnection = useCallback(() => {
-    setConnectNonce((n) => n + 1);
+  const applySnapshot = useCallback((snapshot: PersistedState) => {
+    setState(snapshot);
+    setLastSyncedAt(new Date());
   }, []);
 
   const refreshFromBackend = useCallback(async () => {
-    const snapshot = await activeClient.getState();
-    setState(snapshot);
-    setSelectedRunId((prev) => {
-      if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
-      const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
-      return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
-    });
-  }, [activeClient]);
+    const connection = connectionRef.current;
+    if (!connection?.active || connection.client !== activeClient) return;
+    const version = ++connection.version;
+    try {
+      const snapshot = await activeClient.getState();
+      if (!connection.active || version !== connection.version) return;
+      applySnapshot(snapshot);
+      const stream = connection.stream;
+      if (stream && stream.readyState === stream.OPEN) setSyncStatus('live');
+      return snapshot;
+    } catch (error) {
+      if (connection.active && version === connection.version) {
+        console.error('Workspace refresh failed', error);
+        setSyncStatus('stale');
+      }
+    }
+  }, [activeClient, applySnapshot]);
 
-  // Backend connection & SSE synchronization for Local and Remote modes
   useEffect(() => {
-    if (appMode === 'simulate') return;
+    if (appMode === 'simulate' || (syncStatus !== 'reconnecting' && syncStatus !== 'stale')) return;
+    const timer = window.setTimeout(retryConnection, 5000);
+    return () => window.clearTimeout(timer);
+  }, [appMode, syncStatus, retryConnection]);
 
-    let active = true;
-    let eventSource: ReturnType<typeof activeClient.openEventStream> | null = null;
+  // Both EventSource implementations can close permanently on HTTP errors.
+  // Reconnect through the same provider checks and catch up on missed events.
+  useEffect(() => {
+    if (appMode === 'simulate') {
+      connectionRef.current = null;
+      return;
+    }
 
+    const connection: WorkspaceConnection = { client: activeClient, active: true, version: 0 };
+    connectionRef.current = connection;
+    let refreshTimer: number | undefined;
     const connect = async () => {
       try {
         const [providers, snapshot] = await Promise.all([
           activeClient.getProviders(),
           activeClient.getState(),
         ]);
-        if (!active) return;
+        if (!connection.active) return;
 
         const isAzureBackend =
           providers.defaultMode.toLowerCase() === 'azure' ||
           providers.database.toLowerCase().includes('azure');
-
-        if (appMode === 'local' && isAzureBackend) {
-          setProviderStatus(providers);
-          setProviderMismatch(
-            `Connected backend is running in Azure/Remote mode (${providers.database}). Restart backend in Local mode or switch the UI to Remote.`
-          );
+        setConnectionError(null);
+        setProviderStatus(providers);
+        if ((appMode === 'remote') !== isAzureBackend) {
+          setProviderMismatch(isAzureBackend
+            ? `Connected backend is running in Azure/Remote mode (${providers.database}). Restart backend in Local mode or switch the UI to Remote.`
+            : `Connected backend is running in Local mode (${providers.database}). Point Remote mode to your Azure backend URL or start the backend with Resources__Mode=Azure.`);
           setState(EMPTY_STATE);
-          setBackendConnected(false);
-          return;
-        }
-        if (appMode === 'remote' && !isAzureBackend) {
-          setProviderStatus(providers);
-          setProviderMismatch(
-            `Connected backend is running in Local mode (${providers.database}). Point Remote mode to your Azure backend URL or start the backend with Resources__Mode=Azure.`
-          );
-          setState(EMPTY_STATE);
+          setLastSyncedAt(null);
           setBackendConnected(false);
           return;
         }
 
         setProviderMismatch(null);
-
-        setProviderStatus(providers);
-        setState(snapshot);
         setBackendConnected(true);
-        setConnectionError(null);
-        setSelectedRunId((prev) => {
-          if (prev && snapshot.runs.some((r) => r.id === prev)) return prev;
-          const firstHistorical = snapshot.runs.find((r) => !isActiveRunState(r.state));
-          return firstHistorical?.id ?? snapshot.runs[0]?.id ?? null;
+        if (connection.version === 0) applySnapshot(snapshot);
+        const stream = activeClient.openEventStream();
+        connection.stream = stream;
+        stream.addEventListener('open', () => { if (connection.active) void refreshFromBackend(); });
+        stream.addEventListener('error', () => {
+          if (!connection.active) return;
+          stream.close();
+          window.clearTimeout(refreshTimer);
+          setSyncStatus('reconnecting');
         });
-
-        eventSource = activeClient.openEventStream();
         const scheduleRefresh = () => {
-          if (refreshTimerRef.current !== null) return;
-          refreshTimerRef.current = window.setTimeout(() => {
-            refreshTimerRef.current = null;
-            void refreshFromBackend().catch(() => {
-              // ignore transient refresh failure
-            });
+          if (!connection.active || refreshTimer !== undefined) return;
+          refreshTimer = window.setTimeout(() => {
+            refreshTimer = undefined;
+            void refreshFromBackend();
           }, 120);
         };
-        eventSource.addEventListener('state_changed', scheduleRefresh);
-        eventSource.addEventListener('run_updated', scheduleRefresh);
-      } catch (err) {
-        if (!active) return;
+        stream.addEventListener('state_changed', scheduleRefresh);
+        stream.addEventListener('run_updated', scheduleRefresh);
+      } catch (error) {
+        if (!connection.active) return;
+        console.error('Workspace connection failed', error);
         setBackendConnected(false);
-        setProviderStatus(null);
-        const targetLabel =
-          appMode === 'remote'
-            ? remoteApiUrl.trim() || '/api (Azure backend)'
-            : '/api (Local backend on http://localhost:5080)';
-        setConnectionError(
-          `Could not reach ${targetLabel}. ${
-            err instanceof Error ? err.message : 'Ensure the backend is running.'
-          }`
-        );
+        setProviderMismatch(null);
+        setConnectionError('Could not sync the workspace. Check the API connection and sign-in, then retry.');
+        setSyncStatus('stale');
       }
     };
 
     void connect();
-
     return () => {
-      active = false;
-      if (refreshTimerRef.current !== null) {
-        window.clearTimeout(refreshTimerRef.current);
-      }
-      eventSource?.close();
+      connection.active = false;
+      window.clearTimeout(refreshTimer);
+      connection.stream?.close();
     };
-  }, [appMode, activeClient, remoteApiUrl, connectNonce, refreshFromBackend]);
+  }, [appMode, activeClient, connectNonce, applySnapshot, refreshFromBackend]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -569,19 +576,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ...prev.auditEvents,
   ];
 
-  const navigate = (screen: NavScreen, options?: NavigateOptions) => {
-    if (options?.runId) setSelectedRunId(options.runId);
-    if (options?.workTab) setActiveWorkTab(options.workTab);
-    setActiveScreen(screen);
-  };
-
-  const openRunInWorkCenter = (runId: string) => {
-    const target = state.runs.find((r) => r.id === runId);
-    const targetTab: WorkCenterTab =
-      target && isActiveRunState(target.state) ? 'current' : 'historical';
-    setSelectedRunId(runId);
-    setActiveWorkTab(targetTab);
-    setActiveScreen('work');
+  const openRunInWorkCenter = (run: string | RunRecord) => {
+    if (appMode !== 'simulate' && connectionRef.current?.client !== activeClient) return;
+    showRun(typeof run === 'string' ? run : run.id);
   };
 
   const openOnboardWizard = () => setIsOnboardWizardOpen(true);
@@ -769,6 +766,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
+  const deleteAgent = async (agentId: string): Promise<void> => {
+    if (appMode !== 'simulate') {
+      await activeClient.deleteAgent(agentId);
+      await refreshFromBackend();
+      return;
+    }
+
+    const status = teamStatus.agentStatuses[agentId];
+    if (!status) throw new Error('Agent not found.');
+    if (status.activeRun) throw new Error('Finish or cancel all queued and active runs before deleting this agent.');
+
+    const ownedIds = (items: { id: string; agentId: string }[]) =>
+      new Set(items.filter(item => item.agentId === agentId).map(item => item.id));
+    const removed = {
+      agent: new Set([agentId]),
+      task: ownedIds(state.tasks),
+      run: ownedIds(state.runs),
+      schedule: ownedIds(state.schedules),
+    };
+    const next = {
+      ...state,
+      agents: state.agents.filter(a => a.id !== agentId),
+      tasks: state.tasks.filter(t => t.agentId !== agentId),
+      runs: state.runs.filter(r => r.agentId !== agentId),
+      schedules: state.schedules.filter(s => s.agentId !== agentId).map(s =>
+        s.lastRunId && removed.run.has(s.lastRunId) ? { ...s, lastRunId: undefined } : s),
+      auditEvents: state.auditEvents.filter(e => e.targetType === 'runtime' || !removed[e.targetType].has(e.targetId)),
+    };
+    next.auditEvents = appendAudit(next, 'agent.deleted', 'agent', agentId, 'Deleted agent, schedules and work history');
+    localStorage.setItem(SIMULATE_STORAGE_KEY, JSON.stringify(next));
+    setState(next);
+  };
+
   const testAgentConfig = async (
     runtimeId: string,
     allowedTools: string[],
@@ -926,6 +956,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     timersRef.current.set(runId, [t1, t2]);
   };
 
+  const refreshStartedRun = async (run: RunRecord, task?: TaskRecord) => {
+    const snapshot = await refreshFromBackend();
+    const latest = snapshot?.runs.find(r => r.id === run.id);
+    if (latest) return latest;
+    // The start succeeded even if a subsequent workspace read failed or lagged behind.
+    if (connectionRef.current?.active && connectionRef.current.client === activeClient) {
+      setState(prev => prev.runs.some(r => r.id === run.id) ? prev : {
+        ...prev,
+        runs: [run, ...prev.runs],
+        tasks: task && !prev.tasks.some(t => t.id === task.id) ? [task, ...prev.tasks] : prev.tasks,
+      });
+    }
+    return run;
+  };
+
   const startTask = async (
     input: CreateTaskInput
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
@@ -934,9 +979,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to start task.' };
       }
-      setSelectedRunId(res.run.id);
-      await refreshFromBackend();
-      return { ok: true, run: res.run };
+      return { ok: true, run: await refreshStartedRun(res.run, res.task) };
     }
 
     const agent = state.agents.find((a) => a.id === input.agentId);
@@ -1011,7 +1054,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       auditEvents: appendAudit(prev, 'task.started', 'run', runId, `Assigned "${newTask.objective}"`),
     }));
 
-    setSelectedRunId(runId);
     scheduleSimulateRunExecution(runId, taskId, agent, runtime, newTask.objective, newTask.inputs);
     return { ok: true, run: newRun };
   };
@@ -1050,9 +1092,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to retry run.' };
       }
-      setSelectedRunId(res.run.id);
-      await refreshFromBackend();
-      return { ok: true, run: res.run };
+      return { ok: true, run: await refreshStartedRun(res.run, res.task) };
     }
 
     const run = state.runs.find((r) => r.id === runId);
@@ -1068,32 +1108,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const createSchedule = async (input: CreateScheduleInput): Promise<ScheduleRecord> => {
+  const saveSchedule = async (input: CreateScheduleInput, scheduleId?: string): Promise<ScheduleRecord> => {
     if (appMode !== 'simulate') {
-      const created = await activeClient.createSchedule(input);
+      const saved = await activeClient.saveSchedule(input, scheduleId);
       await refreshFromBackend();
-      return created;
+      return saved;
     }
 
+    const previous = state.schedules.find(s => s.id === scheduleId);
+    if (scheduleId && !previous) throw new Error('Schedule no longer exists.');
+    const next = nextOccurrence(input.frequency, input.runAt, new Date(), input.dayOfWeek, input.timezone);
+    if (!next) throw new Error('Choose a valid future time.');
     const record: ScheduleRecord = {
-      id: uid('sched'),
+      ...previous,
+      ...input,
+      id: previous?.id ?? uid('sched'),
       name: input.name.trim(),
       objective: input.objective.trim(),
       inputs: input.inputs.trim(),
-      agentId: input.agentId,
-      runtimeId: input.runtimeId,
-      priority: input.priority,
-      frequency: input.frequency,
-      runAt: input.runAt,
-      timezone: input.timezone,
-      enabled: true,
-      nextOccurrenceAt: computeNextOccurrence(input.frequency, input.runAt),
-      createdAt: new Date().toISOString(),
+      enabled: previous?.enabled ?? true,
+      nextOccurrenceAt: next.toISOString(),
+      createdAt: previous?.createdAt ?? new Date().toISOString(),
     };
     setState((prev) => ({
       ...prev,
-      schedules: [record, ...prev.schedules],
-      auditEvents: appendAudit(prev, 'schedule.created', 'schedule', record.id, `Created "${record.name}"`),
+      schedules: previous ? prev.schedules.map(s => s.id === record.id ? record : s) : [record, ...prev.schedules],
+      auditEvents: appendAudit(prev, previous ? 'schedule.updated' : 'schedule.created', 'schedule', record.id,
+        `${previous ? 'Updated' : 'Created'} "${record.name}"`),
     }));
     return record;
   };
@@ -1130,21 +1171,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to trigger schedule.' };
       }
-      setSelectedRunId(res.run.id);
-      await refreshFromBackend();
-      return { ok: true, run: res.run };
+      return { ok: true, run: await refreshStartedRun(res.run, res.task) };
     }
 
     const sched = state.schedules.find((s) => s.id === scheduleId);
     if (!sched) return { ok: false, error: 'Schedule not found.' };
-    return startTask({
+    const dayOfWeek = sched.frequency === 'weekly' ? scheduleWeekday(sched) : undefined;
+    const next = nextOccurrence(sched.frequency, sched.runAt, new Date(), dayOfWeek, sched.timezone);
+    if (sched.frequency !== 'once' && !next) return { ok: false, error: 'Invalid schedule time.' };
+    const result = await startTask({
       objective: sched.objective,
       inputs: sched.inputs,
+      workspace: sched.workspace,
+      repositories: sched.repositories,
       agentId: sched.agentId,
       runtimeId: sched.runtimeId,
       priority: sched.priority,
       scheduleId: sched.id,
     });
+    if (result.ok) {
+      const lastTriggeredAt = new Date().toISOString();
+      setState(prev => ({
+        ...prev,
+        schedules: prev.schedules.map(s => s.id !== scheduleId ? s : {
+          ...s, dayOfWeek, lastTriggeredAt, lastRunId: result.run.id, enabled: s.enabled && s.frequency !== 'once',
+          nextOccurrenceAt: next?.toISOString() ?? s.nextOccurrenceAt,
+        }),
+      }));
+    }
+    return result;
   };
 
   const setRuntimeConnectivity = async (
@@ -1352,45 +1407,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const resetDemoData = async (): Promise<void> => {
     if (appMode !== 'simulate') {
+      if (!backendConnected || providerMismatch || syncStatus !== 'live') {
+        throw new Error('Reconnect to the workspace before clearing data.');
+      }
       const fresh = await activeClient.resetWorkspace(false);
-      setState(fresh);
-      setSelectedRunId(null);
-      setActiveWorkTab('current');
+      const connection = connectionRef.current;
+      if (!connection?.active || connection.client !== activeClient) return;
+      connection.version++;
+      applySnapshot(fresh);
       setIsOnboardWizardOpen(false);
-      setActiveScreen('team');
+      resetNavigation('team');
       return;
     }
 
+    const fresh = createSimulateSeed();
+    localStorage.setItem(SIMULATE_STORAGE_KEY, JSON.stringify(fresh));
     timersRef.current.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
     timersRef.current.clear();
     cancelledRunsRef.current.clear();
-    try {
-      localStorage.removeItem(SIMULATE_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
-    const fresh = createSimulateSeed();
     setState(fresh);
-    const firstHistorical = fresh.runs.find((r) => !isActiveRunState(r.state));
-    setSelectedRunId(firstHistorical?.id ?? fresh.runs[0]?.id ?? null);
-    setActiveWorkTab('current');
     setIsOnboardWizardOpen(false);
-    setActiveScreen('team');
+    resetNavigation('team');
   };
 
   return (
     <AppContext.Provider
       value={{
         ...state,
-        activeScreen,
-        activeWorkTab,
-        selectedRunId,
+        ...teamStatus,
+        ...navigation,
         isOnboardWizardOpen,
         appMode,
         setAppMode,
         remoteApiUrl,
         setRemoteApiUrl,
         backendConnected,
+        syncStatus,
+        lastSyncedAt,
         connectionError,
         providerMismatch,
         providerStatus,
@@ -1401,9 +1454,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         retryConnection,
         getArtifactDownloadUrl,
         theme,
-        navigate,
-        setActiveWorkTab,
-        setSelectedRunId,
         openRunInWorkCenter,
         openOnboardWizard,
         closeOnboardWizard,
@@ -1413,11 +1463,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         rollbackAgentVersion,
         duplicateAgent,
         setAgentLifecycle,
+        deleteAgent,
         testAgentConfig,
         startTask,
         cancelRun,
         retryRun,
-        createSchedule,
+        saveSchedule,
         toggleScheduleEnabled,
         deleteSchedule,
         triggerScheduleNow,

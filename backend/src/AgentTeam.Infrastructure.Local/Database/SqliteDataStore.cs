@@ -119,6 +119,38 @@ public sealed class SqliteDataStore : IDataStore
             "INSERT INTO agents (id, sort_ts, payload) VALUES ($id, $ts, $payload) ON CONFLICT(id) DO UPDATE SET sort_ts = excluded.sort_ts, payload = excluded.payload;",
             agent.Id, agent.CreatedAt, agent, ct);
 
+    public Task<bool> TryUpdateAgentAsync(AgentDefinition agent, CancellationToken ct) =>
+        TryUpdateAsync("UPDATE agents SET payload = $payload WHERE id = $id;", agent.Id, agent, null, ct);
+
+    public async Task DeleteAgentAsync(string id, CancellationToken ct)
+    {
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(ct);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                DELETE FROM audit_events WHERE
+                    (payload ->> 'targetType' = 'agent' AND payload ->> 'targetId' = $id) OR
+                    (payload ->> 'targetType' = 'task' AND payload ->> 'targetId' IN (SELECT id FROM tasks WHERE payload ->> 'agentId' = $id)) OR
+                    (payload ->> 'targetType' = 'run' AND payload ->> 'targetId' IN (SELECT id FROM runs WHERE payload ->> 'agentId' = $id)) OR
+                    (payload ->> 'targetType' = 'schedule' AND payload ->> 'targetId' IN (SELECT id FROM schedules WHERE payload ->> 'agentId' = $id));
+                DELETE FROM schedules WHERE payload ->> 'agentId' = $id;
+                UPDATE schedules SET payload = json_remove(payload, '$.lastRunId')
+                    WHERE payload ->> 'lastRunId' IN (SELECT id FROM runs WHERE payload ->> 'agentId' = $id);
+                DELETE FROM runs WHERE payload ->> 'agentId' = $id;
+                DELETE FROM tasks WHERE payload ->> 'agentId' = $id;
+                DELETE FROM agents WHERE id = $id;
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            await cmd.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        finally { _writeLock.Release(); }
+    }
+
     // ---------- Runtimes ----------
 
     public Task<List<RuntimeInstance>> GetRuntimesAsync(CancellationToken ct = default)
@@ -193,6 +225,9 @@ public sealed class SqliteDataStore : IDataStore
             "INSERT INTO runs (id, started_at, payload) VALUES ($id, $ts, $payload) ON CONFLICT(id) DO UPDATE SET started_at = excluded.started_at, payload = excluded.payload;",
             run.Id, run.StartedAt, run, ct);
 
+    public Task<bool> TryUpdateRunAsync(RunRecord run, CancellationToken ct) =>
+        TryUpdateAsync("UPDATE runs SET payload = $payload WHERE id = $id;", run.Id, run, null, ct);
+
     // ---------- Paired dispatch ----------
 
     public async Task<bool> TryQueueAsync(TaskRecord task, RunRecord run, AgentDefinition agent,
@@ -234,14 +269,14 @@ public sealed class SqliteDataStore : IDataStore
         QueryListAsync<RunRecord>("SELECT payload FROM runs WHERE payload ->> 'dispatch' IS NOT NULL AND payload ->> 'endedAt' IS NULL ORDER BY started_at;", ct);
 
     public Task<bool> TryUpdateDeviceAsync(RuntimeInstance device, string expectedRevision, CancellationToken ct) =>
-        CompareExchangeAsync("UPDATE runtimes SET payload = $payload WHERE id = $id AND payload ->> 'revision' = $revision;",
+        TryUpdateAsync("UPDATE runtimes SET payload = $payload WHERE id = $id AND payload ->> 'revision' = $revision;",
             device.Id, device, expectedRevision, ct);
 
     public Task<bool> TryUpdateDispatchAsync(RunRecord run, string expectedRevision, CancellationToken ct) =>
-        CompareExchangeAsync("UPDATE runs SET payload = $payload WHERE id = $id AND payload ->> 'revision' = $revision;",
+        TryUpdateAsync("UPDATE runs SET payload = $payload WHERE id = $id AND payload ->> 'revision' = $revision;",
             run.Id, run, expectedRevision, ct);
 
-    private async Task<bool> CompareExchangeAsync<T>(string sql, string id, T value, string revision, CancellationToken ct)
+    private async Task<bool> TryUpdateAsync<T>(string sql, string id, T value, string? revision, CancellationToken ct)
     {
         await _writeLock.WaitAsync(ct);
         try
@@ -251,7 +286,7 @@ public sealed class SqliteDataStore : IDataStore
             cmd.CommandText = sql;
             cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(value, DomainJson.Options));
             cmd.Parameters.AddWithValue("$id", id);
-            cmd.Parameters.AddWithValue("$revision", revision);
+            if (revision != null) cmd.Parameters.AddWithValue("$revision", revision);
             return await cmd.ExecuteNonQueryAsync(ct) == 1;
         }
         finally

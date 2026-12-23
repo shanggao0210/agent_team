@@ -689,7 +689,8 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         Func<RunProgressUpdate, CancellationToken, Task> publish,
         string line,
         StringBuilder finalAssistantMessage,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool brokerTurn = false)
     {
         if (!line.TrimStart().StartsWith('{'))
         {
@@ -711,6 +712,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
             static string? GetStr(JsonElement el, string prop)
                 => el.TryGetProperty(prop, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+
+            if (brokerTurn && (GetStr(root, "agentId") != null || hasData && GetStr(data, "parentToolCallId") != null))
+                return null;
 
             switch (rawType)
             {
@@ -794,10 +798,12 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                     var content = hasData ? GetStr(data, "content") : null;
                     if (!string.IsNullOrWhiteSpace(content))
                     {
-                        // Keep the latest assistant message as the candidate standalone deliverable
-                        // (replaces earlier progress chatter like "I'll inspect the repo...")
-                        finalAssistantMessage.Clear();
-                        finalAssistantMessage.Append(content.Trim());
+                        if (!brokerTurn)
+                        {
+                            // Keep the latest assistant message as the candidate standalone deliverable.
+                            finalAssistantMessage.Clear();
+                            finalAssistantMessage.Append(content.Trim());
+                        }
 
                         var preview = content.Trim();
                         if (preview.Length > 260) preview = preview[..260] + "…";
@@ -808,6 +814,10 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                             Event = NewEvent(runId, "message", agentId, preview,
                                 new() { ["model"] = hasData ? GetStr(data, "model") : null, ["length"] = content.Length })
                         }, ct);
+                        if (brokerTurn && GetStr(data, "phase") == "final_answer" &&
+                            (!data.TryGetProperty("toolRequests", out var tools) || tools.ValueKind == JsonValueKind.Null ||
+                             tools.ValueKind == JsonValueKind.Array && tools.GetArrayLength() == 0))
+                            return content.Trim();
                     }
                     break;
                 }

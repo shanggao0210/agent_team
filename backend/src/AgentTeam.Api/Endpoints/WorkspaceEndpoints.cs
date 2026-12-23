@@ -7,6 +7,9 @@ namespace AgentTeam.Api.Endpoints;
 
 public static class WorkspaceEndpoints
 {
+    private static WorkspaceSnapshot ForBrowser(WorkspaceSnapshot snapshot) =>
+        snapshot with { Schedules = snapshot.Schedules.ConvertAll(schedule => schedule.ForBrowser()) };
+
     public static RouteGroupBuilder MapWorkspaceEndpoints(this RouteGroupBuilder api)
     {
         api.MapGet("/health", (TaskOrchestratorService orchestrator) =>
@@ -21,10 +24,10 @@ public static class WorkspaceEndpoints
             Results.Ok(orchestrator.GetProviderStatus()));
 
         api.MapGet("/state", async (TaskOrchestratorService orchestrator, CancellationToken ct) =>
-            Results.Ok(await orchestrator.GetSnapshotAsync(ct)));
+            Results.Ok(ForBrowser(await orchestrator.GetSnapshotAsync(ct))));
 
         api.MapPost("/reset", async (bool? seedDemo, TaskOrchestratorService orchestrator, CancellationToken ct) =>
-            Results.Ok(await orchestrator.ResetWorkspaceAsync(seedDemo == true, ct)));
+            Results.Ok(ForBrowser(await orchestrator.ResetWorkspaceAsync(seedDemo == true, ct))));
 
         // Server-Sent Events (SSE) live stream backed by IEventBus (Local Channel or Azure Service Bus)
         api.MapGet("/events/stream", async (HttpContext http, IEventBus eventBus, CancellationToken ct) =>

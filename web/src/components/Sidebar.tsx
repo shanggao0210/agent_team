@@ -6,7 +6,7 @@ import {
   HardDrive,
   ListChecks,
   Moon,
-  RotateCcw,
+  Settings,
   Sparkles,
   Sun,
   Users,
@@ -16,7 +16,90 @@ import { hosted, signOut } from '../api/hostedAccess';
 import type { AppMode, NavScreen } from '../types/domain';
 import { isActiveRunState } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
-import { ConnectivityBadge } from './StatusBadge';
+import { AgentStatusBadges, ConnectivityBadge } from './StatusBadge';
+
+function WorkspaceSettings() {
+  const { appMode, syncStatus, resetDemoData } = useAppStore();
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [confirmed, setConfirmed] = React.useState(false);
+  const [pending, setPending] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const demo = appMode === 'simulate';
+  const workspace = demo ? 'Simulate (this browser)' : appMode === 'remote' ? 'Remote (Azure)' : 'Local';
+  const canReset = demo || syncStatus === 'live';
+
+  const reset = async () => {
+    if (!confirmed || !canReset || pending) return;
+    setPending(true);
+    setError(null);
+    try {
+      await resetDemoData();
+      dialog.current?.close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Workspace reset failed. Check the connection and retry.');
+      setConfirmed(false);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn btn-sm"
+        title="Settings"
+        aria-label="Settings"
+        aria-haspopup="dialog"
+        onClick={() => {
+          setConfirmed(false);
+          setError(null);
+          dialog.current?.showModal();
+        }}
+      >
+        <Settings size={14} aria-hidden="true" />
+      </button>
+      <dialog
+        ref={dialog}
+        className="modal-panel workspace-settings"
+        aria-labelledby="workspace-settings-title"
+        onCancel={event => { if (pending) event.preventDefault(); }}
+        onKeyDown={event => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          if (!pending) event.currentTarget.close();
+        }}
+      >
+        <h2 id="workspace-settings-title">Settings</h2>
+        <div className="danger-zone">
+          <h3>Danger Zone</h3>
+          <p>
+            {demo ? 'Restore the original demo squad in ' : 'Permanently clear the workspace in '}
+            <strong>{workspace}</strong>. This removes agents, runner registrations, tasks, run history, schedules and audit events.
+            This cannot be undone.
+          </p>
+          {canReset ? (
+            <label className="row">
+              <input type="checkbox" checked={confirmed} disabled={pending}
+                onChange={event => setConfirmed(event.target.checked)} />
+              I understand that my {workspace} data will be lost.
+            </label>
+          ) : <p role="status">Reconnect to live updates before clearing this workspace.</p>}
+          {error && <p role="alert">{error}</p>}
+          <div className="row-between">
+            <button type="button" className="btn" disabled={pending} onClick={() => dialog.current?.close()}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" disabled={!confirmed || !canReset || pending}
+              onClick={() => void reset()}>
+              {pending ? 'Resetting…' : demo ? 'Reset demo data' : 'Clear workspace data'}
+            </button>
+          </div>
+        </div>
+      </dialog>
+    </>
+  );
+}
 
 export const Sidebar: React.FC = () => {
   const {
@@ -24,18 +107,26 @@ export const Sidebar: React.FC = () => {
     navigate,
     openRunInWorkCenter,
     agents,
+    agentStatuses,
     runs,
     runtimes,
     appMode,
     setAppMode,
     backendConnected,
+    syncStatus,
+    lastSyncedAt,
     providerStatus,
     isHostedBackend,
     providerMismatch,
     theme,
     toggleTheme,
-    resetDemoData,
   } = useAppStore();
+  const status = appMode === 'simulate' ? 'Demo'
+    : providerMismatch ? 'Check'
+    : syncStatus === 'connecting' ? 'Connecting'
+    : syncStatus === 'reconnecting' ? 'Reconnecting'
+    : syncStatus === 'stale' ? (lastSyncedAt ? 'Stale' : 'Offline')
+    : 'Live';
 
   const modeOptions: Array<{ id: AppMode; label: string; icon: React.ReactNode; title: string }> = [
     {
@@ -133,22 +224,27 @@ export const Sidebar: React.FC = () => {
       </div>
 
       <div className="sidebar-squad" aria-label="Active teammates">
-        <div className="sidebar-section-label">Your Squad ({activeAgents.length})</div>
-        {activeAgents.length === 0 ? (
+        <div className="sidebar-section-label">
+          Your Squad {appMode === 'simulate' || lastSyncedAt ? `(${activeAgents.length})` : ''}
+        </div>
+        {appMode !== 'simulate' && !lastSyncedAt ? (
+          <div className="sidebar-section-label">Workspace data unavailable</div>
+        ) : activeAgents.length === 0 ? (
           <div style={{ padding: '4px 12px', fontSize: 12, color: 'var(--text-sidebar-muted)' }}>
             No active teammates yet.
           </div>
         ) : (
           activeAgents.slice(0, 5).map((member) => {
-            const rt = runtimes.find((r) => r.id === member.defaultRuntimeId);
+            const memberStatus = agentStatuses[member.id];
+            const runId = memberStatus.activeRun?.id ?? member.lastRunId;
             return (
               <button
                 key={member.id}
                 type="button"
                 className="sidebar-member-btn"
                 onClick={() =>
-                  member.lastRunId
-                    ? openRunInWorkCenter(member.lastRunId)
+                  runId
+                    ? openRunInWorkCenter(runId)
                     : navigate('roster')
                 }
                 title={`View ${member.name} — ${member.role}`}
@@ -159,14 +255,15 @@ export const Sidebar: React.FC = () => {
                   accentColor={member.accentColor}
                   avatarStyle={member.avatarStyle}
                   size={30}
-                  lifecycle={member.lifecycle}
-                  connectivity={rt?.connectivity}
-                  executionState={member.executionState}
-                  showPresence
+                  status={memberStatus}
+                  decorative
                 />
                 <div style={{ minWidth: 0 }}>
                   <div className="sidebar-member-name">{member.name}</div>
                   <div className="sidebar-member-role">{member.role}</div>
+                  <div className="sidebar-member-status">
+                    <AgentStatusBadges status={memberStatus} compact />
+                  </div>
                 </div>
               </button>
             );
@@ -200,7 +297,7 @@ export const Sidebar: React.FC = () => {
               ? 'Simulate mode: demo data persisted in browser localStorage'
               : providerStatus
               ? `DB: ${providerStatus.database}\nStorage: ${providerStatus.storage}\nSecrets: ${providerStatus.secrets}\nEventBus: ${providerStatus.eventBus}\nRunner: ${providerStatus.runnerExecutionMode}`
-              : 'Backend unreachable'
+              : status
           }
         >
           <div>
@@ -218,27 +315,24 @@ export const Sidebar: React.FC = () => {
                 ? `${providerStatus?.database.includes('Azure') ? 'Azure PG' : 'SQLite'} · ${
                     isHostedBackend ? 'Hosted API' : providerStatus?.runnerExecutionMode ?? 'Simulated'
                   }`
-                : 'Backend offline'}
+                : providerMismatch ? 'Provider mismatch' : syncStatus === 'connecting' ? 'Checking backend' : 'Backend offline'}
+              {lastSyncedAt && appMode !== 'simulate' && (
+                <div title={lastSyncedAt.toLocaleString()}>Last synced {lastSyncedAt.toLocaleTimeString()}</div>
+              )}
             </div>
           </div>
           <span
             className={`badge ${
-              appMode === 'simulate'
+              status === 'Demo'
                 ? 'badge-info'
-                : !backendConnected
+                : status === 'Offline'
                 ? 'badge-danger'
-                : providerMismatch
-                ? 'badge-warning'
-                : 'badge-success'
+                : status === 'Live'
+                ? 'badge-success'
+                : 'badge-warning'
             }`}
           >
-            {appMode === 'simulate'
-              ? 'Demo'
-              : !backendConnected
-              ? 'Offline'
-              : providerMismatch
-              ? 'Check'
-              : 'Live'}
+            {status}
           </span>
         </div>
 
@@ -281,24 +375,7 @@ export const Sidebar: React.FC = () => {
               </>
             )}
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            title={
-              appMode === 'simulate'
-                ? 'Reset demo squad (browser cache)'
-                : `Clear ${appMode} workspace to empty team`
-            }
-            aria-label={appMode === 'simulate' ? 'Reset demo data' : 'Clear workspace data'}
-            style={{
-              background: 'rgba(148,163,184,0.12)',
-              color: '#e2e8f0',
-              borderColor: 'rgba(148,163,184,0.2)',
-            }}
-            onClick={() => void resetDemoData()}
-          >
-            <RotateCcw size={14} aria-hidden="true" />
-          </button>
+          <WorkspaceSettings key={appMode} />
         </div>
       </div>
     </aside>

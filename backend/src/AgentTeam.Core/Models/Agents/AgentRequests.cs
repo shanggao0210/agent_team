@@ -1,5 +1,7 @@
 namespace AgentTeam.Core.Models;
 
+public enum DeleteAgentResult { Deleted, NotFound, Busy, ArtifactCleanupFailed }
+
 public sealed record CreateAgentRequest
 {
     public required string Name { get; init; }

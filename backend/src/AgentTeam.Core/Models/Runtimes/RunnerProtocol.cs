@@ -104,7 +104,10 @@ public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = nul
     DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null);
 public sealed record Attempt(string RunId, string AttemptId);
 public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
-    string? Repository = null);
+    string? Repository = null)
+{
+    public const int MaxDescriptionLength = 512;
+}
 public sealed record RunApproval(ActionRequest Request, DateTimeOffset ExpiresAt, bool? Approved = null, bool Consumed = false);
 public sealed record ApprovalDecision(ActionRequest Request, bool Approve);
 public sealed record ApprovalReply(bool? Approved);
@@ -113,6 +116,10 @@ public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, s
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
     string[]? Repositories = null, string? RepositoryBinding = null);
 public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job);
-public sealed record RunnerNote(string Kind, string Message, string? Report = null);
+public sealed record RunnerNote(string Kind, string Message, string? Report = null)
+{
+    public const int MaxMessageLength = 2048;
+    public const int MaxReportBytes = 128 * 1024;
+}
 public sealed record RunnerBatch(Attempt Attempt, int FirstSequence, RunnerNote[] Notes);
 public sealed record RunnerReceipt(int Sequence, bool Cancel);

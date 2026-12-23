@@ -9,14 +9,18 @@ internal sealed record WorkspaceDiscovery(bool Checks, bool Publish, string? Ove
     private sealed record CheckoutOverride(string? BaseBranch = null, string? Solution = null,
         Dictionary<string, string[]>? Commands = null);
 
-    public void ValidateOverrides(string workspace) => ReadOverrides(workspace);
+    public string[] ValidateOverrides(string workspace) => [.. ReadOverrides(workspace).Keys];
 
     private Dictionary<string, CheckoutOverride> ReadOverrides(string workspace)
     {
         if (Overrides == null) return [];
         var file = new FileInfo(Overrides);
-        if (WorkspaceFiles.Within(workspace, file.FullName) || file.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+        if (file.FullName.StartsWith(@"\\") || WorkspaceFiles.Within(workspace, file.FullName) ||
+            !file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
             file.Length > 32768) throw new ArgumentException("Use a local overrides file outside the workspace, up to 32 KiB.");
+        for (var dir = file.Directory; dir != null; dir = dir.Parent)
+            if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new ArgumentException("Overrides paths cannot contain links.");
         var entries = JsonSerializer.Deserialize<Dictionary<string, CheckoutOverride>>(File.ReadAllBytes(file.FullName), ExecutionPolicy.Json)
             ?? throw new ArgumentException("Expected overrides keyed by checkout folder.");
         foreach (var (alias, entry) in entries)
@@ -75,7 +79,7 @@ internal sealed record WorkspaceDiscovery(bool Checks, bool Publish, string? Ove
     }
 
     public async Task<ExecutionPolicy> ResolveAsync(string workspace, RunnerProfile profile, string[] selected,
-        bool checks, CancellationToken ct)
+        bool checks, CancellationToken ct, IsolatedWorkspace? isolated = null)
     {
         if (!profile.DiscoverRepositories || !profile.AllowsRepositories(selected))
             throw new ActionDeniedException("Select discovered checkouts for this task.");
@@ -88,6 +92,7 @@ internal sealed record WorkspaceDiscovery(bool Checks, bool Publish, string? Ove
             if (!profile.Repositories!.Any(grant.SameCheckout))
                 throw new ActionDeniedException($"Checkout {alias} changed since discovery. Refresh and review it before retrying.");
             var root = WorkspaceFiles.RepositoryRoot(workspace, alias);
+            if (isolated != null) root = (await isolated.PrepareAsync(root, alias, ct)).Path;
             var commands = Checks && checks ? DetectTargets(root, entry, ct) : [];
             policies.Add(alias, new(alias, commands, grant.Actions.Where(RunnerActions.IsGit).ToArray(),
                 remote, grant.BaseBranch ?? "", Provider: grant.Provider, DiscoveredBase: entry?.BaseBranch == null));
@@ -101,7 +106,7 @@ internal sealed record WorkspaceDiscovery(bool Checks, bool Publish, string? Ove
     private static bool IsProject(string file) =>
         Path.GetExtension(file).ToLowerInvariant() is ".csproj" or ".vbproj" or ".fsproj";
 
-    private static IEnumerable<string> Manifests(string root, CancellationToken ct)
+    internal static IEnumerable<string> Manifests(string root, CancellationToken ct)
     {
         var pending = new Stack<DirectoryInfo>();
         pending.Push(new(root));

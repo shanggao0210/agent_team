@@ -143,7 +143,7 @@ public sealed partial class TaskOrchestratorService
 
     public async Task<DeviceGrant?> PairDeviceAsync(string code, RunnerProfile profile, CancellationToken ct)
     {
-        if (!Hosted || code.Length != 32 || profile is null || !ValidProfile(profile) ||
+        if (!Hosted || code.Length != 32 || profile is not { ShareReports: true } || !ValidProfile(profile) ||
             profile.DiscoverRepositories && profile.Repositories!.Length != 0) return null;
         var rt = await _dataStore.GetRuntimeAsync("device-" + Digest(code), ct);
         if (rt?.Device is not { Status: "invited" } invitation ||
@@ -238,13 +238,14 @@ public sealed partial class TaskOrchestratorService
     }
 
     private bool IsOnline(RuntimeInstance rt) =>
-        rt.Device is { Status: "active", Profile.Ready: true } && rt.Connectivity == "online" &&
+        rt.Device is { Status: "active", Profile: { Ready: true, ShareReports: true } } && rt.Connectivity == "online" &&
         DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var last) && last.AddSeconds(90) > _clock.GetUtcNow();
 
     private string? CheckDevice(RuntimeInstance rt, List<string> tools)
     {
         if (!Hosted || rt.Device is not { Status: "active", Profile: { } profile })
             return "Runner is not approved or has been disabled.";
+        if (!profile.ShareReports) return "Report sharing is required. Update and restart this runner without re-pairing.";
         if (!ValidProfile(profile)) return "Incompatible runner profile. Update the runner and pair again.";
         return !profile.Allows(tools)
             ? "Use only approved tools. All grants require read. Publishing requires edit, then commit, push and PR in order."

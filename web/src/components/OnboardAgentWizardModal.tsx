@@ -20,6 +20,8 @@ import {
 import { useAppStore } from '../store/AppStore';
 import type { TestAgentResult } from '../store/AppStore';
 import type { AvatarStyle } from '../types/domain';
+import { reportSharingNotice } from '../utils/workspace';
+import { getAgentStatus } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge } from './StatusBadge';
 
@@ -353,7 +355,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   )}
                   <span className="field-hint">
                     {profile
-                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.allowRead ? 'Select Filesystem Read to enable other grants.' : 'Prompt-only.'} ${profile.shareReports ? 'Reports are uploaded.' : 'Reports stay on the device.'}`
+                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.allowRead ? 'Select Filesystem Read to enable other grants.' : 'Prompt-only.'} ${reportSharingNotice(profile.shareReports)}`
                       : isHostedSimulation
                       ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
                       : 'Pinned to Local PC (Copilot CLI wrapped by Agency, full local PC access) until manually changed.'}
@@ -547,10 +549,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     accentColor={draftAccent}
                     avatarStyle={draftStyle}
                     size={52}
-                    lifecycle={step === 4 ? 'active' : 'draft'}
-                    connectivity={selectedRunner?.connectivity}
-                    executionState="idle"
-                    showPresence
+                    status={getAgentStatus({ lifecycle: step === 4 ? 'active' : 'draft', executionState: 'idle' }, selectedRunner)}
                   />
                   <div>
                     <h3 className="teammate-name">{draftName || 'New Teammate'}</h3>

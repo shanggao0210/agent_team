@@ -9,3 +9,9 @@ export function readWorkspace(form: HTMLFormElement) {
 export function workspaceLabel(item: { workspace?: string; repositories?: string[] }) {
   return item.repositories?.length ? `${item.workspace} (${item.repositories.join(', ')})` : item.workspace;
 }
+
+export function reportSharingNotice(enabled: boolean) {
+  return enabled
+    ? 'Final reports are shared in Work Center.'
+    : 'Report sharing is required. Update and restart the runner without re-pairing.';
+}

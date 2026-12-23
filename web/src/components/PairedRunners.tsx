@@ -3,6 +3,7 @@ import { Plus, X } from 'lucide-react';
 import { toolOptions } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { DeviceAction, PairInvitation, PairRequest, RuntimeInstance } from '../types/domain';
+import { reportSharingNotice } from '../utils/workspace';
 
 const dependencyLabels = {
   dotnet: 'dotnet', node: 'Node.js', npm: 'npm', pwsh: 'PowerShell (pwsh)',
@@ -101,7 +102,7 @@ export function PairedRunners() {
     return (
       <div className="form-grid">
         <p>Compare the full fingerprint with the one printed on the device. Only approve an exact match.</p>
-        <p>Confirm actual permissions: {toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · Reports: {rt.device?.profile?.shareReports ? 'Shared' : 'Device only'}</p>
+        <p>Confirm actual permissions: {toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · {reportSharingNotice(!!rt.device?.profile?.shareReports)}</p>
         {rt.device?.profile?.discoverRepositories
           ? <p>This pairs the workspace only. Start the runner, then trust individual checkouts here before assigning work.</p>
           : rt.device?.profile?.executionProfile && <p>Review the commands printed on the device. Granted checks run automatically with the runner user’s Windows permissions.</p>}
@@ -168,18 +169,19 @@ export function PairedRunners() {
           const profile = device.profile;
           const active = runs.filter(r => r.runtimeId === rt.id && !r.endedAt);
           const busyCount = active.filter(r => r.dispatch?.attemptId).length;
-          const status = device.status !== 'active' ? device.status :
+          const status = device.status !== 'active' ? device.status : !profile?.shareReports ? 'Update required' :
             rt.connectivity === 'online' ? (busyCount ? 'Busy' : 'Online') : rt.availabilityLabel;
           return (
             <article className="card" key={rt.id} style={{ marginTop: 12 }}>
               <div className="row-between">
                 <h3 className="card-title">{rt.name} · {runtimeTypeLabels[rt.type]}</h3>
-                <span className={`badge ${device.status === 'active' && rt.connectivity === 'online' ? 'badge-success' : 'badge-neutral'}`}>{status}</span>
+                <span className={`badge ${device.status === 'active' && profile?.shareReports && rt.connectivity === 'online' ? 'badge-success' : 'badge-neutral'}`}>{status}</span>
               </div>
               {profile && (
                 <>
                   <p>{profile.platform} · Agency {profile.agencyVersion} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
-                  <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'Prompt-only'} · Reports: {profile.shareReports ? 'Shared' : 'Device only'}</p>
+                  <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'Prompt-only'}</p>
+                  {device.status === 'active' && <p className={profile.shareReports ? 'field-hint' : 'banner banner-warning'}>{reportSharingNotice(profile.shareReports)}</p>}
                   {profile.executionProfile && <p>Native actions: <strong>{profile.executionProfile}</strong> · {profile.actions?.join(', ')}</p>}
                   <ProfileDependencies runtime={rt} />
                   {device.status === 'active' && profile.discoverRepositories && inventory(rt, busyCount > 0)}
@@ -250,6 +252,7 @@ export function PairedRunners() {
                 <div className="field-hint">
                   <strong>Requirements on this {request.type === 'devbox' ? 'Dev Box' : 'PC'}</strong>
                   <p>Install Agency and sign in to Copilot on this device.</p>
+                  <p>Report sharing is required. Every completed run uploads a redacted Markdown report to Work Center. Redaction is best effort. Only use workspaces approved for sharing.</p>
                   {actions !== 'none' && <>
                     <p>Granted checks run automatically in the checkout. Project code can access files and services with your Windows permissions, even without an edit grant.</p>
                     {discover ? <>
@@ -278,9 +281,9 @@ export function PairedRunners() {
               selected?.device && selected.device.status !== 'invited' ? <p>Invitation status: {selected.device.status}</p> : (
               <div className="form-grid">
                 <p>On {request.name}, open PowerShell in the published runner folder. Check the API address and replace the example with a trusted directory.</p>
-                <code style={{ overflowWrap: 'anywhere' }}>{`.\\agentteam-runner.exe pair ${runnerApi.baseUrl} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`}</code>
+                <code style={{ overflowWrap: 'anywhere' }}>{`.\\agentteam-runner.exe pair ${runnerApi.baseUrl} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" --share-reports --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`}</code>
                 {discover && <p>Use a parent directory, not a single clone. After device approval start the runner, then review and trust individual checkouts.</p>}
-                <p>The local command sets the maximum permissions. Add <code>--share-reports</code> to upload final reports only if authorized.</p>
+                <p>The local command sets the maximum permissions. Final reports are always shared in Work Center → History → Artifacts.</p>
                 {actions === 'checks' && <p>Review the detected native commands before entering the code. Grant checks to agents only for trusted repositories.</p>}
                 {actions === 'profile' && <p>Replace the example profile with a trusted local JSON file. Review the commands before entering the code. Scripts, publishing and deployment require approval in Work Center.</p>}
                 <p>Enter this code at the hidden prompt. It expires at {new Date(invitation.expiresAt).toLocaleTimeString()}.</p>

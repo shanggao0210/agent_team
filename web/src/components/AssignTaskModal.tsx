@@ -7,53 +7,74 @@ import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge } from './StatusBadge';
 import { WorkspacePicker } from './WorkspacePicker';
 import { readWorkspace } from '../utils/workspace';
+import { canAssignTask, isRunnerReady } from '../utils/performance';
 
 interface AssignTaskModalProps {
   agent: AgentDefinition;
+  chooseAgent?: boolean;
   onClose: () => void;
 }
 
-export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose }) => {
-  const { runtimes, isHostedBackend, runtimeTypeLabels, startTask, openRunInWorkCenter } = useAppStore();
-  const compatibleRuntimes = runtimes.filter((r) => r.isMvpSupported && r.type === agent.runtimeType);
-  const isHostedSimulation = agent.runtimeType === 'hosted_simulator';
+export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent: initial, chooseAgent, onClose }) => {
+  const { agents, runtimes, agentStatuses, isHostedBackend, runtimeTypeLabels, startTask, openRunInWorkCenter } = useAppStore();
+  const [agentId, setAgentId] = useState(initial.id);
+  const agent = agents.find(item => item.id === agentId);
 
   const [objective, setObjective] = useState('');
   const [inputs, setInputs] = useState(isHostedBackend ? '' : LOCAL_TASK_PATH);
-  const [runtimeId, setRuntimeId] = useState(agent.defaultRuntimeId);
+  const [runtimeId, setRuntimeId] = useState(initial.defaultRuntimeId);
   const [priority, setPriority] = useState<TaskPriority>('normal');
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !submitting) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, submitting]);
 
+  if (!agent) return (
+    <div className="modal-backdrop">
+      <div className="modal-panel" role="alertdialog" aria-label="Agent unavailable">
+        <p>This agent is no longer available. Close this form and choose another agent.</p>
+        <button className="btn" onClick={onClose}>Close</button>
+      </div>
+    </div>
+  );
+  const compatibleRuntimes = runtimes.filter((r) => r.isMvpSupported && r.type === agent.runtimeType);
+  const isHostedSimulation = agent.runtimeType === 'hosted_simulator';
   const selectedRuntime = compatibleRuntimes.find((r) => r.id === runtimeId);
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submitting) return;
     if (!objective.trim()) {
       setError(`Tell ${agent.name} what you'd like them to work on.`);
       return;
     }
-    const res = await startTask({
-      objective,
-      inputs,
-      ...readWorkspace(e.currentTarget),
-      agentId: agent.id,
-      runtimeId,
-      priority,
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
+    setSubmitting(true);
+    try {
+      const res = await startTask({
+        objective,
+        inputs,
+        ...readWorkspace(e.currentTarget),
+        agentId: agent.id,
+        runtimeId,
+        priority,
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      onClose();
+      openRunInWorkCenter(res.run);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to assign task.');
+    } finally {
+      setSubmitting(false);
     }
-    onClose();
-    openRunInWorkCenter(res.run.id);
   };
 
   return (
@@ -62,7 +83,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
       role="dialog"
       aria-modal="true"
       aria-labelledby="assign-modal-title"
-      onClick={onClose}
+      onClick={submitting ? undefined : onClose}
     >
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="card-header">
@@ -73,17 +94,14 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
               accentColor={agent.accentColor}
               avatarStyle={agent.avatarStyle}
               size={44}
-              lifecycle={agent.lifecycle}
-              connectivity={selectedRuntime?.connectivity}
-              executionState={agent.executionState}
-              showPresence
+              status={agentStatuses[agent.id]}
             />
             <div>
               <h2 id="assign-modal-title" className="card-title">
-                Brief {agent.name}
+                Assign Task
               </h2>
               <p className="card-subtitle">
-                {agent.role} · Pinned to <strong>{runtimeTypeLabels[agent.runtimeType]}</strong>
+                {agent.name} · {agent.role} · <strong>{runtimeTypeLabels[agent.runtimeType]}</strong>
               </p>
             </div>
           </div>
@@ -91,6 +109,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
             type="button"
             className="btn btn-ghost btn-sm"
             aria-label="Close modal"
+            disabled={submitting}
             onClick={onClose}
           >
             <X size={16} aria-hidden="true" />
@@ -104,6 +123,24 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
         )}
 
         <form className="form-grid" onSubmit={handleSubmit}>
+          {chooseAgent && (
+            <div className="field">
+              <label htmlFor="assign-agent">Assign to Agent</label>
+              <select id="assign-agent" className="select" value={agentId} disabled={submitting}
+                onChange={event => {
+                  const next = agents.find(item => item.id === event.target.value);
+                  if (next) {
+                    setAgentId(next.id);
+                    setRuntimeId(next.defaultRuntimeId);
+                    setError(null);
+                  }
+                }}>
+                {agents.filter(item => item.lifecycle === 'active').map(item => (
+                  <option key={item.id} value={item.id}>{item.name} — {item.role}</option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="field">
             <label htmlFor="quick-objective">What should {agent.name} work on?</label>
             <textarea
@@ -184,12 +221,18 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent, onClose
           </div>
 
           <WorkspacePicker runtime={selectedRuntime} />
+          {!canAssignTask(selectedRuntime) && (
+            <div className="banner banner-warning" role="status">
+              Choose an available runner or check this runner in Execution Environments.
+            </div>
+          )}
           <div className="row-between" style={{ marginTop: 6 }}>
-            <button type="button" className="btn" onClick={onClose}>
+            <button type="button" className="btn" disabled={submitting} onClick={onClose}>
               Cancel
             </button>
-            <button type="submit" className="btn btn-primary" disabled={!selectedRuntime}>
-              <Send size={14} aria-hidden="true" /> Send to {agent.name}
+            <button type="submit" className="btn btn-primary" disabled={submitting || !canAssignTask(selectedRuntime) || agent.lifecycle !== 'active'}>
+              <Send size={14} aria-hidden="true" />
+              {submitting ? 'Assigning…' : selectedRuntime?.device && !isRunnerReady(selectedRuntime) ? 'Queue Task' : 'Assign Task'}
             </button>
           </div>
         </form>

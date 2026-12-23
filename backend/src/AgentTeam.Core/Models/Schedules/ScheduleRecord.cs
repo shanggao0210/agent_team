@@ -13,6 +13,7 @@ public sealed record ScheduleRecord
     public required string RuntimeId { get; init; }
     public required string Priority { get; init; }
     public required string Frequency { get; init; } // once | daily | weekly | hourly
+    public int? DayOfWeek { get; init; } // Weekly only, Sunday = 0
     public required string RunAt { get; init; }
     public required string Timezone { get; init; }
     public required bool Enabled { get; init; }

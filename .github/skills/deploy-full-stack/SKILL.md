@@ -1,9 +1,11 @@
 ---
 name: deploy-full-stack
-description: Preview, deploy, redeploy or verify Agent Team FullStack on Azure Container Apps and Static Web Apps with Entra sign-in. Use for the hosted UI, API, Azure data tier and hosted simulation, not local PC runner pairing.
+description: Preview, deploy, redeploy or verify Agent Team FullStack on Azure Container Apps and Static Web Apps with Entra sign-in. Use for coordinated API, UI and data tier deployments, not frontend-only releases or local PC runner pairing.
 ---
 
 # Deploy Agent Team FullStack
+
+For a UI-only change to an existing site, use [deploy-frontend](../deploy-frontend/SKILL.md) instead. Do not run FullStack for "deploy frontend".
 
 Follow the [shared deployment safeguards](../deploy-agent-team/SKILL.md#preview-and-apply) and [FullStack guide](../../../infra/README.md#fullstack). Run from the repository root using PowerShell 7.4+ on Windows. The deployment creates a data tier and an always-on API replica. It uses `HostedSimulation`, not a connection to the user's PC.
 

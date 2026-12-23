@@ -17,7 +17,7 @@ import { useAppStore } from '../store/AppStore';
 import type { AgentDefinition, CoachingNote } from '../types/domain';
 import { computeAgentPerformance, formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
-import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
+import { AgentStatusBadges, RunStateBadge } from './StatusBadge';
 
 interface AgentPerformanceDrawerProps {
   agent: AgentDefinition;
@@ -30,7 +30,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   onClose,
   onAssignTask,
 }) => {
-  const { runs, tasks, runtimes, rateRun, addCoachingNote, navigate, openRunInWorkCenter } =
+  const { runs, tasks, agentStatuses, rateRun, addCoachingNote, navigate, openRunInWorkCenter } =
     useAppStore();
   const [noteCategory, setNoteCategory] = useState<CoachingNote['category']>('coaching');
   const [noteText, setNoteText] = useState('');
@@ -44,7 +44,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   }, [onClose]);
 
   const perf = computeAgentPerformance(agent, runs);
-  const runtime = runtimes.find((r) => r.id === agent.defaultRuntimeId);
+  const status = agentStatuses[agent.id];
   const agentRuns = runs
     .filter((r) => r.agentId === agent.id)
     .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
@@ -83,10 +83,8 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
               accentColor={agent.accentColor}
               avatarStyle={agent.avatarStyle}
               size={56}
-              lifecycle={agent.lifecycle}
-              connectivity={runtime?.connectivity}
-              executionState={agent.executionState}
-              showPresence
+              status={status}
+              decorative
             />
             <div>
               <div className="row" style={{ marginBottom: 4 }}>
@@ -101,8 +99,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                 <span className={`badge ${standingBadgeClass}`}>
                   <Award size={12} aria-hidden="true" /> {perf.standingLabel}
                 </span>
-                <LifecycleBadge lifecycle={agent.lifecycle} />
-                {runtime && <ConnectivityBadge connectivity={runtime.connectivity} />}
+                <AgentStatusBadges status={status} />
               </div>
             </div>
           </div>
@@ -223,7 +220,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                     ? formatDuration(
                         new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime()
                       )
-                    : 'Running';
+                    : null;
 
                   return (
                     <div
@@ -237,7 +234,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                     >
                       <div className="row-between">
                         <div className="row">
-                          <RunStateBadge state={run.state} />
+                          <RunStateBadge run={run} />
                           <strong>{task?.objective ?? run.taskId}</strong>
                         </div>
                         <button
@@ -266,7 +263,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
 
                       <div className="row-between" style={{ marginTop: 8 }}>
                         <span className="muted">
-                          Turnaround: <strong>{duration}</strong> · {run.artifacts.length}{' '}
+                          {duration && <>Turnaround: <strong>{duration}</strong> · </>}{run.artifacts.length}{' '}
                           artifact{run.artifacts.length === 1 ? '' : 's'} ·{' '}
                           {new Date(run.startedAt).toLocaleTimeString()}
                         </span>
@@ -406,7 +403,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
               onAssignTask(agent);
             }}
           >
-            <Send size={13} aria-hidden="true" /> Give {agent.name} a Task
+            <Send size={13} aria-hidden="true" /> Assign Task
           </button>
         </div>
       </div>

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using AgentTeam.Api;
 using AgentTeam.Api.Endpoints;
 using AgentTeam.Core.Models;
@@ -161,6 +162,99 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    public async Task Delete_Agent_Purges_Only_Its_Work_And_Artifacts_Across_Restart()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        const string id = "agent-repo-analyst";
+        var before = await orch.GetSnapshotAsync();
+        var agent = before.Agents.Single(a => a.Id == id);
+        var removedRuns = before.Runs.Where(r => r.AgentId == id).ToList();
+        var removedSchedules = before.Schedules.Where(s => s.AgentId == id).ToList();
+        var reassigned = before.Schedules.First(s => s.AgentId != id);
+        await store.UpsertScheduleAsync(reassigned with { LastRunId = removedRuns[0].Id });
+        var options = new LocalResourceOptions { DataDirectory = _tempDir };
+        var storage = new LocalFileArtifactStorage(Options.Create(options));
+        var staging = Directory.CreateDirectory(Path.Combine(options.GetArtifactsDirectory(), "_staging", removedRuns[0].Id));
+        await File.WriteAllTextAsync(Path.Combine(staging.FullName, "transcript.md"), "test transcript");
+        await orch.SetAgentLifecycleAsync(id, "archived");
+
+        Assert.Equal(DeleteAgentResult.Deleted, await orch.DeleteAgentAsync(id));
+        Assert.Equal(DeleteAgentResult.NotFound, await orch.DeleteAgentAsync(id));
+        Assert.False(await store.TryUpdateAgentAsync(agent, default));
+        Assert.False(await store.TryUpdateRunAsync(removedRuns[0], default));
+        var (reopened, _) = await CreateOrchestratorAsync();
+        var after = await reopened.GetSnapshotAsync();
+        Assert.Equal(before.Agents.Where(a => a.Id != id).Select(a => a.Id), after.Agents.Select(a => a.Id));
+        Assert.Equal(before.Runtimes.Select(r => r.Id), after.Runtimes.Select(r => r.Id));
+        Assert.Equal(before.Tasks.Where(t => t.AgentId != id).Select(t => t.Id), after.Tasks.Select(t => t.Id));
+        Assert.Equal(before.Runs.Where(r => r.AgentId != id).Select(r => r.Id), after.Runs.Select(r => r.Id));
+        Assert.Equal(before.Schedules.Where(s => s.AgentId != id).Select(s => s.Id), after.Schedules.Select(s => s.Id));
+        Assert.Null(after.Schedules.Single(s => s.Id == reassigned.Id).LastRunId);
+        Assert.DoesNotContain(after.AuditEvents, e => removedRuns.Any(r => r.Id == e.TargetId));
+        Assert.Equal("agent.deleted", Assert.Single(after.AuditEvents, e => e.TargetId == id).Action);
+        Assert.False(Directory.Exists(staging.FullName));
+        foreach (var run in removedRuns)
+        {
+            Assert.False((await reopened.RetryRunAsync(run.Id)).Ok);
+            foreach (var artifact in run.Artifacts)
+            {
+                Assert.Null(await storage.GetBytesAsync(artifact.StorageKey!));
+                Assert.Null((await reopened.DownloadArtifactAsync(run.Id, artifact.Id)).Meta);
+            }
+        }
+        foreach (var schedule in removedSchedules)
+            Assert.False((await reopened.TriggerScheduleNowAsync(schedule.Id, due: schedule)).Ok);
+        var kept = after.Runs.SelectMany(r => r.Artifacts).First();
+        Assert.NotNull(await storage.GetBytesAsync(kept.StorageKey!));
+    }
+
+    [Fact]
+    public async Task Delete_Agent_Keeps_History_For_Retry_When_Artifact_Cleanup_Fails()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (orch, store) = await CreateOrchestratorAsync();
+        var run = (await store.GetRunAsync("run-demo-001"))!;
+        var root = new LocalResourceOptions { DataDirectory = _tempDir }.GetArtifactsDirectory();
+        var file = Path.Combine(root, run.Artifacts.Single().StorageKey!);
+        using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.Equal(DeleteAgentResult.ArtifactCleanupFailed, await orch.DeleteAgentAsync(run.AgentId));
+            Assert.NotNull(await store.GetAgentAsync(run.AgentId));
+            Assert.NotNull(await store.GetRunAsync(run.Id));
+            Assert.Contains(await store.GetSchedulesAsync(), s => s.AgentId == run.AgentId);
+        }
+        Assert.Equal(DeleteAgentResult.Deleted, await orch.DeleteAgentAsync(run.AgentId));
+        Assert.False(File.Exists(file));
+    }
+
+    [Fact]
+    public async Task Delete_Agent_Endpoint_Protects_Queued_Work_Until_Cancelled()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var (grant, task) = await EnrollAsync(orch, Profile);
+        var start = await orch.StartTaskAsync(task);
+        Assert.True(start.Ok, start.Error);
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(orch);
+        builder.Services.AddSingleton<AgentTeam.Core.Contracts.IDataStore>(store);
+        await using var app = builder.Build();
+        app.MapGroup("/api").MapAgentEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/") };
+        var path = $"agents/{task.AgentId}";
+        Assert.Equal(HttpStatusCode.Conflict, (await client.DeleteAsync(path)).StatusCode);
+        Assert.NotNull(await store.GetTaskAsync(start.Task!.Id));
+        Assert.True((await orch.CancelRunAsync(start.Run!.Id)).Ok);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync(path)).StatusCode);
+        Assert.NotNull(await store.GetRuntimeAsync(grant.RuntimeId));
+        Assert.Null(await store.GetRunAsync(start.Run.Id));
+    }
+
+    [Fact]
     public async Task Enforces_RuntimeType_Pinning_Without_Fallback()
     {
         var (orch, _) = await CreateOrchestratorAsync();
@@ -288,6 +382,123 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
+    [Theory]
+    [InlineData("2026-04-01T12:14:59.999Z", "UTC", "2026-04-01T12:15:00Z")]
+    [InlineData("2026-04-01T12:15:00Z", "UTC", "2026-04-01T13:15:00Z")]
+    [InlineData("2026-04-01T23:39:49Z", "UTC", "2026-04-02T00:15:00Z")]
+    [InlineData("2026-11-01T05:45:23Z", "America/New_York", "2026-11-01T06:15:00Z")]
+    public void Hourly_Schedule_Uses_Next_Local_Minute_Even_For_Legacy_Times(string now, string zone, string expected)
+    {
+        var next = TaskOrchestratorService.ComputeNextOccurrence("hourly", "07:15", zone, DateTimeOffset.Parse(now));
+        Assert.Equal(DateTimeOffset.Parse(expected), DateTimeOffset.Parse(next));
+    }
+
+    [Fact]
+    public async Task Hourly_Schedule_Uses_Workspace_Timezone_On_Creation_And_Advance()
+    {
+        var clock = new Clock { Now = DateTimeOffset.Parse("2026-04-01T12:22:15Z") };
+        var (orch, store) = await CreateOrchestratorAsync(clock: clock);
+        var schedule = await orch.CreateScheduleAsync(new()
+        {
+            Name = "Hourly check", Objective = "Report", AgentId = "agent-repo-analyst",
+            RuntimeId = "rt-local-primary", Frequency = "hourly", RunAt = "00:15", Timezone = "Asia/Kathmandu"
+        });
+        Assert.Equal(DateTimeOffset.Parse("2026-04-01T12:30:00Z"), DateTimeOffset.Parse(schedule.NextOccurrenceAt));
+
+        clock.Now = DateTimeOffset.Parse("2026-04-01T12:30:07Z");
+        var result = await orch.TriggerScheduleNowAsync(schedule.Id);
+        Assert.True(result.Ok, result.Error);
+        var updated = await store.GetScheduleAsync(schedule.Id);
+        Assert.Equal(DateTimeOffset.Parse("2026-04-01T13:30:00Z"), DateTimeOffset.Parse(updated!.NextOccurrenceAt));
+    }
+
+    [Theory]
+    [InlineData("00:60", "UTC")]
+    [InlineData("", "UTC")]
+    [InlineData("00:15", "Unknown/Zone")]
+    public void Hourly_Schedule_Rejects_Invalid_Recurrence(string runAt, string timezone)
+    {
+        Assert.Throws<ArgumentException>(() => TaskOrchestratorService.ComputeNextOccurrence("hourly", runAt, timezone));
+    }
+
+    [Theory]
+    [InlineData("2026-04-01T12:59:59Z", 3, "2026-04-01T13:00:00Z")]
+    [InlineData("2026-04-01T13:00:00Z", 3, "2026-04-08T13:00:00Z")]
+    [InlineData("2026-04-05T02:00:00Z", 0, "2026-04-05T13:00:00Z")]
+    [InlineData("2026-03-06T12:00:00Z", 1, "2026-03-09T13:00:00Z")]
+    public void Weekly_Schedule_Uses_The_Selected_Local_Weekday(string now, int weekday, string expected)
+    {
+        var next = TaskOrchestratorService.ComputeNextOccurrence("weekly", "09:00", "America/New_York",
+            DateTimeOffset.Parse(now), weekday);
+        Assert.Equal(DateTimeOffset.Parse(expected), DateTimeOffset.Parse(next));
+    }
+
+    [Fact]
+    public async Task Schedule_Edit_Preserves_History_And_Pause_And_Does_Not_Recreate_Deleted_Work()
+    {
+        var clock = new Clock { Now = DateTimeOffset.Parse("2026-04-01T12:22:15Z") };
+        var (orch, store) = await CreateOrchestratorAsync(clock: clock);
+        var input = new CreateScheduleRequest
+        {
+            Name = "Review", Objective = "Report", AgentId = "agent-repo-analyst",
+            RuntimeId = "rt-local-primary", Frequency = "weekly", RunAt = "08:00", DayOfWeek = 5
+        };
+        var schedule = await orch.CreateScheduleAsync(input);
+        var run = await orch.TriggerScheduleNowAsync(schedule.Id);
+        Assert.True(run.Ok, run.Error);
+        var paused = await orch.ToggleScheduleAsync(schedule.Id);
+        Assert.Equal(DateTimeOffset.Parse("2026-04-03T08:00:00Z"), DateTimeOffset.Parse(paused!.NextOccurrenceAt));
+        clock.Now = clock.Now.AddHours(1);
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.UpdateScheduleAsync(schedule.Id, input with { DayOfWeek = 7 }));
+        var edited = await orch.UpdateScheduleAsync(schedule.Id, input with { DayOfWeek = 1, Name = "Weekly review" });
+        Assert.NotNull(edited);
+        Assert.Equal(schedule.Id, edited.Id);
+        Assert.Equal(schedule.CreatedAt, edited.CreatedAt);
+        Assert.False(edited.Enabled);
+        Assert.Equal(run.Run!.Id, edited.LastRunId);
+        Assert.Equal(paused.LastTriggeredAt, edited.LastTriggeredAt);
+        Assert.Equal(DateTimeOffset.Parse("2026-04-06T08:00:00Z"), DateTimeOffset.Parse(edited.NextOccurrenceAt));
+        Assert.Equal(edited, await store.GetScheduleAsync(schedule.Id));
+        await orch.DeleteScheduleAsync(schedule.Id);
+        Assert.Null(await orch.UpdateScheduleAsync(schedule.Id, input));
+        Assert.Null(await store.GetScheduleAsync(schedule.Id));
+    }
+
+    [Fact]
+    public async Task Schedule_Api_Exposes_Browser_Timezone_And_Updates_In_Place()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        builder.Services.AddSingleton(orch);
+        builder.Services.AddSingleton<AgentTeam.Core.Contracts.IDataStore>(store);
+        builder.Services.AddSingleton<AgentTeam.Core.Contracts.IEventBus>(new InMemoryEventBus());
+        await using var app = builder.Build();
+        var api = app.MapGroup("/api");
+        api.MapWorkspaceEndpoints();
+        api.MapScheduleEndpoints();
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/") };
+        var input = new CreateScheduleRequest
+        {
+            Name = "Legacy", Objective = "Report", AgentId = "agent-repo-analyst", RuntimeId = "rt-local-primary",
+            Frequency = "daily", RunAt = "09:00", Timezone = "Eastern Standard Time"
+        };
+        var original = await orch.CreateScheduleAsync(input);
+        var snapshot = await client.GetFromJsonAsync<WorkspaceSnapshot>("state");
+        var zone = snapshot!.Schedules.Single(s => s.Id == original.Id).Timezone;
+        Assert.Equal("America/New_York", zone);
+        var path = $"schedules/{original.Id}";
+        using var response = await client.PutAsJsonAsync(path, input with { Frequency = "weekly", DayOfWeek = 0, Timezone = zone });
+        response.EnsureSuccessStatusCode();
+        var saved = await response.Content.ReadFromJsonAsync<ScheduleRecord>();
+        Assert.Equal(original.Id, saved!.Id);
+        Assert.Equal(0, (await store.GetScheduleAsync(original.Id))!.DayOfWeek);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(path, input with { DayOfWeek = 5 })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PutAsJsonAsync("schedules/missing", input)).StatusCode);
+    }
+
     private static readonly RunnerProfile Profile = new("devbox", ["demo"], true, true, "Windows", "test", true);
 
     private static async Task<(DeviceGrant Grant, CreateTaskRequest Task)> EnrollAsync(
@@ -345,6 +556,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         var invitation = await orch.InviteDeviceAsync(new("Box", "devbox"), default);
         Assert.Null(await orch.PairDeviceAsync(invitation.Code, Profile with { Type = "local_pc" }, default));
         Assert.Null(await orch.PairDeviceAsync(invitation.Code, Profile with { Workspaces = [@"C:\private"] }, default));
+        Assert.Null(await orch.PairDeviceAsync(invitation.Code, Profile with { ShareReports = false }, default));
         var grant = await orch.PairDeviceAsync(invitation.Code, Profile, default);
         Assert.NotNull(grant);
         Assert.Null(await orch.PairDeviceAsync(invitation.Code, Profile, default));
@@ -367,6 +579,27 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         var expiring = await orch.InviteDeviceAsync(new("Another box", "devbox"), default);
         clock.Now = expiring.ExpiresAt;
         Assert.Null(await orch.PairDeviceAsync(expiring.Code, Profile, default));
+    }
+
+    [Fact]
+    public async Task Hosted_Legacy_Runner_Upgrades_Report_Sharing_Without_Changing_Grants_Or_Pairing()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var (grant, request) = await EnrollAsync(orch, Profile);
+        var id = grant.RuntimeId;
+        var rt = (await store.GetRuntimeAsync(id))!;
+        var legacy = Profile with { ShareReports = false };
+        await store.UpsertRuntimeAsync(rt with { Device = rt.Device! with { Profile = legacy } });
+
+        Assert.False((await orch.StartTaskAsync(request)).Ok);
+        Assert.Null(await orch.PulseAsync(id, new(legacy, [], true), default));
+        Assert.Null(await orch.PulseAsync(id, new(Profile with { AllowWrite = true }, [], true), default));
+        Assert.NotNull(await orch.PulseAsync(id, new(Profile, [], false), default));
+        Assert.True((await store.GetRuntimeAsync(id))!.Device!.Profile!.ShareReports);
+        Assert.True(await orch.AuthenticateDeviceAsync(id, grant.Token, default));
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        Assert.Null(await orch.PulseAsync(id, new(legacy, [], true), default));
+        Assert.NotNull((await orch.PulseAsync(id, new(Profile, [], true), default))!.Job);
     }
 
     [Fact]
@@ -401,6 +634,11 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal(1, (await orch.ReportAsync(box.RuntimeId, start, default))!.Sequence);
         Assert.Equal(1, (await orch.ReportAsync(box.RuntimeId, start, default))!.Sequence);
         Assert.Contains(job.Attempt, (await restarted.PulseAsync(box.RuntimeId, new(Profile, [job.Attempt], false), default))!.Renewed);
+        foreach (var invalid in new[] { new RunnerNote("completed", "Missing"), new("completed", "Empty", " \n"),
+            new("completed", "Oversized", new string('x', RunnerNote.MaxReportBytes + 1)), new("message", "Not final", "Early"),
+            new("failed", "Empty", " \n"), new("failed", "Oversized", new string('x', RunnerNote.MaxReportBytes + 1)),
+            new("interrupted", "Interrupted", "Not a final report") })
+            Assert.Null(await restarted.ReportAsync(box.RuntimeId, new(job.Attempt, 2, [invalid]), default));
         var end = new RunnerBatch(job.Attempt, 2, [new("message", "Preparing"), new("completed", "Done", "Demo report")]);
         Assert.Equal(3, (await restarted.ReportAsync(box.RuntimeId, end, default))!.Sequence);
         Assert.Equal(3, (await restarted.ReportAsync(box.RuntimeId, end, default))!.Sequence);
@@ -502,6 +740,11 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.False((await orch.StartTaskAsync(selected)).Ok);
         Assert.True(await orch.ReviewRepositoryAsync(id, new("api", replacement.Identity!, true), default));
         Assert.False((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.UpdateScheduleAsync(schedule.Id, new()
+        {
+            Name = "Renamed", AgentId = request.AgentId, RuntimeId = id, Workspace = "demo", Objective = "Check",
+            Frequency = "weekly", DayOfWeek = 1, RunAt = "09:00", Repositories = ["api"]
+        }));
         Assert.False((await orch.RetryRunAsync(queued.Run.Id)).Ok);
         Assert.True(await orch.ReviewRepositoryAsync(id, new("api", replacement.Identity!, false), default));
         Assert.False((await orch.StartTaskAsync(selected)).Ok);
@@ -571,7 +814,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     public async Task Hosted_Removing_A_Workspace_Or_Revoking_A_Runner_Stops_Dispatch()
     {
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
-        var profile = Profile with { Type = "local_pc", ShareReports = false };
+        var profile = Profile with { Type = "local_pc" };
         var (pc, request) = await EnrollAsync(orch, profile);
         var queued = await orch.StartTaskAsync(request);
         var pulse = new RunnerPulse(profile with { Workspaces = ["other"] }, [], true);
@@ -581,9 +824,9 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.True((await orch.StartTaskAsync(request with { Workspace = "other" })).Ok);
         var attempt = (await orch.PulseAsync(pc.RuntimeId, pulse, default))!.Job!.Attempt;
         Assert.NotNull(await orch.ReportAsync(pc.RuntimeId, new(attempt, 1, [new("started", "Accepted")]), default));
-        Assert.Null(await orch.ReportAsync(pc.RuntimeId, new(attempt, 2, [new("completed", "Done", "Private")]), default));
-        await orch.ManageDeviceAsync(pc.RuntimeId, "revoke", null, default);
         Assert.Null(await orch.ReportAsync(pc.RuntimeId, new(attempt, 2, [new("completed", "Done")]), default));
+        await orch.ManageDeviceAsync(pc.RuntimeId, "revoke", null, default);
+        Assert.Null(await orch.ReportAsync(pc.RuntimeId, new(attempt, 2, [new("completed", "Done", "Report")]), default));
         var run = await store.GetRunAsync(attempt.RunId);
         Assert.Equal("interrupted", run!.State);
         Assert.Empty(run.Artifacts);
@@ -654,7 +897,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal("waiting", waiting!.State);
         Assert.Equal("waiting", (await store.GetAgentAsync(request.AgentId))!.ExecutionState);
         Assert.Equal(action, waiting.Dispatch!.Approval!.Request);
-        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Too early")]), default));
+        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Too early", "Report")]), default));
         var changed = action with { Digest = new string('B', 64) };
         Assert.False(await orch.DecideApprovalAsync(attempt.RunId, new(changed, true), default));
         Assert.True(await orch.DecideApprovalAsync(attempt.RunId, new(action, true), default));
@@ -669,7 +912,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.False(await restarted.DecideApprovalAsync(attempt.RunId, new(action, true), default));
         Assert.True(await restarted.DecideApprovalAsync(attempt.RunId, new(second, false), default));
         Assert.False((await restarted.RequestApprovalAsync(id, second, default))!.Approved);
-        Assert.Null(await restarted.ReportAsync(id, new(attempt, 2, [new("completed", "Rejected")]), default));
+        Assert.Null(await restarted.ReportAsync(id, new(attempt, 2, [new("completed", "Rejected", "Report")]), default));
         await restarted.ReportAsync(id, new(attempt, 2, [new("failed", "Rejected")]), default);
         Assert.Contains((await store.GetRunAsync(attempt.RunId))!.Events, e => e.Type == "approval_rejected" && e.Actor == "owner");
     }
@@ -765,8 +1008,15 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         });
         var workspace = Directory.CreateDirectory(Path.Combine(_tempDir, "source")).FullName;
         var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
-        var registration = new Registration(baseUri, Profile.Type, new() { ["demo"] = workspace }, true, true, 1, 1, grant, edit,
-            Discovery: discover ? new WorkspaceDiscovery(false, false) : null);
+        var config = Path.Combine(data, "device.bin");
+        AgentTeam.Runner.Program.Write(config, new
+        {
+            Api = baseUri, Profile.Type, Workspaces = new Dictionary<string, string> { ["demo"] = workspace },
+            AllowRead = true, ShareReports = false, Slots = 1, TimeoutMinutes = 1, Grant = grant, AllowWrite = edit,
+            Discovery = discover ? new WorkspaceDiscovery(false, false) : null
+        });
+        var registration = AgentTeam.Runner.Program.Read<Registration>(config);
+        Assert.True(registration.Profile().ShareReports);
         var checkout = discover ? Path.Combine(workspace, "api") : workspace;
         var calls = 0;
         var worker = new Worker(registration, runner, data, () => profile, async (job, path, read, notify, prompt, token) =>
@@ -823,10 +1073,433 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal("completed", run!.State);
         Assert.Contains(run.Events, e => e.Summary == "Preparing");
         Assert.StartsWith("Final report\n[redacted]", Assert.Single(run.Artifacts).Content);
-        Assert.True(File.Exists(Path.Combine(data, $"{id}.md")));
+        Assert.Contains("password=synthetic", await File.ReadAllTextAsync(Path.Combine(data, $"{id}.md")));
         Assert.Empty(Directory.EnumerateFiles(data, "*.pending"));
         await orch.ManageDeviceAsync(grant.RuntimeId, "revoke", null, default);
         Assert.Equal(HttpStatusCode.Unauthorized, (await runner.PostAsJsonAsync("pulse", pulse)).StatusCode);
+    }
+
+    private sealed class RunnerTransport(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            send(request, ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Paired_Failure_Saves_The_Report_And_Uploads_One_Redacted_Artifact(bool malformed)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var policy = new ExecutionPolicy("checks", [new("run_tests", ["node", "-e", "console.log('raw output'); process.exit(1)"])]);
+        var profile = Profile with
+        {
+            AllowWrite = true, ExecutionProfile = policy.Name, Actions = policy.Actions(), Dependencies = [new("node", "found")]
+        };
+        var (grant, request) = await EnrollAsync(orch, profile);
+        await orch.UpdateAgentAsync(request.AgentId, new()
+        {
+            Name = "Dev", Role = "Engineer", Instructions = "Test", DefaultRuntimeId = grant.RuntimeId,
+            AllowedTools = ["fs_read", "fs_write", "run_tests"]
+        });
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        var job = (await orch.PulseAsync(grant.RuntimeId, new(profile, [], true), default))!.Job!;
+        var workspace = Directory.CreateDirectory(Path.Combine(_tempDir, "source")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
+        var device = new Registration(new("https://example.invalid/"), profile.Type, new() { ["demo"] = workspace },
+            true, 1, 1, grant, AllowWrite: true, Policy: policy);
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            var batch = (await req.Content!.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            var ack = await orch.ReportAsync(grant.RuntimeId, batch, ct);
+            Assert.NotNull(ack);
+            if (batch.Notes.Single().Kind == "failed")
+                Assert.Equal(ack.Sequence, (await orch.ReportAsync(grant.RuntimeId, batch, ct))!.Sequence);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(ack) };
+        })) { BaseAddress = device.Api };
+        var replies = new Queue<string>([
+            """{"action":"fs_write","edit":{"path":"edit.txt","oldText":"","newText":"updated"}}""",
+            """{"action":"run_tests"}"""
+        ]);
+        if (malformed)
+        {
+            replies.Enqueue("""{"action":"run_tests","args":["private proposal"]}""");
+            replies.Enqueue("private proposal");
+        }
+        else replies.Enqueue("""{"action":"finish","report":"Endpoint timed out.\npassword=synthetic"}""");
+        var worker = new Worker(device, client, data, () => profile, (_, _, _, _, _, _) => Task.FromResult(replies.Dequeue()));
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
+        await worker.ExecuteAsync(active, job, profile);
+
+        var run = (await store.GetRunAsync(job.Attempt.RunId))!;
+        Assert.Equal("failed", run.State);
+        Assert.Empty(replies);
+        if (malformed) Assert.Contains("valid JSON action", run.ErrorMessage);
+        else Assert.Equal("Unresolved failures: run_tests.", run.ErrorMessage);
+        Assert.Null(run.Output);
+        Assert.Equal("failed", (await store.GetAgentAsync(request.AgentId))!.ExecutionState);
+        Assert.Equal(["artifact_created", "failed"], run.Events.TakeLast(2).Select(e => e.Type));
+        var local = await File.ReadAllTextAsync(Path.Combine(data, $"{run.Id}.md"));
+        if (malformed)
+        {
+            Assert.Contains("Runner diagnostic", local);
+            Assert.Contains(run.ErrorMessage!, local);
+            Assert.DoesNotContain("private proposal", local);
+        }
+        else Assert.Contains("Endpoint timed out.\npassword=synthetic", local);
+        Assert.Contains("run_tests: exit 1", local);
+        Assert.Contains("Workspace files edited: 1", local);
+        Assert.DoesNotContain("edit.txt", local);
+        Assert.DoesNotContain("raw output", local);
+        var artifact = Assert.Single(run.Artifacts);
+        Assert.Equal(local.Replace("password=synthetic", "[redacted]"), artifact.Content);
+        var (_, bytes) = await orch.DownloadArtifactAsync(run.Id, artifact.Id);
+        Assert.Equal(artifact.Content, Encoding.UTF8.GetString(bytes!));
+        Assert.Empty(Directory.EnumerateFiles(data, "*.pending"));
+    }
+
+    [Theory]
+    [InlineData("failed", false)]
+    [InlineData("cancelled", false)]
+    [InlineData("completed", true)]
+    [InlineData("failed", true)]
+    [InlineData("cancelled", true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Paired_Commit_Task_Preserves_Outcome_During_Cleanup(string outcome, bool lockDirectory)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var workspace = Directory.CreateDirectory(Path.Combine(_tempDir, "source")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        Task<string> Git(params string[] args) => GitTestDirectory.RunAsync(workspace, stop.Token, args);
+        await Git("init", "-b", "main");
+        await Git("config", "user.name", "Fixture");
+        await Git("config", "user.email", "test@example.invalid");
+        await Git("commit", "--no-gpg-sign",
+            "--allow-empty", "-m", "Fixture\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>");
+        var worktrees = await Git("worktree", "list", "--porcelain");
+        var policy = new ExecutionPolicy("local", Git: ["git_commit"]);
+        var profile = Profile with { AllowWrite = true, ExecutionProfile = policy.Name, Actions = policy.Actions() };
+        var job = new RunnerJob(new(Guid.NewGuid().ToString(), Guid.NewGuid().ToString("N")), Profile.Type, "demo",
+            "Dev", "Engineer", 1, "Edit", ["fs_read", "fs_write", "git_commit"], "Test", "", 1);
+        var device = new Registration(new("https://example.invalid/"), profile.Type, new() { ["demo"] = workspace },
+            true, 1, 1, new("device", "", ""), AllowWrite: true, Policy: policy);
+        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
+        var notes = new List<RunnerNote>();
+        var approved = false;
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/approval")
+            {
+                Assert.Equal("completed", outcome);
+                Assert.False(approved);
+                Assert.Equal("git_commit", (await req.Content!.ReadFromJsonAsync<ActionRequest>(ct))!.Tool);
+                approved = true;
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new ApprovalReply(true)) };
+            }
+            var batch = (await req.Content!.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            Assert.Equal(notes.Count + 1, batch.FirstSequence);
+            notes.AddRange(batch.Notes);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new RunnerReceipt(notes.Count, false)) };
+        })) { BaseAddress = device.Api };
+        string? isolated = null;
+        string? locked = null;
+        IDisposable? handle = null;
+        var worker = new Worker(device, client, data, () => profile, (_, path, _, _, _, ct) =>
+        {
+            Assert.False(WorkspaceFiles.Within(workspace, path));
+            if (isolated == null)
+            {
+                isolated = path;
+                if (lockDirectory)
+                {
+                    locked = outcome == "completed" ? path : Path.GetDirectoryName(path)!;
+                    handle = GitTestDirectory.HoldDirectory(locked);
+                }
+                return Task.FromResult("""{"action":"fs_write","edit":{"path":"edit.txt","oldText":"","newText":"temporary"}}""");
+            }
+            Assert.Equal(isolated, path);
+            Assert.Equal("temporary", File.ReadAllText(Path.Combine(path, "edit.txt")));
+            if (outcome == "completed")
+                return Task.FromResult(approved ? """{"action":"finish","report":"Commit complete."}""" : """{"action":"git_commit"}""");
+            if (outcome == "cancelled") active.Cancel.Cancel();
+            ct.ThrowIfCancellationRequested();
+            throw new ActionDeniedException("Stop before commit.");
+        });
+        try
+        {
+            await worker.ExecuteAsync(active, job, profile);
+            if (locked != null) Assert.Empty(Directory.EnumerateFileSystemEntries(locked));
+        }
+        finally
+        {
+            handle?.Dispose();
+            if (locked != null)
+            {
+                Directory.Delete(locked);
+                if (locked == isolated) Directory.Delete(Path.GetDirectoryName(locked)!);
+            }
+        }
+        Assert.NotNull(isolated);
+        Assert.False(Directory.Exists(isolated));
+        Assert.Equal(worktrees, await Git("worktree", "list", "--porcelain"));
+        Assert.Empty(await Git("status", "--porcelain"));
+        Assert.Equal(outcome, notes.Last().Kind);
+        Assert.Equal(lockDirectory, notes.Any(n => n.Kind == "message" && n.Message.Contains("Cleanup warning")));
+        Assert.Empty(Directory.EnumerateFiles(data, "*.pending"));
+        if (outcome != "cancelled")
+        {
+            var report = await File.ReadAllTextAsync(Path.Combine(data, $"{job.Attempt.RunId}.md"));
+            Assert.Equal(report, notes.Last().Report);
+            Assert.Equal(lockDirectory, report.Contains("Cleanup warning"));
+            Assert.DoesNotContain(isolated, report);
+            if (outcome == "completed")
+            {
+                Assert.Contains("Commit complete.", report);
+                Assert.Equal("temporary", await Git("show", $"agentteam/{job.Attempt.RunId}:edit.txt"));
+            }
+            else
+            {
+                Assert.Equal("Stop before commit.", notes.Last().Message);
+                Assert.Contains("temporary only; no commit created", report);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true, 67, "failed")]
+    [InlineData(false, 67, "interrupted")]
+    [InlineData(true, 85, "interrupted")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Paired_Lease_Cutoff_Stops_Work_But_Drains_Known_Results_Only_Within_The_Margin(
+        bool outcomeKnown, int elapsed, string expected)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var (grant, request) = await EnrollAsync(orch, Profile);
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        var job = (await orch.PulseAsync(grant.RuntimeId, new(Profile, [], true), default))!.Job!;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
+        active.Renew(TimeSpan.Zero);
+        var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
+        var device = new Registration(new("https://example.invalid/"), Profile.Type, new() { ["demo"] = _tempDir }, true, 1, 1, grant);
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            var batch = (await req.Content!.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            var delayed = batch.FirstSequence == 2 && !active.Lease.IsCancellationRequested;
+            if (delayed)
+            {
+                // A progress receipt is still outstanding when the local execution deadline passes.
+                clock.Now = clock.Now.AddSeconds(elapsed);
+                active.Renew(TimeSpan.FromSeconds(elapsed));
+                active.Renew(TimeSpan.Zero);
+                Assert.True(active.Lease.IsCancellationRequested);
+                ct.ThrowIfCancellationRequested();
+            }
+            var ack = await orch.ReportAsync(grant.RuntimeId, batch, ct);
+            Assert.NotNull(ack);
+            // The server recorded this message, but its acknowledgement was lost.
+            if (delayed && outcomeKnown) return new(HttpStatusCode.RequestTimeout);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(ack) };
+        })) { BaseAddress = device.Api };
+        var calls = 0;
+        var worker = new Worker(device, client, data, () => Profile, async (_, _, _, notify, _, ct) =>
+        {
+            calls++;
+            notify(new("message", "Checking"));
+            if (!outcomeKnown) await Task.Delay(Timeout.Infinite, ct);
+            throw new ActionDeniedException("Unresolved failures: build_project, run_tests.");
+        });
+        await worker.ExecuteAsync(active, job, Profile);
+        Assert.Equal(1, calls);
+        clock.Now = clock.Now.AddMinutes(2);
+        await orch.ReconcileDevicesAsync(default);
+        var run = (await store.GetRunAsync(job.Attempt.RunId))!;
+        Assert.Equal(expected, run.State);
+        if (expected == "failed") Assert.Equal("Unresolved failures: build_project, run_tests.", run.ErrorMessage);
+        if (elapsed == 85)
+        {
+            Assert.Contains("Execution lease expired", run.ErrorMessage);
+            Assert.Single(Directory.EnumerateFiles(data, "*.pending"));
+        }
+        else
+        {
+            string[] ending = expected == "failed" ? ["started", "message", "artifact_created", "failed"]
+                : ["started", "message", "interrupted"];
+            Assert.Equal(ending, run.Events.TakeLast(ending.Length).Select(e => e.Type));
+            if (expected == "failed") Assert.Contains("Runner diagnostic", Assert.Single(run.Artifacts).Content);
+            else Assert.Empty(run.Artifacts);
+            Assert.Single(run.Events, e => e.Summary == "Checking");
+            Assert.Empty(Directory.EnumerateFiles(data, "*.pending"));
+        }
+    }
+
+    [Fact]
+    public async Task Paired_Runner_Retries_A_Stalled_Heartbeat_Before_The_Normal_Http_Timeout()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_tempDir);
+        var device = new Registration(new("https://example.invalid/"), Profile.Type, new() { ["demo"] = _tempDir },
+            true, 1, 1, new("test", "synthetic", "test"));
+        var job = new RunnerJob(new(Guid.NewGuid().ToString(), Guid.NewGuid().ToString("N")), Profile.Type, "demo",
+            "Test", "Engineer", 1, "Test", [], "Test", "", 1);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(23));
+        var renewed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renewals = 0;
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/pulse")
+            {
+                var pulse = (await req.Content!.ReadFromJsonAsync<RunnerPulse>(ct))!;
+                if (pulse.RequestWork) return new(HttpStatusCode.OK) { Content = JsonContent.Create(new RunnerReply([], [], job)) };
+                Assert.Equal(job.Attempt, Assert.Single(pulse.Active));
+                if (++renewals == 1) await Task.Delay(Timeout.Infinite, ct);
+                if (renewals == 2) return new(HttpStatusCode.RequestTimeout);
+                renewed.TrySetResult();
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(new RunnerReply([job.Attempt], [], null)) };
+            }
+            var batch = (await req.Content!.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            if (batch.Notes.Single().Kind == "completed") completed.TrySetResult();
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(new RunnerReceipt(batch.FirstSequence, false)) };
+        })) { BaseAddress = device.Api, Timeout = TimeSpan.FromSeconds(30) };
+        var calls = 0;
+        var worker = new Worker(device, client, _tempDir, () => Profile, async (_, _, _, _, _, ct) =>
+        {
+            calls++;
+            await renewed.Task.WaitAsync(ct);
+            return "Done";
+        });
+        var loop = worker.RunAsync(stop.Token);
+        await Task.WhenAny(loop, completed.Task);
+        await stop.CancelAsync();
+        try { await loop; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        Assert.True(completed.Task.IsCompletedSuccessfully);
+        Assert.Equal(3, renewals);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void Paired_Reports_Redact_Before_Limiting_And_Keep_Whole_Utf8_Characters()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.Equal("failed", Worker.FinalReport(" \n").Kind);
+        var exact = new string('a', RunnerNote.MaxReportBytes);
+        Assert.Equal(exact, Worker.FinalReport(exact).Report);
+        Assert.Equal("[Report withheld: possible private key material.]",
+            Worker.FinalReport(exact + "PRIVATE KEY-----").Report);
+
+        var report = "password=synthetic\n" + string.Concat(Enumerable.Repeat("\U0001F680", 33000));
+        var large = Worker.FinalReport(report);
+        Assert.Equal("completed", large.Kind);
+        Assert.StartsWith("[redacted]\n", large.Report);
+        Assert.EndsWith(large.Message, large.Report);
+        Assert.Contains("truncated", large.Message);
+        Assert.InRange(new UTF8Encoding(false, true).GetByteCount(large.Report!), RunnerNote.MaxReportBytes - 3, RunnerNote.MaxReportBytes);
+        var failed = Worker.FinalReport(report, "Tests failed.");
+        Assert.Equal("failed", failed.Kind);
+        Assert.Equal("Tests failed.", failed.Message);
+        Assert.Equal(large.Report, failed.Report);
+    }
+
+    [Fact]
+    public async Task Paired_Broker_Uses_Only_The_First_Standalone_Decision_Per_Process()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_tempDir);
+        var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), "local_pc", "demo",
+            "Test", "Engineer", 1, "Propose one step", ["fs_read"], "Test", "", 1);
+        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, "Next broker action");
+        var limit = info.ArgumentList.IndexOf("--max-autopilot-continues");
+        Assert.True(limit >= 0);
+        Assert.Equal("0", info.ArgumentList[limit + 1]);
+        var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions()),
+            Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance);
+        info.FileName = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        info.ArgumentList.Clear();
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", """
+            Write-Output '{"type":"assistant.message_delta","data":{"deltaContent":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"tool.execution_complete","data":{"result":{"content":"{\"action\":\"git_push\"}"}}}'
+            Write-Output '{"type":"assistant.message","agentId":"child","data":{"phase":"final_answer","content":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"session.task_complete","data":{"parentToolCallId":"subtask","summary":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"commentary","content":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","toolRequests":[{"name":"view"}],"content":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","content":"Example: {\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","content":"{\"example\":{\"action\":\"git_push\"}}"}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","toolRequests":[],"content":"{\"action\":\"git_read\"}"}}'
+            Write-Output '{"type":"user.message","data":{"content":"Continue automatically."}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","content":"{\"action\":\"select_targets\",\"targets\":[\"Demo.sln\"]}"}}'
+            Write-Output '{"type":"user.message","data":{"content":"Continue automatically."}}'
+            Write-Output '{"type":"assistant.message","data":{"phase":"final_answer","content":"{\"action\":\"fs_write\",\"edit\":{\"path\":\"demo.txt\",\"oldText\":\"a\",\"newText\":\"b\"}}"}}'
+            Write-Output '{"type":"session.task_complete","data":{"summary":"{\"action\":\"finish\",\"report\":\"Blocked: inspection, target selection and edit returned no execution results. No files changed.\"}"}}'
+            """ }) info.ArgumentList.Add(arg);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<string> ReadTurn() => adapter.RunPairedProcessAsync(info, job.Attempt.RunId, _ => { }, timeout.Token, brokerTurn: true);
+        Assert.Equal("""{"action":"git_read"}""", await ReadTurn());
+
+        info.ArgumentList[^1] = """
+            Write-Output '{"type":"session.task_complete","data":{"summary":"{\"action\":\"build_project\"}"}}'
+            """;
+        Assert.Equal("""{"action":"build_project"}""", await ReadTurn());
+
+        info.ArgumentList[^1] = """
+            Write-Output '{"type":"assistant.message","data":{"phase":"commentary","content":"{\"action\":\"git_push\"}"}}'
+            Write-Output '{"type":"session.task_complete","data":{"summary":"No action proposed."}}'
+            """;
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(ReadTurn);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, "Return one JSON action.")]
+    public void Paired_Cli_Local_Default_Approves_Mcp_Without_Expanding_Native_Tools(bool read, string? actionPrompt)
+    {
+        Directory.CreateDirectory(_tempDir);
+        var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), "local_pc", "demo",
+            "Test", "Analyst", 1, "Summarize", read ? ["fs_read"] : [], "Test", "--restricted --allow-all", 1);
+        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, actionPrompt);
+        var args = info.ArgumentList;
+        var visible = args.Skip(args.IndexOf("--available-tools") + 1).TakeWhile(arg => !arg.StartsWith("--"));
+        Assert.Equal(read ? ["task_complete", "skill", "mcp:*", "view", "glob", "grep"]
+                          : new[] { "task_complete", "skill", "mcp:*" }, visible);
+        Assert.Contains("--allow-all-tools", args);
+        Assert.Contains("--enable-all-github-mcp-tools", args);
+        Assert.DoesNotContain(args, arg => arg is "--no-default-mcps" or "--disable-builtin-mcps" or "--no-config-plugins"
+            or "--no-aec" or "--allow-all" or "--allow-all-paths" or "--allow-all-urls" or "--trust-folder" or "--restricted");
+        var denied = args.Where((_, i) => i > 0 && args[i - 1] == "--deny-tool").ToArray();
+        foreach (var rule in new[] { "shell", "write", "memory", "url" }) Assert.Contains(rule, denied);
+        Assert.Equal(!read, denied.Contains("read"));
+        Assert.False(info.Environment.ContainsKey("COPILOT_ALLOW_ALL"));
+        Assert.False(info.Environment.ContainsKey("COPILOT_ASSISTED_APPROVAL"));
+        Assert.Contains(job.Inputs, args[^1]);
+        Assert.Contains("skills and MCP tools", args[^1]);
+        Assert.Contains(actionPrompt ?? "standalone Markdown report", args[^1]);
+    }
+
+    [Theory]
+    [InlineData("local_pc", true)]
+    [InlineData("devbox", false)]
+    public void Paired_Cli_Restricted_And_Dev_Box_Ignore_Prompt_Requests_To_Enable_Tools(string type, bool restricted)
+    {
+        Directory.CreateDirectory(_tempDir);
+        var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), type, "demo",
+            "Test", "Analyst", 1, "Summarize", ["fs_read"], "Use MCP", "--allow-all-tools --available-tools skill mcp:*", 1);
+        var args = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, restricted: restricted).ArgumentList;
+        Assert.Contains("--no-aec", args);
+        Assert.Contains("--no-config-plugins", args);
+        Assert.Contains("--no-default-mcps", args);
+        Assert.Contains("--disable-builtin-mcps", args);
+        Assert.DoesNotContain(args, arg => arg is "--allow-all-tools" or "--allow-all" or "--allow-tool" or "--enable-all-github-mcp-tools");
+        Assert.Equal(["task_complete", "view", "glob", "grep"],
+            args.Skip(args.IndexOf("--available-tools") + 1).TakeWhile(arg => !arg.StartsWith("--")));
+        Assert.Contains(job.Inputs, args[^1]);
+        Assert.DoesNotContain("skills and MCP tools", args[^1]);
     }
 
     [Fact]
@@ -840,6 +1513,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal(_tempDir, info.WorkingDirectory);
         Assert.DoesNotContain("view", info.ArgumentList);
         Assert.DoesNotContain("--allow-all-paths", info.ArgumentList);
+        Assert.DoesNotContain("--max-autopilot-continues", info.ArgumentList);
         var readOnly = LocalPcRuntimeAdapter.PairedStartInfo(job with { Tools = ["fs_read"] }, _tempDir, true);
         Assert.Contains("view", readOnly.ArgumentList);
         Assert.DoesNotContain("--allow-tool", readOnly.ArgumentList);
@@ -853,6 +1527,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
             Write-Output '{"type":"session.start","data":{}}'
             Write-Output '{"type":"tool.execution_start","data":{"toolTitle":"PRIVATE"}}'
             Write-Output '{"type":"assistant.message","data":{"content":"Final report"}}'
+            Write-Output '{"type":"session.task_complete","data":{"summary":"Done"}}'
             """ }) info.ArgumentList.Add(arg);
         var events = new List<RunnerNote>();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -877,7 +1552,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         SqliteConnection.ClearAllPools();
         if (Directory.Exists(_tempDir))
         {
-            Directory.Delete(_tempDir, recursive: true);
+            GitTestDirectory.Delete(_tempDir);
         }
     }
 }

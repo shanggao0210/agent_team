@@ -22,6 +22,15 @@ public sealed partial class TaskOrchestratorService
     private readonly RunnerOptions _runnerOptions;
     private readonly ILogger<TaskOrchestratorService> _logger;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _runLocks = new();
+    // Deletion must exclude new assignments as well as schedule edits and scheduler ticks.
+    private readonly SemaphoreSlim _scheduleGate = new(1, 1);
+
+    private async Task<T> WithScheduleGateAsync<T>(Func<Task<T>> action, CancellationToken ct)
+    {
+        await _scheduleGate.WaitAsync(ct);
+        try { return await action(); }
+        finally { _scheduleGate.Release(); }
+    }
 
     public TaskOrchestratorService(
         IDataStore dataStore,
@@ -206,7 +215,7 @@ public sealed partial class TaskOrchestratorService
             Versions = [newVer, .. existing.Versions]
         };
 
-        await _dataStore.UpsertAgentAsync(updated, ct);
+        if (!await _dataStore.TryUpdateAgentAsync(updated, ct)) return null;
         await AuditAsync("agent.updated", "agent", agentId, $"Saved v{nextVersion} for {updated.Name}", ct);
         await NotifyAsync("state_changed", agentId, ct);
         return updated;
@@ -241,7 +250,7 @@ public sealed partial class TaskOrchestratorService
             Versions = [rollbackEntry, .. existing.Versions]
         };
 
-        await _dataStore.UpsertAgentAsync(updated, ct);
+        if (!await _dataStore.TryUpdateAgentAsync(updated, ct)) return null;
         await AuditAsync("agent.rollback", "agent", agentId, $"Rolled back agent to v{targetVersion}", ct);
         await NotifyAsync("state_changed", agentId, ct);
         return updated;
@@ -274,11 +283,37 @@ public sealed partial class TaskOrchestratorService
         if (existing is null) return null;
 
         var updated = existing with { Lifecycle = lifecycle, UpdatedAt = UtcNow() };
-        await _dataStore.UpsertAgentAsync(updated, ct);
+        if (!await _dataStore.TryUpdateAgentAsync(updated, ct)) return null;
         await AuditAsync($"agent.lifecycle.{lifecycle}", "agent", agentId, $"Changed agent lifecycle to {lifecycle}", ct);
         await NotifyAsync("state_changed", agentId, ct);
         return updated;
     }
+
+    public Task<DeleteAgentResult> DeleteAgentAsync(string agentId, CancellationToken ct = default) =>
+        WithScheduleGateAsync(async () =>
+        {
+            if (await _dataStore.GetAgentAsync(agentId, ct) is null) return DeleteAgentResult.NotFound;
+            var runs = (await _dataStore.GetRunsAsync(ct)).Where(r => r.AgentId == agentId).ToList();
+            if (runs.Any(r => r.State is not ("completed" or "failed" or "cancelled" or "interrupted")))
+                return DeleteAgentResult.Busy;
+
+            // Keep the run IDs and inline content available for retry if external storage fails.
+            try
+            {
+                foreach (var run in runs)
+                    await _artifactStorage.DeleteRunArtifactsAsync(run.Id, ct);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogError(ex, "Failed to delete stored artifacts for agent {AgentId}", agentId);
+                return DeleteAgentResult.ArtifactCleanupFailed;
+            }
+
+            await _dataStore.DeleteAgentAsync(agentId, ct);
+            await AuditAsync("agent.deleted", "agent", agentId, "Deleted agent, schedules and work history", ct);
+            await NotifyAsync("state_changed", agentId, ct);
+            return DeleteAgentResult.Deleted;
+        }, ct);
 
     public async Task<AgentDefinition?> AddCoachingNoteAsync(string agentId, AddCoachingNoteRequest req, CancellationToken ct = default)
     {
@@ -297,7 +332,7 @@ public sealed partial class TaskOrchestratorService
         if (existing.CoachingNotes is not null) notes.AddRange(existing.CoachingNotes);
 
         var updated = existing with { CoachingNotes = notes, UpdatedAt = UtcNow() };
-        await _dataStore.UpsertAgentAsync(updated, ct);
+        if (!await _dataStore.TryUpdateAgentAsync(updated, ct)) return null;
         await AuditAsync("agent.coaching_note_added", "agent", agentId, $"Added {req.Category} note for 1-on-1 review", ct);
         await NotifyAsync("state_changed", agentId, ct);
         return updated;
@@ -356,7 +391,7 @@ public sealed partial class TaskOrchestratorService
     // ---------- Tasks & Runs ----------
 
     public Task<StartTaskResult> StartTaskAsync(CreateTaskRequest req, CancellationToken ct = default)
-        => StartTaskCoreAsync(req, null, ct);
+        => WithScheduleGateAsync(() => StartTaskCoreAsync(req, null, ct), ct);
 
     private async Task<StartTaskResult> StartTaskCoreAsync(CreateTaskRequest req, ScheduleRecord? schedule, CancellationToken ct,
         string? retryBinding = null)
@@ -600,7 +635,7 @@ public sealed partial class TaskOrchestratorService
                 Artifacts = artifacts
             };
 
-            await _dataStore.UpsertRunAsync(updatedRun, ct);
+            if (!await _dataStore.TryUpdateRunAsync(updatedRun, ct)) return;
 
             if (update.NextAgentExecutionState is not null)
             {
@@ -615,7 +650,7 @@ public sealed partial class TaskOrchestratorService
                         LastRunId = run.Id,
                         LastActivityAt = UtcNow()
                     };
-                    await _dataStore.UpsertAgentAsync(updatedAgent, ct);
+                    if (!await _dataStore.TryUpdateAgentAsync(updatedAgent, ct)) return;
                 }
             }
 
@@ -670,7 +705,8 @@ public sealed partial class TaskOrchestratorService
             CancelRequestedAt = reqTs,
             Logs = [.. run.Logs, $"[{reqTs}] [orchestrator] Cancellation signal sent to {run.RuntimeId}; awaiting runner confirmation"]
         };
-        await _dataStore.UpsertRunAsync(cancellingRun, ct);
+        if (!await _dataStore.TryUpdateRunAsync(cancellingRun, ct))
+            return new CancelRunResult { Ok = false, Message = "Run not found." };
         await AuditAsync("run.cancel_requested", "run", runId, "Cancellation requested; awaiting runner confirmation", ct);
         await NotifyAsync("run_updated", runId, ct);
 
@@ -709,7 +745,7 @@ public sealed partial class TaskOrchestratorService
         var task = await _dataStore.GetTaskAsync(run.TaskId, ct);
         if (task is null) return new StartTaskResult { Ok = false, Error = "Original task not found." };
 
-        return await StartTaskCoreAsync(new CreateTaskRequest
+        return await WithScheduleGateAsync(() => StartTaskCoreAsync(new CreateTaskRequest
         {
             Objective = task.Objective,
             Inputs = task.Inputs,
@@ -719,7 +755,7 @@ public sealed partial class TaskOrchestratorService
             RuntimeId = task.RuntimeId,
             Priority = task.Priority,
             ScheduleId = task.ScheduleId
-        }, null, ct, task.RepositoryBinding);
+        }, null, ct, task.RepositoryBinding), ct);
     }
 
     public async Task<RunRecord?> RateRunAsync(string runId, RateRunRequest req, CancellationToken ct = default)
@@ -734,7 +770,7 @@ public sealed partial class TaskOrchestratorService
             ManagerRating = clamped,
             ManagerFeedback = req.Feedback ?? run.ManagerFeedback
         };
-        await _dataStore.UpsertRunAsync(updated, ct);
+        if (!await _dataStore.TryUpdateRunAsync(updated, ct)) return null;
         await AuditAsync("run.rated", "run", runId, $"Manager rated deliverable {clamped}/5", ct);
         await NotifyAsync("run_updated", runId, ct);
         return updated;
@@ -757,69 +793,105 @@ public sealed partial class TaskOrchestratorService
 
     // ---------- Schedules ----------
 
-    public async Task<ScheduleRecord> CreateScheduleAsync(CreateScheduleRequest req, CancellationToken ct = default)
+    public Task<ScheduleRecord> CreateScheduleAsync(CreateScheduleRequest req, CancellationToken ct = default)
+        => WithScheduleGateAsync(() => SaveScheduleAsync(req, null, ct), ct);
+
+    public async Task<ScheduleRecord?> UpdateScheduleAsync(string id, CreateScheduleRequest req, CancellationToken ct = default)
     {
-        var runtime = await _dataStore.GetRuntimeAsync(req.RuntimeId, ct);
-        if (Hosted || runtime?.Device is not null)
+        await _scheduleGate.WaitAsync(ct);
+        try
         {
-            var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
-            if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
-                throw new ArgumentException("Schedule must match the agent's runtime type.");
+            var previous = await _dataStore.GetScheduleAsync(id, ct);
+            return previous == null ? null : await SaveScheduleAsync(req, previous, ct);
+        }
+        finally { _scheduleGate.Release(); }
+    }
+
+    private async Task<ScheduleRecord> SaveScheduleAsync(CreateScheduleRequest req, ScheduleRecord? previous, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(req.Objective))
+            throw new ArgumentException("Schedule name and objective are required.");
+        var runtime = await _dataStore.GetRuntimeAsync(req.RuntimeId, ct);
+        var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
+        if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
+            throw new ArgumentException("Schedule must match the agent's runtime type.");
+        if (Hosted || runtime.Device is not null)
+        {
             await ValidateBindingAsync(agent.RuntimeType, runtime.Id, agent.AllowedTools, ct);
             if (runtime.Device is not null)
             {
                 var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories);
                 if (error is not null) throw new ArgumentException(error);
+                if (previous?.RepositoryBinding is { } binding && previous.RuntimeId == runtime.Id &&
+                    runtime.Device.Profile!.Binding(previous.Repositories) != binding)
+                    throw new ArgumentException("Repository identity changed. Review and create a new schedule.");
             }
         }
-        var nowIso = UtcNow();
+        var now = _clock.GetUtcNow();
+        var timezone = string.IsNullOrWhiteSpace(req.Timezone) ? TimeZoneInfo.Local.Id : req.Timezone;
         var record = new ScheduleRecord
         {
-            Id = Uid("sched"),
+            Id = previous?.Id ?? Uid("sched"),
             Name = req.Name.Trim(),
             Objective = req.Objective.Trim(),
             Inputs = req.Inputs.Trim(),
-            Workspace = runtime?.Device is not null ? req.Workspace : null,
-            Repositories = runtime?.Device is not null ? req.Repositories : null,
-            RepositoryBinding = runtime?.Device?.Profile?.Binding(req.Repositories),
+            Workspace = runtime.Device is not null ? req.Workspace : null,
+            Repositories = runtime.Device is not null ? req.Repositories : null,
+            RepositoryBinding = runtime.Device?.Profile?.Binding(req.Repositories),
             AgentId = req.AgentId,
             RuntimeId = req.RuntimeId,
             Priority = req.Priority,
             Frequency = req.Frequency,
+            DayOfWeek = req.DayOfWeek,
             RunAt = req.RunAt,
-            Timezone = string.IsNullOrWhiteSpace(req.Timezone) ? TimeZoneInfo.Local.Id : req.Timezone,
-            Enabled = true,
-            NextOccurrenceAt = ComputeNextOccurrence(req.Frequency, req.RunAt, runtime?.Device is null ? null : req.Timezone),
-            CreatedAt = nowIso
+            Timezone = timezone,
+            Enabled = previous?.Enabled ?? true,
+            LastRunId = previous?.LastRunId,
+            LastTriggeredAt = previous?.LastTriggeredAt,
+            NextOccurrenceAt = ComputeNextOccurrence(req.Frequency, req.RunAt, timezone, now, req.DayOfWeek),
+            CreatedAt = previous?.CreatedAt ?? now.ToString("O")
         };
 
         await _dataStore.UpsertScheduleAsync(record, ct);
-        await AuditAsync("schedule.created", "schedule", record.Id, $"Created {record.Frequency} schedule \"{record.Name}\"", ct);
+        var action = previous == null ? "Created" : "Updated";
+        await AuditAsync($"schedule.{action.ToLowerInvariant()}", "schedule", record.Id, $"{action} {record.Frequency} schedule \"{record.Name}\"", ct);
         await NotifyAsync("state_changed", record.Id, ct);
         return record;
     }
 
     public async Task<ScheduleRecord?> ToggleScheduleAsync(string scheduleId, CancellationToken ct = default)
     {
-        var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
-        if (sched is null) return null;
+        await _scheduleGate.WaitAsync(ct);
+        try
+        {
+            var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
+            if (sched is null) return null;
 
-        var updated = sched with { Enabled = !sched.Enabled };
-        await _dataStore.UpsertScheduleAsync(updated, ct);
-        await AuditAsync("schedule.toggled", "schedule", scheduleId, $"Schedule enabled={updated.Enabled}", ct);
-        await NotifyAsync("state_changed", scheduleId, ct);
-        return updated;
+            var updated = sched with { Enabled = !sched.Enabled };
+            await _dataStore.UpsertScheduleAsync(updated, ct);
+            await AuditAsync("schedule.toggled", "schedule", scheduleId, $"Schedule enabled={updated.Enabled}", ct);
+            await NotifyAsync("state_changed", scheduleId, ct);
+            return updated;
+        }
+        finally { _scheduleGate.Release(); }
     }
 
     public async Task DeleteScheduleAsync(string scheduleId, CancellationToken ct = default)
     {
-        await _dataStore.DeleteScheduleAsync(scheduleId, ct);
-        await AuditAsync("schedule.deleted", "schedule", scheduleId, "Cancelled and removed schedule", ct);
-        await NotifyAsync("state_changed", scheduleId, ct);
+        await _scheduleGate.WaitAsync(ct);
+        try
+        {
+            await _dataStore.DeleteScheduleAsync(scheduleId, ct);
+            await AuditAsync("schedule.deleted", "schedule", scheduleId, "Cancelled and removed schedule", ct);
+            await NotifyAsync("state_changed", scheduleId, ct);
+        }
+        finally { _scheduleGate.Release(); }
     }
 
-    public async Task<StartTaskResult> TriggerScheduleNowAsync(string scheduleId, CancellationToken ct = default,
-        ScheduleRecord? due = null)
+    public Task<StartTaskResult> TriggerScheduleNowAsync(string scheduleId, CancellationToken ct = default,
+        ScheduleRecord? due = null) => WithScheduleGateAsync(() => TriggerScheduleCoreAsync(scheduleId, ct, due), ct);
+
+    private async Task<StartTaskResult> TriggerScheduleCoreAsync(string scheduleId, CancellationToken ct, ScheduleRecord? due)
     {
         var sched = await _dataStore.GetScheduleAsync(scheduleId, ct);
         if (sched is null) return new StartTaskResult { Ok = false, Error = "Schedule not found." };
@@ -849,11 +921,22 @@ public sealed partial class TaskOrchestratorService
         return res;
     }
 
-    private static ScheduleRecord AdvanceSchedule(ScheduleRecord sched, string runId) => sched with
+    private ScheduleRecord AdvanceSchedule(ScheduleRecord sched, string runId)
     {
-        LastRunId = runId, LastTriggeredAt = UtcNow(), Enabled = sched.Frequency != "once" && sched.Enabled,
-        NextOccurrenceAt = ComputeNextOccurrence(sched.Frequency, sched.RunAt, sched.Workspace is null ? null : sched.Timezone)
-    };
+        var now = _clock.GetUtcNow();
+        var dayOfWeek = sched.DayOfWeek;
+        if (sched.Frequency == "weekly" && dayOfWeek == null)
+        {
+            var zone = sched.Timezone == "Local" ? TimeZoneInfo.Local : TimeZoneInfo.FindSystemTimeZoneById(sched.Timezone);
+            dayOfWeek = (int)TimeZoneInfo.ConvertTime(DateTimeOffset.Parse(sched.NextOccurrenceAt), zone).DayOfWeek;
+        }
+        return sched with
+        {
+            LastRunId = runId, LastTriggeredAt = now.ToString("O"), Enabled = sched.Frequency != "once" && sched.Enabled,
+            DayOfWeek = dayOfWeek,
+            NextOccurrenceAt = ComputeNextOccurrence(sched.Frequency, sched.RunAt, sched.Timezone, now, dayOfWeek)
+        };
+    }
 
     // ---------- Runtimes ----------
 
@@ -1074,43 +1157,44 @@ public sealed partial class TaskOrchestratorService
 
     // ---------- Helpers ----------
 
-    public static string ComputeNextOccurrence(string frequency, string runAt, string? timezone = null)
+    public static string ComputeNextOccurrence(string frequency, string runAt, string? timezone = null,
+        DateTimeOffset? asOf = null, int? dayOfWeek = null)
     {
-        var now = DateTimeOffset.UtcNow;
+        if (dayOfWeek != null && (frequency != "weekly" || dayOfWeek is < 0 or > 6))
+            throw new ArgumentException("Choose a valid weekday for a weekly schedule.");
+        var now = asOf ?? DateTimeOffset.UtcNow;
         if (frequency == "once")
         {
             return DateTimeOffset.TryParse(runAt, out var parsed)
                 ? parsed.ToUniversalTime().ToString("O")
-                : now.AddHours(1).ToString("O");
+                : throw new ArgumentException("Choose a valid date and time for the task.");
         }
+
+        var zone = TimeZoneInfo.Local;
+        if ((!string.IsNullOrWhiteSpace(timezone) && timezone != "Local" &&
+             !TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out zone)) ||
+            !TimeOnly.TryParseExact(runAt, "HH':'mm", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var time) ||
+            frequency is not ("hourly" or "daily" or "weekly"))
+            throw new ArgumentException("Choose a valid time and timezone for the recurring task.");
+
         if (frequency == "hourly")
         {
-            return now.AddHours(1).ToString("O");
+            // Walk real minutes so repeated/skipped local hours and fractional offsets work.
+            var next = DateTimeOffset.FromUnixTimeSeconds((now.ToUnixTimeSeconds() / 60 + 1) * 60);
+            while (TimeZoneInfo.ConvertTime(next, zone).Minute != time.Minute)
+                next = next.AddMinutes(1);
+            return next.ToString("O");
         }
 
-        if (!string.IsNullOrEmpty(timezone))
-        {
-            if (!TimeZoneInfo.TryFindSystemTimeZoneById(timezone, out var zone) ||
-                !TimeOnly.TryParseExact(runAt, "HH:mm", out var time) || frequency is not ("daily" or "weekly"))
-                throw new ArgumentException("Choose a valid time and timezone for the recurring task.");
-            var today = TimeZoneInfo.ConvertTime(now, zone).Date;
-            var nextLocal = DateTime.SpecifyKind(today + time.ToTimeSpan(), DateTimeKind.Unspecified);
-            if (nextLocal <= TimeZoneInfo.ConvertTime(now, zone).DateTime)
-                nextLocal = nextLocal.AddDays(frequency == "weekly" ? 7 : 1);
-            while (zone.IsInvalidTime(nextLocal)) nextLocal = nextLocal.AddMinutes(1);
-            return TimeZoneInfo.ConvertTimeToUtc(nextLocal, zone).ToString("O");
-        }
-        var parts = runAt.Split(':');
-        var hh = parts.Length > 0 && int.TryParse(parts[0], out var h) ? h : 9;
-        var mm = parts.Length > 1 && int.TryParse(parts[1], out var m) ? m : 0;
-
-        var localNow = DateTimeOffset.Now;
-        var next = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, hh, mm, 0, localNow.Offset);
-        if (next <= localNow)
-        {
-            next = next.AddDays(frequency == "weekly" ? 7 : 1);
-        }
-        return next.ToUniversalTime().ToString("O");
+        var localNow = TimeZoneInfo.ConvertTime(now, zone).DateTime;
+        var nextLocal = localNow.Date + time.ToTimeSpan();
+        if (frequency == "weekly" && dayOfWeek.HasValue)
+            nextLocal = nextLocal.AddDays((dayOfWeek.Value - (int)localNow.DayOfWeek + 7) % 7);
+        if (nextLocal <= localNow)
+            nextLocal = nextLocal.AddDays(frequency == "weekly" ? 7 : 1);
+        while (zone.IsInvalidTime(nextLocal)) nextLocal = nextLocal.AddMinutes(1);
+        return TimeZoneInfo.ConvertTimeToUtc(nextLocal, zone).ToString("O");
     }
 
     private async Task AuditAsync(string action, string targetType, string targetId, string details, CancellationToken ct)

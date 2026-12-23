@@ -12,7 +12,7 @@ export async function signIn() {
       clientId: import.meta.env.VITE_ENTRA_SPA_CLIENT_ID,
       authority: `https://login.microsoftonline.com/${import.meta.env.VITE_ENTRA_TENANT_ID}`,
       redirectUri: window.location.origin,
-      navigateToLoginRequestUrl: false,
+      navigateToLoginRequestUrl: true,
     },
   });
   await auth.initialize();

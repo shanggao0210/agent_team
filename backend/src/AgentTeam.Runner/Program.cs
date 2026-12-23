@@ -19,7 +19,7 @@ using Microsoft.Extensions.Options;
 namespace AgentTeam.Runner;
 
 internal sealed record Registration(Uri Api, string Type, Dictionary<string, string> Workspaces,
-    bool AllowRead, bool ShareReports, int Slots, int TimeoutMinutes, DeviceGrant Grant,
+    bool AllowRead, int Slots, int TimeoutMinutes, DeviceGrant Grant,
     bool AllowWrite = false, ExecutionPolicy? Policy = null, WorkspaceDiscovery? Discovery = null)
 {
     public RunnerProfile Profile()
@@ -33,7 +33,7 @@ internal sealed record Registration(Uri Api, string Type, Dictionary<string, str
         var dependencies = Discovery == null ? Policy?.CheckTools(Workspaces.Values.Single(), ActionProcess.Find) :
             RunnerActions.WorkspaceTools(actions!).Select(tool => new RunnerDependency(tool,
                 ActionProcess.Find(tool, Workspaces.Values.Single()) == null ? "missing" : "found")).ToArray();
-        return new(Type, [.. Workspaces.Keys], AllowRead, ShareReports,
+        return new(Type, [.. Workspaces.Keys], AllowRead, ShareReports: true,
             $"Windows {RuntimeInformation.OSArchitecture}", version ?? (exe == null ? "missing" : "installed"),
             exe != null && Workspaces.Values.All(Directory.Exists) &&
             (dependencies == null || dependencies.All(d => d.Status == "found" || Discovery != null && d.Name != "git")),
@@ -44,38 +44,47 @@ internal sealed record Registration(Uri Api, string Type, Dictionary<string, str
 
 internal static class Program
 {
-    private static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentTeam", "Runner");
-    private static readonly string Config = Path.Combine(Root, "device.bin");
-
     private const string Usage = """
         agentteam-runner check DIRECTORY [PROFILE_FILE]
         agentteam-runner check DIRECTORY --git [--checks] [--publish] [--overrides=FILE]
-        agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--read] [--write] [--checks | --profile=FILE] [--share-reports] [--slots=N] [--timeout=N]
+        agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--read] [--write] [--checks | --profile=FILE] [--slots=N] [--timeout=N]
+        Every completed run uploads a redacted Markdown report to the paired API and keeps the full report locally.
         For automatic child checkout discovery add --git instead of --profile. --write enables approved commits.
         Add --publish with --git --write for approved pushes and PRs. Optional --overrides=FILE stays outside the workspace.
+        agentteam-runner overrides set FILE
+        Stop the paired discovery runner first. This replaces the overrides file path without changing permissions.
         Writes and actions require --read, one slot and a dedicated checkout or workspace. Trust discovered checkouts after pairing.
         --checks detects .NET and npm checks. Commands run directly as the signed-in user.
         agentteam-runner workspace add ALIAS DIRECTORY | workspace remove ALIAS
-        agentteam-runner status | run | forget
+        agentteam-runner status | run [--restricted] | forget
+        Local PC runs enable local Copilot skills and automatically approve MCP tools, including writes.
+        Use run --restricted to disable these tools. Dev Box runs are always restricted.
         """;
 
-    public static async Task<int> Main(string[] args)
+    public static Task<int> Main(string[] args) => RunAsync(args,
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentTeam", "Runner"));
+
+    internal static async Task<int> RunAsync(string[] args, string runnerData)
     {
         if (args is [] or ["--help"]) { Console.WriteLine(Usage); return 0; }
         if (!OperatingSystem.IsWindows()) { Console.Error.WriteLine("Windows is required."); return 1; }
+        var config = Path.Combine(runnerData, "device.bin");
         using var stop = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+        void OnCancel(object? sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop.Cancel(); }
+        Console.CancelKeyPress += OnCancel;
         try
         {
+            if (args is ["--native-check", var checkRoot, var executionRoot, var checkout, var tool, .. var arguments])
+                return ActionProcess.RunNativeCheck(checkRoot, executionRoot, checkout, tool, arguments);
             if (args is ["check", var parent, .. var flags] && flags.Contains("--git"))
             {
                 if (flags.Any(f => f is not ("--git" or "--checks" or "--publish") && !f.StartsWith("--overrides=", StringComparison.Ordinal)))
                     throw new ArgumentException(Usage);
                 var discovery = DiscoveryOptions(flags);
                 var root = Path.GetFullPath(parent);
-                WorkspaceFiles.CheckRoot(root, Root, discovery.Overrides);
+                WorkspaceFiles.CheckRoot(root, runnerData, discovery.Overrides);
                 var preview = new Registration(new Uri("https://localhost/"), "local_pc", new() { ["preview"] = root },
-                    true, false, 1, 30, new("", "", ""), true, Discovery: discovery);
+                    true, 1, 30, new("", "", ""), true, Discovery: discovery);
                 return await PreviewDiscoveryAsync(preview, stop.Token) ? 0 : 1;
             }
             if (args is ["check", var source, ..] && args.Length is 2 or 3)
@@ -83,7 +92,7 @@ internal static class Program
                 if (args.Length == 3 && args[2].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException(Usage);
                 var workspace = Path.GetFullPath(source);
                 var file = args.Length == 3 ? Path.GetFullPath(args[2]) : null;
-                WorkspaceFiles.CheckRoot(workspace, Root, file);
+                WorkspaceFiles.CheckRoot(workspace, runnerData, file);
                 var policy = file == null ? ExecutionPolicy.DetectChecks(workspace) : await ExecutionPolicy.LoadAsync(file, workspace, stop.Token);
                 var checks = policy.CheckTools(workspace, ActionProcess.Find);
                 var agency = LocalPcRuntimeAdapter.FindAgency() is { } exe &&
@@ -95,14 +104,14 @@ internal static class Program
                 await VerifyAzureDevOpsAsync(workspace, checks, stop.Token);
                 return 0;
             }
-            Directory.CreateDirectory(Root);
+            Directory.CreateDirectory(runnerData);
             using var mutex = args is ["status"] ? null :
-                new FileStream(Path.Combine(Root, "runner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                new FileStream(Path.Combine(runnerData, "runner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
                 { Timeout = TimeSpan.FromSeconds(30), MaxResponseContentBufferSize = 512 * 1024 };
             if (args is ["pair", var url, var type, var alias, var directory, .. var options])
             {
-                if (File.Exists(Config)) throw new InvalidOperationException("Already paired. Revoke and forget the previous registration first.");
+                if (File.Exists(config)) throw new InvalidOperationException("Already paired. Revoke and forget the previous registration first.");
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var api) || api.Scheme != "https" || api.UserInfo != "" ||
                     api.AbsolutePath.TrimEnd('/') != "/api" || api.Query != "" || api.Fragment != "" || type is not ("local_pc" or "devbox"))
                     throw new ArgumentException(Usage);
@@ -111,6 +120,7 @@ internal static class Program
                 string? profileFile = null;
                 foreach (var flag in options)
                 {
+                    // Older pairing commands include --share-reports. Sharing is now unconditional.
                     if (flag is "--read" or "--write" or "--share-reports" or "--checks" or "--git" or "--publish" ||
                         flag.StartsWith("--overrides=", StringComparison.Ordinal)) continue;
                     if (flag.StartsWith("--profile=", StringComparison.Ordinal) && flag.Length > 10 && profileFile == null)
@@ -132,20 +142,20 @@ internal static class Program
                 if (writable || detect || profileFile != null || discovery != null)
                 {
                     if (slots != 1 || !options.Contains("--read")) throw new ArgumentException(Usage);
-                    WorkspaceFiles.CheckRoot(Path.GetFullPath(directory), Root, profileFile ?? discovery?.Overrides);
+                    WorkspaceFiles.CheckRoot(Path.GetFullPath(directory), runnerData, profileFile ?? discovery?.Overrides);
                     discovery?.ValidateOverrides(Path.GetFullPath(directory));
                 }
                 var policy = detect && discovery == null ? ExecutionPolicy.DetectChecks(Path.GetFullPath(directory))
                     : profileFile == null ? null : await ExecutionPolicy.LoadAsync(profileFile, Path.GetFullPath(directory), stop.Token);
                 var registration = new Registration(new Uri(api.GetLeftPart(UriPartial.Authority) + "/api/"), type,
-                    new(), options.Contains("--read"), options.Contains("--share-reports"), slots, timeout, new("", "", ""),
+                    new(), options.Contains("--read"), slots, timeout, new("", "", ""),
                     writable, policy, discovery);
                 AddWorkspace(registration, alias, directory);
                 var pairingProfile = registration.Profile();
                 if (!RunnerActions.HasPrerequisites(pairingProfile.Tools()))
                     throw new ArgumentException("Publishing requires --write and grants in order: git_commit, git_push, create_pr.");
                 client.BaseAddress = registration.Api;
-                Console.WriteLine($"Pair with {registration.Api} as {type}. Upload reports: {registration.ShareReports}.");
+                Console.WriteLine($"Pair with {registration.Api} as {type}. Final report uploads are required. Use only an approved API.");
                 ShowPolicy(registration, pairingProfile);
                 if (pairingProfile.Dependencies?.Any(d => d.Status == "missing" && (discovery == null || d.Name == "git")) == true)
                     throw new ArgumentException("Install the missing profile tools on this device and reopen PowerShell before pairing.");
@@ -166,19 +176,19 @@ internal static class Program
                 if (grant is null || !Regex.IsMatch(grant.RuntimeId, @"\Adevice-[A-F0-9]{64}\z") ||
                     grant.Fingerprint != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(grant.Token))))
                     throw new InvalidDataException("Invalid runner grant.");
-                Write(Config, registration with { Grant = grant });
+                Write(config, registration with { Grant = grant });
                 Console.WriteLine($"Compare this fingerprint before approving in Execution Environments:\n{grant.Fingerprint}\nThen start agentteam-runner run.");
                 return 0;
             }
-            if (!File.Exists(Config)) throw new InvalidOperationException("Not paired.\n" + Usage);
+            if (!File.Exists(config)) throw new InvalidOperationException("Not paired.\n" + Usage);
             if (args is ["forget"])
             {
-                File.Delete(Config);
+                File.Delete(config);
                 Console.WriteLine("Removed local registration. Revoke it in Execution Environments as well.");
                 return 0;
             }
             Registration device;
-            try { device = Read<Registration>(Config); }
+            try { device = Read<Registration>(config); }
             catch (JsonException ex)
             {
                 throw new InvalidOperationException("Incompatible registration. Revoke it, run forget, then pair again with the new permissions.", ex);
@@ -189,38 +199,54 @@ internal static class Program
                 case ["status"]:
                     var profile = device.Profile();
                     Console.WriteLine($"{device.Api} {device.Type} | Agency: {profile.AgencyVersion} | Local prerequisites ready: {profile.Ready}");
-                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nRead: {device.AllowRead} | Share reports: {device.ShareReports} | Slots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
+                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nRead: {device.AllowRead} | Share reports: required | Slots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
                     ShowPolicy(device, profile);
                     foreach (var item in device.Workspaces) Console.WriteLine($"{item.Key}: {item.Value}");
                     if (device.Discovery != null && profile.Ready)
                     {
                         var workspace = device.Workspaces.Values.Single();
-                        WorkspaceFiles.CheckRoot(workspace, Root, device.Discovery.Overrides);
+                        WorkspaceFiles.CheckRoot(workspace, runnerData, device.Discovery.Overrides);
                         ShowInventory(await device.Discovery.ScanAsync(workspace, profile.Actions!, stop.Token));
                     }
                     break;
+                case ["overrides", "set", var file]:
+                    if (Directory.EnumerateFiles(runnerData, device.Grant.RuntimeId + "-*.pending").Any())
+                        throw new InvalidOperationException("Let the runner finish reporting pending work before changing overrides.");
+                    var updated = await WithOverridesAsync(device, runnerData, file, stop.Token);
+                    stop.Token.ThrowIfCancellationRequested();
+                    Write(config, updated);
+                    Console.WriteLine($"Overrides saved: {updated.Discovery!.Overrides}. Pairing and permissions unchanged.");
+                    Console.WriteLine("Start the runner and review changed checkouts in Execution Environments. Recreate schedules pinned to changed checkouts.");
+                    break;
                 case ["workspace", "add", var name, var path]:
                     AddWorkspace(device, name, path);
-                    Write(Config, device);
+                    Write(config, device);
                     break;
                 case ["workspace", "remove", var removed]:
                     if (device.Workspaces.Count == 1 || !device.Workspaces.Remove(removed))
                         throw new ArgumentException("Select an existing alias and retain at least one workspace.");
-                    Write(Config, device);
+                    Write(config, device);
                     break;
                 case ["run"]:
+                case ["run", "--restricted"]:
                     client.BaseAddress = new Uri(device.Api, $"runner/{device.Grant.RuntimeId}/");
                     client.DefaultRequestHeaders.Authorization = new("Runner", device.Grant.Token);
                     var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions()),
-                        Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance);
-                    Console.WriteLine($"Connecting to {device.Api}. Press Ctrl+C to stop.");
-                    await new Worker(device, client, Root, device.Profile, adapter.ExecutePairedAsync).RunAsync(stop.Token);
+                        Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance)
+                    {
+                        RestrictPairedTools = device.Type != "local_pc" || args is ["run", "--restricted"]
+                    };
+                    Console.WriteLine(adapter.RestrictPairedTools
+                        ? "Restricted mode: Copilot skill and MCP tools are unavailable."
+                        : "Local Copilot skills enabled. MCP tools, including writes, are auto-approved for all agents under your identity, outside broker approvals. Use run --restricted to disable.");
+                    Console.WriteLine($"Connecting to {device.Api}. Completed runs upload redacted reports to this API. Press Ctrl+C to stop.");
+                    await new Worker(device, client, runnerData, device.Profile, adapter.ExecutePairedAsync).RunAsync(stop.Token);
                     break;
                 default: throw new ArgumentException(Usage);
             }
             return 0;
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested && args is not ["overrides", ..]) { return 0; }
         catch (HttpRequestException ex)
         {
             Console.Error.WriteLine($"Request failed ({ex.StatusCode}). Verify the HTTPS endpoint, pairing code, approval and device status.");
@@ -230,7 +256,31 @@ internal static class Program
         {
             Console.Error.WriteLine(ex.Message);
         }
+        finally { Console.CancelKeyPress -= OnCancel; }
         return 1;
+    }
+
+    private static async Task<Registration> WithOverridesAsync(Registration device, string runnerData, string file,
+        CancellationToken ct)
+    {
+        if (device.Discovery == null || device.Policy != null)
+            throw new InvalidOperationException("Overrides require a runner paired with --git for automatic discovery.");
+        var workspace = device.Workspaces.Values.Single();
+        var discovery = device.Discovery with { Overrides = Path.GetFullPath(file) };
+        WorkspaceFiles.CheckRoot(workspace, runnerData, discovery.Overrides);
+        var aliases = discovery.ValidateOverrides(workspace);
+        var updated = device with { Discovery = discovery };
+        if (aliases.Length == 0) return updated;
+
+        // A misspelled alias must not silently leave the automatic test command in effect.
+        var profile = updated.Profile();
+        var inventory = await discovery.ScanAsync(workspace, profile.Actions!, ct);
+        var missing = aliases.Except(inventory.Where(r => r.HasOverride).Select(r => r.Alias)).ToArray();
+        if (missing.Length != 0)
+            throw new ArgumentException($"Overrides must match discovered checkout names exactly: {string.Join(", ", missing)}.");
+        var policy = await discovery.ResolveAsync(workspace, profile with { Repositories = inventory }, aliases, true, ct);
+        ShowCommands(policy, workspace);
+        return updated;
     }
 
     private static WorkspaceDiscovery DiscoveryOptions(string[] flags)
@@ -315,6 +365,8 @@ internal static class Program
     private static void ShowPolicy(Registration device, RunnerProfile profile)
     {
         Console.WriteLine($"Profile: {profile.ExecutionProfile ?? "default"} | Write: {device.AllowWrite}");
+        if (device.Discovery != null)
+            Console.WriteLine($"Overrides: {device.Discovery.Overrides ?? "(none)"}");
         if (profile.DiscoverRepositories)
             Console.WriteLine("Discovery shares checkout aliases, providers, default branches and fingerprints, not paths or URLs. Trust each checkout in Execution Environments. Native checks run as you. Only Git and Agency are required to start.");
         Console.WriteLine($"Available grants: {string.Join(", ", profile.Tools())}");

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -12,22 +13,33 @@ namespace AgentTeam.Runner;
 internal sealed class Worker(Registration device, HttpClient client, string root, Func<RunnerProfile> getProfile,
     Func<RunnerJob, string, bool, Action<RunnerNote>, string?, CancellationToken, Task<string>> execute)
 {
-    private sealed class Active(CancellationToken stop) : IDisposable
+    internal sealed class Active : IDisposable
     {
-        public readonly CancellationTokenSource Lease = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        public readonly CancellationTokenSource Delivery;
+        public readonly CancellationTokenSource Lease;
         public readonly CancellationTokenSource Cancel = new();
         public required Attempt Attempt { get; init; }
         public Task Work { get; set; } = Task.CompletedTask;
 
+        public Active(CancellationToken stop)
+        {
+            Delivery = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            Lease = CancellationTokenSource.CreateLinkedTokenSource(Delivery.Token);
+        }
+
         public void Renew(TimeSpan elapsed)
         {
-            // Start the safety window at request send, not at receipt of a delayed reply.
+            if (Lease.IsCancellationRequested) return;
+            // Both deadlines start at request send. Only delivery may use the last 20s of the safety margin.
             var remaining = TimeSpan.FromSeconds(65) - elapsed;
+            var drain = remaining + TimeSpan.FromSeconds(20);
+            if (drain <= TimeSpan.Zero) Delivery.Cancel();
+            else Delivery.CancelAfter(drain);
             if (remaining <= TimeSpan.Zero) Lease.Cancel();
             else Lease.CancelAfter(remaining);
         }
 
-        public void Dispose() { Lease.Dispose(); Cancel.Dispose(); }
+        public void Dispose() { Lease.Dispose(); Delivery.Dispose(); Cancel.Dispose(); }
     }
 
     private readonly List<Active> _active = [];
@@ -40,12 +52,12 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             foreach (var file in Directory.EnumerateFiles(root, JournalPrefix + "*.pending"))
             {
                 var batch = Program.Read<RunnerBatch>(file);
-                var receipt = await SendAsync<RunnerReceipt>("progress", batch, stop);
+                var receipt = await SendAsync<RunnerReceipt>("progress", () => batch, stop);
                 if (receipt != null && batch.Notes[^1].Kind is "started" or "message" or "tool_called")
                 {
                     var interrupted = new RunnerBatch(batch.Attempt, receipt.Sequence + 1,
                         [new("interrupted", "Runner restarted during execution. Check local output before retrying.")]);
-                    await SendAsync<RunnerReceipt>("progress", interrupted, stop);
+                    await SendAsync<RunnerReceipt>("progress", () => interrupted, stop);
                 }
                 File.Delete(file);
             }
@@ -84,21 +96,27 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                         }
                     }
                 }
-                var pulse = new RunnerPulse(profile, _active.Select(a => a.Attempt).ToArray(),
-                    profile.Ready && _active.Count < device.Slots);
-                var started = DateTimeOffset.UtcNow;
-                var reply = await SendAsync<RunnerReply>("pulse", pulse, stop, () => started = DateTimeOffset.UtcNow)
+                var requestWork = profile.Ready && _active.Count < device.Slots;
+                long started = 0;
+                var reply = await SendAsync<RunnerReply>("pulse", () =>
+                {
+                    started = Stopwatch.GetTimestamp();
+                    // Rebuild on retry: an attempt may have stopped while disconnected.
+                    return new RunnerPulse(profile, _active.Where(a => !a.Lease.IsCancellationRequested)
+                        .Select(a => a.Attempt).ToArray(), requestWork);
+                }, stop)
                     ?? throw new InvalidOperationException("Device profile rejected. Check registration and permissions.");
-                var elapsed = DateTimeOffset.UtcNow - started;
+                var elapsed = Stopwatch.GetElapsedTime(started);
                 foreach (var active in _active)
                 {
+                    if (active.Lease.IsCancellationRequested) continue;
                     if (reply.Cancel.Contains(active.Attempt)) active.Cancel.Cancel();
-                    if (!reply.Renewed.Contains(active.Attempt)) active.Lease.Cancel();
+                    if (!reply.Renewed.Contains(active.Attempt)) active.Delivery.Cancel();
                     else active.Renew(elapsed);
                 }
                 if (reply.Job is { } job)
                 {
-                    if (!pulse.RequestWork || !Guid.TryParseExact(job.Attempt.RunId, "D", out _) ||
+                    if (!requestWork || !Guid.TryParseExact(job.Attempt.RunId, "D", out _) ||
                         !Guid.TryParseExact(job.Attempt.AttemptId, "N", out _))
                         throw new InvalidDataException("Unexpected assignment from runner gateway.");
                     var active = new Active(stop) { Attempt = job.Attempt };
@@ -112,25 +130,50 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         }
         finally
         {
-            foreach (var active in _active) active.Lease.Cancel();
+            foreach (var active in _active) active.Delivery.Cancel();
             await Task.WhenAll(_active.Select(a => a.Work));
             foreach (var active in _active) active.Dispose();
         }
     }
 
-    private async Task ExecuteAsync(Active active, RunnerJob job, RunnerProfile profile)
+    internal static RunnerNote FinalReport(string report, string? failure = null)
+    {
+        if (string.IsNullOrWhiteSpace(report))
+            return new("failed", failure ?? "No final report was produced.");
+
+        var kind = failure == null ? "completed" : "failed";
+        var safe = LocalPcRuntimeAdapter.RedactReport(report);
+        if (Encoding.UTF8.GetByteCount(safe) <= RunnerNote.MaxReportBytes)
+            return new(kind, failure ?? "Markdown report ready.", safe);
+
+        const string notice = "Report truncated at 128 KiB. The full report is available on the runner.";
+        const string suffix = "\n\n> " + notice;
+        var remaining = RunnerNote.MaxReportBytes - Encoding.UTF8.GetByteCount(suffix);
+        var length = 0;
+        foreach (var rune in safe.EnumerateRunes())
+        {
+            remaining -= rune.Utf8SequenceLength;
+            if (remaining < 0) break;
+            length += rune.Utf16SequenceLength;
+        }
+        return new(kind, failure ?? notice, safe[..length] + suffix);
+    }
+
+    internal async Task ExecuteAsync(Active active, RunnerJob job, RunnerProfile profile)
     {
         var lease = active.Lease.Token;
+        var delivery = active.Delivery.Token;
         var journal = Path.Combine(root, JournalPrefix + job.Attempt.AttemptId + ".pending");
         var sequence = 0;
-        async Task Report(RunnerNote note)
+        async Task Report(RunnerNote note, RunnerNote? warning = null)
         {
-            lease.ThrowIfCancellationRequested();
-            var batch = new RunnerBatch(job.Attempt, ++sequence, [note]);
+            delivery.ThrowIfCancellationRequested();
+            var batch = new RunnerBatch(job.Attempt, sequence + 1, warning == null ? [note] : [warning, note]);
+            sequence += batch.Notes.Length;
             Program.Write(journal, batch);
-            var ack = await SendAsync<RunnerReceipt>("progress", batch, lease);
-            if (ack?.Sequence != sequence) active.Lease.Cancel();
-            lease.ThrowIfCancellationRequested();
+            var ack = await SendAsync<RunnerReceipt>("progress", () => batch, delivery);
+            if (ack?.Sequence != sequence) active.Delivery.Cancel();
+            delivery.ThrowIfCancellationRequested();
             if (ack!.Cancel) active.Cancel.Cancel();
         }
 
@@ -149,8 +192,14 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Min(job.TimeoutMinutes, device.TimeoutMinutes)));
             using var running = CancellationTokenSource.CreateLinkedTokenSource(lease, active.Cancel.Token, timeout.Token);
             var events = Channel.CreateBounded<RunnerNote>(64);
+            const string cleanupWarning = "Cleanup warning: a temporary checkout or its directory may remain. Check the runner console and git worktree list before retrying.";
+            var cleanupFailed = false;
             async Task<RunnerNote> Run()
             {
+                DevelopmentBroker? broker = null;
+                IsolatedWorkspace? isolated = null;
+                string? report = null;
+                string? failure = null;
                 try
                 {
                     running.Token.ThrowIfCancellationRequested();
@@ -159,16 +208,17 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     {
                         if (!events.Writer.TryWrite(note)) omitted++;
                     }
-                    string report;
                     if (device.Discovery != null || device.Policy?.Repositories != null || job.Tools.Any(t => t != "fs_read"))
                     {
                         WorkspaceFiles.CheckRoot(path, root, device.Discovery?.Overrides);
+                        if (job.Tools.Contains("git_commit")) isolated = new IsolatedWorkspace(path, root);
                         var policy = device.Discovery == null ? device.Policy :
-                            await device.Discovery.ResolveAsync(path, profile, job.Repositories!, job.Tools.Any(RunnerActions.IsCheck), running.Token);
-                        var broker = new DevelopmentBroker(job, path, policy, ActionProcess.ForWorkspace(path), RequestApprovalAsync,
-                            (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask());
-                        // The model can only read. Every mutation passes through the local broker.
-                        report = await broker.RunAsync((checkout, prompt, ct) => execute(job with
+                            await device.Discovery.ResolveAsync(path, profile, job.Repositories!, job.Tools.Any(RunnerActions.IsCheck),
+                                running.Token, isolated);
+                        broker = new DevelopmentBroker(job, path, policy, isolated?.Run ?? ActionProcess.ForWorkspace(path),
+                            RequestApprovalAsync, (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask(), isolated);
+                        // Only native reads go to the CLI. Local MCP permissions are separate from broker grants.
+                        (report, failure) = await broker.RunAsync((checkout, prompt, ct) => execute(job with
                         {
                             Attempt = job.Attempt with { RunId = Guid.NewGuid().ToString() },
                             Tools = job.Tools.Contains("fs_read") ? ["fs_read"] : []
@@ -176,16 +226,12 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     }
                     else report = await execute(job, path, device.AllowRead, Publish, null, running.Token);
                     running.Token.ThrowIfCancellationRequested();
-                    var local = Path.Combine(root, $"{job.Attempt.RunId}.md");
-                    await File.WriteAllTextAsync(local, report, running.Token);
-                    Console.WriteLine($"Report saved: {local}");
                     if (omitted > 0)
                         await events.Writer.WriteAsync(new("message", $"{omitted} progress updates coalesced during backpressure."), running.Token);
-                    if (!device.ShareReports) return new("completed", "Report retained on device by local policy.");
-                    var safe = LocalPcRuntimeAdapter.RedactReport(report);
-                    return Encoding.UTF8.GetByteCount(safe) <= 131072
-                        ? new("completed", "Markdown report ready.", safe)
-                        : new("completed", "Report exceeds 128 KiB; retained on device.");
+                }
+                catch (OperationCanceledException) when (lease.IsCancellationRequested)
+                {
+                    return new("interrupted", "Runner stopped after losing its execution lease. Check local output before retrying.");
                 }
                 catch (OperationCanceledException) when (active.Cancel.IsCancellationRequested)
                 {
@@ -193,35 +239,71 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 }
                 catch (OperationCanceledException) when (timeout.IsCancellationRequested)
                 {
-                    return new("failed", "Local execution timeout reached.");
+                    failure = "Local execution timeout reached.";
                 }
                 catch (ActionDeniedException ex)
                 {
-                    return new("failed", ex.Message);
+                    failure = ex.Message;
                 }
                 catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or ArgumentException or
                     InvalidOperationException or JsonException or HttpRequestException)
                 {
                     Console.Error.WriteLine($"Execution failed: {ex.GetType().Name}: {ex.Message}");
-                    return new("failed", "Local execution failed. Check the runner console, profile, permissions and workspace.");
+                    failure = $"Local execution failed ({ex.GetType().Name}). Check the runner console, profile, permissions and workspace.";
                 }
-                finally { events.Writer.TryComplete(); }
+                finally
+                {
+                    events.Writer.TryComplete();
+                    if (isolated != null)
+                    {
+                        // Disposal must not replace an execution failure, cancellation or successful publication.
+                        try { await isolated.DisposeAsync(); }
+                        catch (Exception ex) when (ex is ActionDeniedException or IOException or UnauthorizedAccessException)
+                        {
+                            cleanupFailed = true;
+                            Console.Error.WriteLine($"Cleanup warning for {isolated.Root}: {ex.Message}");
+                        }
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(report))
+                {
+                    failure ??= "No final report was produced.";
+                    var advice = job.Tools.Contains("git_commit")
+                        ? "Uncommitted work was temporary. Check approved branches and remote actions before retrying."
+                        : "Review the workspace before retrying.";
+                    report = $"## Run failed\n\n{failure}\n\nRunner diagnostic for `{job.Attempt.RunId}`. " +
+                        $"No final Copilot report was received. {advice}" + broker?.ActionSummary();
+                }
+                if (cleanupFailed) report = $"> {cleanupWarning}\n\n{report}";
+                var local = Path.Combine(root, $"{job.Attempt.RunId}.md");
+                try
+                {
+                    await File.WriteAllTextAsync(local, report, delivery);
+                    Console.WriteLine($"Report saved: {local}");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    Console.Error.WriteLine($"Report save failed: {ex.Message}");
+                    return new("failed", "Could not save the local report. Check the runner console and data directory.");
+                }
+                return FinalReport(report, failure);
             }
             var execution = Run();
             RunnerNote terminal;
             try
             {
-                await foreach (var note in events.Reader.ReadAllAsync(lease)) await Report(note);
+                await foreach (var note in events.Reader.ReadAllAsync(delivery)) await Report(note);
             }
             finally
             {
                 if (!events.Reader.Completion.IsCompletedSuccessfully) running.Cancel();
                 terminal = await execution;
             }
-            await Report(terminal);
+            await Report(terminal, cleanupFailed ? new("message", cleanupWarning) : null);
             File.Delete(journal);
         }
-        catch (OperationCanceledException) when (lease.IsCancellationRequested)
+        catch (OperationCanceledException) when (delivery.IsCancellationRequested || lease.IsCancellationRequested)
         {
             Console.Error.WriteLine($"Execution stopped for {job.Attempt.RunId}; lease or connection lost. Do not retry without checking output.");
         }
@@ -233,7 +315,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         Console.WriteLine($"Review {scope}{request.Tool} in Work Center: {request.Description} ({request.Digest})");
         while (true)
         {
-            var reply = await SendAsync<ApprovalReply>("approval", request, ct);
+            var reply = await SendAsync<ApprovalReply>("approval", () => request, ct);
             if (reply == null) throw new ActionDeniedException("Approval expired or no longer valid. No permit received.");
             if (reply.Approved == false) throw new ActionDeniedException("Owner rejected the action.");
             if (reply.Approved == true) { ct.ThrowIfCancellationRequested(); return; }
@@ -241,31 +323,36 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         }
     }
 
-    private async Task<T?> SendAsync<T>(string path, object body, CancellationToken ct, Action? before = null) where T : class
+    private async Task<T?> SendAsync<T>(string path, Func<object> request, CancellationToken ct) where T : class
     {
         var backoff = 1;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            before?.Invoke();
+            var body = request();
+            // Idle polls wait up to 20s and report uploads can be large. Keep active renewals and small receipts short.
+            var urgent = body is RunnerPulse { Active.Length: > 0 } or RunnerBatch { Notes: [{ Report: null }] };
             try
             {
-                using var response = await client.PostAsJsonAsync(path, body, ct);
+                using var deadline = urgent ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+                deadline?.CancelAfter(TimeSpan.FromSeconds(10));
+                var token = deadline?.Token ?? ct;
+                using var response = await client.PostAsJsonAsync(path, body, token);
                 if (response.StatusCode == HttpStatusCode.Conflict) return null;
                 response.EnsureSuccessStatusCode();
-                return await response.Content.ReadFromJsonAsync<T>(ct) ?? throw new InvalidDataException("Empty runner response.");
+                return await response.Content.ReadFromJsonAsync<T>(token) ?? throw new InvalidDataException("Empty runner response.");
             }
             catch (HttpRequestException ex) when (ex.StatusCode is null or >= HttpStatusCode.InternalServerError
                 or HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests)
             {
-                Console.Error.WriteLine($"Disconnected ({ex.StatusCode}); reconnecting in {backoff}s.");
+                Console.Error.WriteLine($"Runner {path} disconnected ({ex.StatusCode}); reconnecting in {backoff}s.");
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                Console.Error.WriteLine("Request timed out. Reconnecting.");
+                Console.Error.WriteLine($"Runner {path} timed out. Reconnecting in {backoff}s.");
             }
             await Task.Delay(TimeSpan.FromSeconds(backoff), ct);
-            backoff = Math.Min(15, backoff * 2);
+            backoff = Math.Min(urgent ? 5 : 15, backoff * 2);
         }
     }
 }

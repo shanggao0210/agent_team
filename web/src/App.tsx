@@ -9,6 +9,7 @@ import { TeamDashboardPage } from './pages/TeamDashboardPage';
 import { WorkCenterPage } from './pages/WorkCenterPage';
 import { AppProvider, useAppStore } from './store/AppStore';
 import type { NavScreen } from './types/domain';
+import { needsApproval } from './utils/performance';
 
 const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
   team: {
@@ -21,7 +22,7 @@ const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
   },
   work: {
     title: 'Work Center',
-    subtitle: 'Track current work, inspect historical runs with timelines, logs & artifacts, and manage future tasks.',
+    subtitle: 'Track active tasks, review run history, and manage scheduled work.',
   },
   environments: {
     title: 'Execution Environments',
@@ -39,6 +40,8 @@ const Shell: React.FC = () => {
     remoteApiUrl,
     setRemoteApiUrl,
     backendConnected,
+    syncStatus,
+    lastSyncedAt,
     connectionError,
     providerMismatch,
     isHostedBackend,
@@ -48,11 +51,12 @@ const Shell: React.FC = () => {
     closeOnboardWizard,
   } = useAppStore();
   const meta = SCREEN_META[activeScreen];
-  const pending = runs.filter(r => r.state === 'waiting' && r.dispatch?.approval && r.dispatch.approval.approved == null);
+  const pending = runs.filter(needsApproval);
   const [draftRemoteUrl, setDraftRemoteUrl] = useState(remoteApiUrl);
 
-  const showModeBanner =
-    appMode !== 'simulate' && (Boolean(connectionError) || Boolean(providerMismatch));
+  const showModeBanner = appMode !== 'simulate' && (connectionError || providerMismatch);
+  const hasSnapshot = appMode === 'simulate' || lastSyncedAt !== null;
+  const modeLabel = appMode === 'remote' ? 'Remote (Azure)' : 'Local';
 
   return (
     <div className="app-shell">
@@ -74,7 +78,7 @@ const Shell: React.FC = () => {
                 Review approvals ({pending.length})
               </button>
             )}
-            {activeScreen === 'environments' && (
+            {activeScreen === 'environments' && hasSnapshot && (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -105,16 +109,11 @@ const Shell: React.FC = () => {
                   )}
                   <div style={{ flex: 1 }}>
                     <strong>
-                      {appMode === 'remote'
-                        ? !backendConnected
-                          ? 'Remote (Azure) backend not connected'
-                          : 'Remote (Azure) provider mismatch'
-                        : !backendConnected
-                        ? 'Local backend not connected'
-                        : 'Local provider mismatch'}
+                      {modeLabel} {providerMismatch ? 'provider mismatch' : 'backend not connected'}
                     </strong>
                     <div style={{ marginTop: 3, fontSize: 13 }}>
                       {connectionError ?? providerMismatch}
+                      {lastSyncedAt && ` Data may be stale. Last synced ${lastSyncedAt.toLocaleString()}.`}
                     </div>
 
                     {appMode === 'remote' && !hosted && (
@@ -159,10 +158,28 @@ const Shell: React.FC = () => {
             </div>
           )}
 
-          {activeScreen === 'team' && <TeamDashboardPage />}
-          {activeScreen === 'roster' && <AgentRosterPage />}
-          {activeScreen === 'work' && <WorkCenterPage key={appMode} />}
-          {activeScreen === 'environments' && <ExecutionEnvironmentsPage />}
+          {!showModeBanner && appMode !== 'simulate' && syncStatus !== 'live' && (
+            <div className="banner banner-warning" role="status">
+              <span>
+                {!lastSyncedAt ? 'Connecting to workspace…' : (
+                  <>
+                    <strong>{syncStatus === 'stale' ? 'Refresh failed. Retrying…'
+                      : syncStatus === 'connecting' ? 'Connecting to live updates…' : 'Reconnecting to live updates…'}</strong>
+                    {' '}Data may be stale. Last synced {lastSyncedAt.toLocaleString()}.
+                  </>
+                )}
+              </span>
+              <button type="button" className="btn btn-sm" onClick={retryConnection}>Retry now</button>
+            </div>
+          )}
+          {hasSnapshot && (
+            <>
+              {activeScreen === 'team' && <TeamDashboardPage />}
+              {activeScreen === 'roster' && <AgentRosterPage />}
+              {activeScreen === 'work' && <WorkCenterPage key={appMode} />}
+              {activeScreen === 'environments' && <ExecutionEnvironmentsPage />}
+            </>
+          )}
         </main>
       </div>
 

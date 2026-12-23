@@ -1,15 +1,16 @@
 ---
 name: deploy-agent-team
-description: Check Agent Team Azure templates and deployment status or deploy the hosted FullStack environment with Bicep and Azure CLI. Not for starting local processes or switching the UI to Remote mode.
+description: Check Agent Team Azure templates and deployment status or deploy the hosted FullStack environment with Bicep and Azure CLI. For frontend-only releases use deploy-frontend. Not for local processes or switching the UI to Remote mode.
 ---
 
 # Deploy Agent Team to Azure
 
-Use the [deployment guide](../../../infra/README.md) and [existing wrapper](../../../infra/scripts/deploy.ps1) from the repository root in Windows PowerShell 7.4+. Do not deploy individual modules or replace the wrapper with a direct ARM deployment.
+Use the [deployment guide](../../../infra/README.md) from the repository root in Windows PowerShell 7.4+. Do not deploy individual modules or replace the wrappers with a direct ARM deployment.
 
 ## Select the operation
 
-- For Azure releases follow the [FullStack workflow](../deploy-full-stack/SKILL.md). The hosted simulator cannot run Copilot on the user's PC.
+- For UI-only updates to an existing site follow [deploy-frontend](../deploy-frontend/SKILL.md) instead of the FullStack steps below.
+- For new environments or coordinated API/UI releases follow the [FullStack workflow](../deploy-full-stack/SKILL.md). The hosted simulator cannot run Copilot on the user's PC.
 - For a local template check only, run `az bicep build --file .\infra\main.bicep --stdout | Out-Null` and check the exit code. For status only, go directly to **Verify**. Neither operation requires app IDs.
 
 ## Preview and apply

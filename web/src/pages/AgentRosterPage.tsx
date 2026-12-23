@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -15,16 +15,14 @@ import {
   Settings2,
   Square,
   Star,
+  Trash2,
   UserPlus,
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { AgentPerformanceDrawer } from '../components/AgentPerformanceDrawer';
 import { AssignTaskModal } from '../components/AssignTaskModal';
-import {
-  ConnectivityBadge,
-  ExecutionBadge,
-  LifecycleBadge,
-} from '../components/StatusBadge';
+import { AgentStatusBadges } from '../components/StatusBadge';
+import { indicators } from '../components/agentIndicators';
 import {
   toolOptions,
   missingPrerequisite,
@@ -32,21 +30,27 @@ import {
   getToolLabel,
 } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
-import type { AgentDefinition, AgentLifecycle, ExecutionState } from '../types/domain';
-import { computeAgentPerformance, formatDuration, isActiveRunState } from '../utils/performance';
+import type { AgentDefinition, AgentLifecycle } from '../types/domain';
+import { computeAgentPerformance, formatDuration } from '../utils/performance';
 
 type RosterSortKey = 'performance' | 'deliverables' | 'speed' | 'name';
+const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 'blocked', 'cancelling',
+  'online', 'offline', 'unknown', 'unready', 'failed', 'interrupted'] as const;
 
 export const AgentRosterPage: React.FC = () => {
   const {
     agents,
+    agentStatuses,
     runtimes,
     runtimeTypeLabels,
     runs,
+    tasks,
+    schedules,
     updateAgent,
     rollbackAgentVersion,
     duplicateAgent,
     setAgentLifecycle,
+    deleteAgent,
     cancelRun,
     openRunInWorkCenter,
     openOnboardWizard,
@@ -55,7 +59,7 @@ export const AgentRosterPage: React.FC = () => {
   // Filters & sorting
   const [search, setSearch] = useState('');
   const [lifecycleFilter, setLifecycleFilter] = useState<'all' | AgentLifecycle>('all');
-  const [execFilter, setExecFilter] = useState<'all' | ExecutionState>('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState<RosterSortKey>('performance');
   const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{
@@ -66,6 +70,13 @@ export const AgentRosterPage: React.FC = () => {
   // Action modals & drawers
   const [assignTarget, setAssignTarget] = useState<AgentDefinition | null>(null);
   const [reviewAgentId, setReviewAgentId] = useState<string | null>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const [deleteId, setDeleteId] = useState<string>();
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const deleteTarget = agents.find(a => a.id === deleteId);
+  const deleteBlocked = deleteTarget && agentStatuses[deleteTarget.id].activeRun;
+  const targetRuns = deleteTarget ? runs.filter(r => r.agentId === deleteTarget.id) : [];
 
   // Edit / Versions modal state
   const [editingAgent, setEditingAgent] = useState<AgentDefinition | null>(null);
@@ -90,7 +101,9 @@ export const AgentRosterPage: React.FC = () => {
     const q = search.trim().toLowerCase();
     const list = agents.filter((a) => {
       if (lifecycleFilter !== 'all' && a.lifecycle !== lifecycleFilter) return false;
-      if (execFilter !== 'all' && a.executionState !== execFilter) return false;
+      const status = agentStatuses[a.id];
+      if (statusFilter !== 'all' && statusFilter !== status.activity &&
+          statusFilter !== status.connectivity && statusFilter !== status.lastIssue) return false;
       if (!q) return true;
       return (
         a.name.toLowerCase().includes(q) ||
@@ -120,7 +133,7 @@ export const AgentRosterPage: React.FC = () => {
       }
       return a.name.localeCompare(b.name);
     });
-  }, [agents, search, lifecycleFilter, execFilter, sortBy, perfByAgent]);
+  }, [agents, agentStatuses, search, lifecycleFilter, statusFilter, sortBy, perfByAgent]);
 
   const startEditing = (agent: AgentDefinition) => {
     setEditingAgent(agent);
@@ -163,6 +176,21 @@ export const AgentRosterPage: React.FC = () => {
         type: 'info',
         text: `Cloned "${agent.name}" into draft "${cloned.name}".`,
       });
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleting || deleteBlocked) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await deleteAgent(deleteTarget.id);
+      deleteDialog.current?.close();
+      setFeedback({ type: 'success', text: `Deleted "${deleteTarget.name}" and its work history.` });
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'Could not delete agent.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -249,16 +277,12 @@ export const AgentRosterPage: React.FC = () => {
           <select
             className="select"
             style={{ width: 'auto' }}
-            aria-label="Filter by execution state"
-            value={execFilter}
-            onChange={(e) => setExecFilter(e.target.value as 'all' | ExecutionState)}
+            aria-label="Filter by agent status"
+            value={statusFilter}
+            onChange={e => setStatusFilter(e.target.value)}
           >
-            <option value="all">All work states</option>
-            <option value="idle">Idle</option>
-            <option value="running">Running</option>
-            <option value="waiting">Waiting</option>
-            <option value="blocked">Blocked</option>
-            <option value="failed">Failed</option>
+            <option value="all">All statuses</option>
+            {statusFilters.map(kind => <option key={kind} value={kind}>{indicators[kind].label}</option>)}
           </select>
         </div>
 
@@ -286,7 +310,7 @@ export const AgentRosterPage: React.FC = () => {
               onClick={() => {
                 setSearch('');
                 setLifecycleFilter('all');
-                setExecFilter('all');
+                setStatusFilter('all');
               }}
             >
               Reset Filters
@@ -300,9 +324,8 @@ export const AgentRosterPage: React.FC = () => {
         <div className="roster-grid">
           {filteredAgents.map((agent) => {
             const runtime = runtimes.find((r) => r.id === agent.defaultRuntimeId);
-            const activeRun = runs.find(
-              (r) => r.agentId === agent.id && isActiveRunState(r.state)
-            );
+            const status = agentStatuses[agent.id];
+            const activeRun = status.activeRun;
             const perf = perfByAgent.get(agent.id)!;
             const isInstructionsExpanded = !!expandedInstructions[agent.id];
 
@@ -344,10 +367,8 @@ export const AgentRosterPage: React.FC = () => {
                         accentColor={agent.accentColor}
                         avatarStyle={agent.avatarStyle}
                         size={52}
-                        lifecycle={agent.lifecycle}
-                        connectivity={runtime?.connectivity}
-                        executionState={agent.executionState}
-                        showPresence
+                        status={status}
+                        decorative
                       />
                       <div>
                         <h3 className="teammate-name">{agent.name}</h3>
@@ -365,9 +386,7 @@ export const AgentRosterPage: React.FC = () => {
                   </div>
 
                   <div className="row">
-                    <LifecycleBadge lifecycle={agent.lifecycle} />
-                    {runtime && <ConnectivityBadge connectivity={runtime.connectivity} />}
-                    <ExecutionBadge state={agent.executionState} />
+                    <AgentStatusBadges status={status} />
                     <span className="muted mono" style={{ marginLeft: 'auto' }}>
                       v{agent.currentVersion}
                     </span>
@@ -445,15 +464,7 @@ export const AgentRosterPage: React.FC = () => {
                             <button
                               key={o.runId}
                               type="button"
-                              className={`streak-dot-btn streak-dot ${
-                                o.state === 'completed'
-                                  ? 'completed'
-                                  : o.state === 'failed' || o.state === 'interrupted'
-                                  ? 'failed'
-                                  : o.state === 'running' || o.state === 'queued'
-                                  ? 'running'
-                                  : 'cancelled'
-                              }`}
+                              className={`streak-dot-btn streak-dot ${o.state}`}
                               title={`${o.runId}: ${o.state} — click to inspect`}
                               aria-label={`Inspect run ${o.runId} (${o.state})`}
                               onClick={() => openRunInWorkCenter(o.runId)}
@@ -538,7 +549,7 @@ export const AgentRosterPage: React.FC = () => {
                       disabled={agent.lifecycle !== 'active'}
                       onClick={() => setAssignTarget(agent)}
                     >
-                      <Send size={12} aria-hidden="true" /> Give Task
+                      <Send size={12} aria-hidden="true" /> Assign Task
                     </button>
 
                     <button
@@ -612,6 +623,19 @@ export const AgentRosterPage: React.FC = () => {
                         <Archive size={12} aria-hidden="true" /> Archive
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      aria-label={`Delete agent ${agent.name}`}
+                      onClick={() => {
+                        setFeedback(null);
+                        setDeleteError('');
+                        setDeleteId(agent.id);
+                        deleteDialog.current?.showModal();
+                      }}
+                    >
+                      <Trash2 size={12} aria-hidden="true" /> Delete
+                    </button>
                   </div>
                 </div>
               </article>
@@ -619,6 +643,41 @@ export const AgentRosterPage: React.FC = () => {
           })}
         </div>
       )}
+
+      <dialog className="modal-panel delete-dialog" ref={deleteDialog} aria-labelledby="delete-agent-title"
+        aria-describedby="delete-agent-warning" onClose={() => setDeleteId(undefined)}
+        onKeyDown={event => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          if (!deleting) event.currentTarget.close();
+        }}
+        onCancel={e => { if (deleting) e.preventDefault(); }}>
+        <h2 id="delete-agent-title" className="card-title">Delete agent?</h2>
+        {deleteTarget ? (
+          <>
+            <p id="delete-agent-warning">
+              Permanently delete <strong>{deleteTarget.name}</strong>, all configuration versions, coaching notes,
+              and the following work from Agent Team? <strong>This cannot be undone.</strong>
+            </p>
+            <dl className="delete-agent-counts">
+              <div><dt>Tasks</dt><dd>{tasks.filter(t => t.agentId === deleteId).length}</dd></div>
+              <div><dt>Runs and logs</dt><dd>{targetRuns.length}</dd></div>
+              <div><dt>Artifacts</dt><dd>{targetRuns.reduce((sum, r) => sum + r.artifacts.length, 0)}</dd></div>
+              <div><dt>Schedules</dt><dd>{schedules.filter(s => s.agentId === deleteId).length}</dd></div>
+            </dl>
+            <p className="muted">Archive instead to keep this history. Copies on paired devices and external changes are not removed.</p>
+            {deleteBlocked && <p className="banner banner-danger" role="alert">Finish or cancel all queued and active runs before deleting this agent.</p>}
+          </>
+        ) : !deleting && <p id="delete-agent-warning">This agent is no longer on the roster.</p>}
+        {deleteError && <p className="banner banner-danger" role="alert">{deleteError}</p>}
+        <div className="row-between">
+          <button type="button" className="btn" disabled={deleting} onClick={() => deleteDialog.current?.close()}>Cancel</button>
+          <button type="button" className="btn btn-danger" disabled={!deleteTarget || !!deleteBlocked || deleting}
+            onClick={confirmDelete}>
+            {deleting ? 'Deleting…' : 'Delete Agent'}
+          </button>
+        </div>
+      </dialog>
 
       {/* Edit Configuration Modal */}
       {editingAgent && (

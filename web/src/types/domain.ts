@@ -264,6 +264,7 @@ export interface ScheduleRecord {
   runtimeId: string;
   priority: TaskPriority;
   frequency: ScheduleFrequency;
+  dayOfWeek?: number;
   runAt: string;
   timezone: string;
   enabled: boolean;
@@ -285,6 +286,6 @@ export interface AuditEvent {
 
 export type NavScreen = 'team' | 'roster' | 'work' | 'environments';
 
-export type WorkCenterTab = 'current' | 'historical' | 'future';
+export type WorkCenterTab = 'active' | 'history' | 'scheduled';
 
 export type AppMode = 'simulate' | 'local' | 'remote';

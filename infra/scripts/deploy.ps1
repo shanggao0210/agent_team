@@ -17,6 +17,7 @@ $repo = Split-Path $infra
 $Environment = $Environment.ToLowerInvariant()
 $deployment = "agentteam-$Environment-$($Profile.ToLowerInvariant())"
 $template = Join-Path $infra 'main.bicep'
+. (Join-Path $PSScriptRoot 'web-release.ps1')
 
 function Publish-ApiImage($registry, $tag, $work) {
     $context = New-Item -ItemType Directory -Path (Join-Path $work 'image')
@@ -37,8 +38,7 @@ function Publish-Web($outputs, $work) {
     $origin = $outputs.webOrigin.value
     $api = $outputs.apiUrl.value
     if (!$origin -or !$api) { throw 'Missing hosted endpoint outputs.' }
-    $response = Invoke-WebRequest "$api/providers" -SkipHttpErrorCheck -MaximumRedirection 0 -TimeoutSec 30
-    if ($response.StatusCode -ne 401) { throw "Expected 401 from the anonymous API check; got $($response.StatusCode)." }
+    Assert-HostedApi -ApiUrl $api
 
     $redirect = "$origin/"
     if ($redirect -notin $spa.spa.redirectUris) {
@@ -48,35 +48,10 @@ function Publish-Web($outputs, $work) {
         az rest --method patch --url "https://graph.microsoft.com/v1.0/applications/$($spa.id)" --body "@$body" -o none
     }
 
-    $web = Join-Path $repo 'web'
     $dist = Join-Path $work 'site'
-    $buildEnv = @{
-        VITE_APP_MODE = 'remote'
-        VITE_HOSTED = 'true'
-        VITE_REMOTE_API_BASE_URL = $api
-        VITE_ENTRA_TENANT_ID = $account.tenantId
-        VITE_ENTRA_API_CLIENT_ID = $ApiClientId.ToString()
-        VITE_ENTRA_SPA_CLIENT_ID = $SpaClientId.ToString()
-    }
-    $saved = @{}
-    try {
-        foreach ($key in $buildEnv.Keys) {
-            $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
-            [Environment]::SetEnvironmentVariable($key, $buildEnv[$key], 'Process')
-        }
-        npm.cmd --prefix $web run build -- --outDir $dist
-    } finally {
-        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
-    }
-    $previousToken = $env:SWA_CLI_DEPLOYMENT_TOKEN
-    try {
-        $env:SWA_CLI_DEPLOYMENT_TOKEN = az staticwebapp secrets list --subscription $SubscriptionId `
-            --resource-group $outputs.resourceGroupName.value --name $outputs.webName.value --query properties.apiKey -o tsv
-        if (!$env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'No Static Web Apps deployment token.' }
-        swa.cmd deploy $dist --env production
-    } finally {
-        $env:SWA_CLI_DEPLOYMENT_TOKEN = $previousToken
-    }
+    Build-HostedWeb -Dist $dist -ApiUrl $api -TenantId $account.tenantId -ApiClientId $ApiClientId -SpaClientId $SpaClientId
+    Publish-HostedWeb -Dist $dist -SubscriptionId $SubscriptionId `
+        -ResourceGroup $outputs.resourceGroupName.value -WebName $outputs.webName.value
     Write-Host "Web: $origin`nAPI: $api (Entra required)"
 }
 

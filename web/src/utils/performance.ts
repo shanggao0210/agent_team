@@ -1,12 +1,91 @@
-import type { AgentDefinition, RunRecord } from '../types/domain';
+import type { AgentDefinition, AgentLifecycle, RunRecord, RuntimeConnectivity, RuntimeInstance } from '../types/domain';
 
-export function isActiveRunState(state: RunRecord['state']): boolean {
+type ActiveRunState = 'queued' | 'running' | 'waiting' | 'cancelling';
+
+export function isActiveRunState(state: RunRecord['state']): state is ActiveRunState {
   return (
     state === 'queued' ||
     state === 'running' ||
     state === 'waiting' ||
     state === 'cancelling'
   );
+}
+
+export function needsApproval(run: RunRecord) {
+  const approval = run.dispatch?.approval;
+  return run.state === 'waiting' && !!approval && !approval.consumed && approval.approved == null;
+}
+
+export function isRunnerReady(runtime?: RuntimeInstance) {
+  if (!runtime?.isMvpSupported || runtime.connectivity !== 'online') return false;
+  const { device } = runtime;
+  return !device || (device.status === 'active' && !!device.profile?.ready && device.profile.shareReports);
+}
+
+export function canAssignTask(runtime?: RuntimeInstance) {
+  // An approved paired device can accept queued work even while disconnected.
+  if (!runtime?.isMvpSupported) return false;
+  return runtime.device
+    ? runtime.device.status === 'active' && !!runtime.device.profile?.shareReports
+    : isRunnerReady(runtime);
+}
+
+export interface AgentStatus {
+  lifecycle: AgentLifecycle;
+  connectivity: RuntimeConnectivity;
+  activity?: ActiveRunState | 'approval' | 'blocked' | 'available' | 'unready';
+  lastIssue?: 'failed' | 'interrupted';
+  activeRun?: RunRecord;
+}
+
+export function getAgentStatus(
+  agent: Pick<AgentDefinition, 'lifecycle' | 'executionState'>,
+  runtime?: RuntimeInstance,
+  activeRun?: RunRecord,
+  lastFinished?: RunRecord
+): AgentStatus {
+  const { lifecycle, executionState } = agent;
+  const connectivity = runtime?.connectivity ?? 'unknown';
+  const status: AgentStatus = { lifecycle, connectivity, activeRun };
+  // A queued run can already be projected as running or waiting on the agent.
+  if (activeRun && isActiveRunState(activeRun.state)) {
+    status.activity = needsApproval(activeRun) ? 'approval' : activeRun.state;
+  } else if (executionState === 'running' || executionState === 'waiting' || executionState === 'blocked') {
+    status.activity = executionState;
+  } else if (lifecycle === 'active' && connectivity === 'online') {
+    status.activity = isRunnerReady(runtime) ? 'available' : 'unready';
+  }
+  const outcome = lastFinished?.state ?? executionState;
+  if (outcome === 'failed' || outcome === 'interrupted') status.lastIssue = outcome;
+  return status;
+}
+
+export function getTeamStatus(agents: AgentDefinition[], runtimes: RuntimeInstance[], runs: RunRecord[]) {
+  const active = new Map<string, RunRecord>();
+  const finished = new Map<string, RunRecord>();
+  for (const run of runs) {
+    const group = isActiveRunState(run.state) ? active : finished;
+    const previous = group.get(run.agentId);
+    if (previous) {
+      // Prefer actionable work over a newer background run.
+      if (needsApproval(previous) && !needsApproval(run)) continue;
+      if (needsApproval(previous) === needsApproval(run) &&
+          Date.parse(previous.endedAt ?? previous.startedAt) >= Date.parse(run.endedAt ?? run.startedAt)) continue;
+    }
+    group.set(run.agentId, run);
+  }
+
+  const agentStatuses: Record<string, AgentStatus> = {};
+  const availableAgents: AgentDefinition[] = [];
+  for (const agent of agents) {
+    const run = active.get(agent.id);
+    const runtimeId = run?.runtimeId ?? agent.defaultRuntimeId;
+    const runtime = runtimes.find(rt => rt.id === runtimeId && rt.type === agent.runtimeType);
+    const status = getAgentStatus(agent, runtime, run, finished.get(agent.id));
+    agentStatuses[agent.id] = status;
+    if (status.activity === 'available') availableAgents.push(agent);
+  }
+  return { agentStatuses, availableAgents };
 }
 
 export type PerformanceStanding =

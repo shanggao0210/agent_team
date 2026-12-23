@@ -89,11 +89,19 @@ public sealed class AzureBlobArtifactStorage : IArtifactStorage
     {
         var prefix = $"{SanitizeSegment(runId)}/";
         var container = _container.Value;
-        if (!await container.ExistsAsync(ct)) return;
-
-        await foreach (var blob in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, ct))
+        try
         {
-            await container.DeleteBlobIfExistsAsync(blob.Name, cancellationToken: ct);
+            await foreach (var blob in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, ct))
+                await container.DeleteBlobIfExistsAsync(blob.Name, cancellationToken: ct);
+        }
+        catch (global::Azure.RequestFailedException ex) when (ex.ErrorCode == BlobErrorCode.ContainerNotFound)
+        {
+            // A workspace with no uploaded artifacts may not have a container yet.
+            return;
+        }
+        catch (global::Azure.RequestFailedException ex)
+        {
+            throw new IOException($"Failed to remove blob artifacts for run {runId}.", ex);
         }
     }
 

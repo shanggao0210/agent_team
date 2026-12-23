@@ -57,10 +57,19 @@ public sealed class LocalFileArtifactStorage : IArtifactStorage
 
     public Task DeleteRunArtifactsAsync(string runId, CancellationToken ct = default)
     {
-        var safeRunId = SanitizeSegment(runId);
-        var runDir = ResolveAndValidatePath(safeRunId);
-        if (Directory.Exists(runDir))
+        if (string.IsNullOrEmpty(runId) || runId.Equals("_staging", StringComparison.OrdinalIgnoreCase) ||
+            runId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
+            throw new ArgumentException("Invalid run ID for artifact deletion.", nameof(runId));
+
+        var staging = ResolveAndValidatePath("_staging");
+        if (Directory.Exists(staging) && File.GetAttributes(staging).HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("Cannot remove artifacts through a linked staging directory.");
+        foreach (var runDir in new[] { ResolveAndValidatePath(runId), Path.Combine(staging, runId) })
         {
+            ct.ThrowIfCancellationRequested();
+            if (!Directory.Exists(runDir)) continue;
+            if (File.GetAttributes(runDir).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Cannot remove a linked run directory.");
             Directory.Delete(runDir, recursive: true);
         }
         return Task.CompletedTask;
