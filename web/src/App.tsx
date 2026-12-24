@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { AlertTriangle, Cloud, RefreshCw, Sparkles, WifiOff } from 'lucide-react';
+import React from 'react';
+import { AlertTriangle, RefreshCw, Sparkles, WifiOff } from 'lucide-react';
 import { hosted } from './api/hostedAccess';
 import { OnboardAgentWizardModal } from './components/OnboardAgentWizardModal';
 import { Sidebar } from './components/Sidebar';
@@ -9,16 +9,16 @@ import { TeamDashboardPage } from './pages/TeamDashboardPage';
 import { WorkCenterPage } from './pages/WorkCenterPage';
 import { AppProvider, useAppStore } from './store/AppStore';
 import type { NavScreen } from './types/domain';
-import { needsApproval } from './utils/performance';
+import { formatRelative, needsApproval } from './utils/performance';
 
 const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
   team: {
     title: 'My Agent Team',
-    subtitle: 'Team structure, high-level squad performance metrics, and per-agent standup updates.',
+    subtitle: 'Team activity and daily updates.',
   },
   roster: {
     title: 'Agent Roster',
-    subtitle: 'Inspect individual agent performance, configurations, versions, and lifecycle actions.',
+    subtitle: 'Assign work and manage your agents.',
   },
   work: {
     title: 'Work Center',
@@ -26,9 +26,71 @@ const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
   },
   environments: {
     title: 'Execution Environments',
-    subtitle: 'Manage Local PC workstations (Copilot CLI via Agency) and view post-MVP adapters.',
+    subtitle: 'Connect a runner and check its status.',
   },
 };
+
+function WorkspaceNotice() {
+  const {
+    appMode, setAppMode, syncStatus, lastSyncedAt, hasSnapshot, connectionError,
+    providerMismatch, retryConnection,
+  } = useAppStore();
+  const [now, setNow] = React.useState(Date.now);
+  React.useEffect(() => {
+    if (!lastSyncedAt) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 10_000);
+    return () => window.clearInterval(timer);
+  }, [lastSyncedAt]);
+
+  const loading = !hasSnapshot && !connectionError && !providerMismatch;
+  const title = providerMismatch ? 'Workspace settings don’t match'
+    : connectionError ?? (loading ? 'Connecting to your workspace…'
+      : syncStatus === 'connecting' ? 'Connecting to live updates…' : 'Reconnecting to live updates…');
+
+  return (
+    <section className={`workspace-notice ${hasSnapshot ? 'banner banner-warning' : 'card'}`}>
+      <div role={connectionError || providerMismatch ? 'alert' : 'status'}>
+        <h2 className="card-title">
+          {loading ? <RefreshCw size={18} aria-hidden="true" /> : <WifiOff size={18} aria-hidden="true" />}
+          {title}
+        </h2>
+        {!loading && <p>
+          {lastSyncedAt ? 'Showing data from your last sync. It may be stale.'
+            : 'Your team and tasks are temporarily unavailable.'}
+        </p>}
+        {providerMismatch && <p>{providerMismatch}</p>}
+      </div>
+      {lastSyncedAt && (
+        <p>Last successful sync: <time dateTime={lastSyncedAt.toISOString()} title={lastSyncedAt.toLocaleString()}>
+          {formatRelative(lastSyncedAt.toISOString(), now)}
+        </time></p>
+      )}
+      <div className="row">
+        <button type="button" className="btn btn-primary btn-sm" onClick={retryConnection}>
+          <RefreshCw size={14} aria-hidden="true" /> Retry connection
+        </button>
+        <details>
+          <summary>Troubleshoot</summary>
+          <ul>
+            <li>Check your network connection and any required VPN.</li>
+            {appMode === 'local' ? (
+              <li>Make sure the local API is running and the frontend is connected to it.</li>
+            ) : (
+              <>
+                <li>Make sure you’re signed in with an account that has access to this workspace.</li>
+                {!hosted && <li>In Settings → Environment, check the Remote Azure API base URL.</li>}
+              </>
+            )}
+            <li>Retry the connection. If the problem continues, contact your workspace administrator.</li>
+          </ul>
+          <button type="button" className="btn btn-sm" onClick={() => setAppMode('simulate')}>
+            <Sparkles size={14} aria-hidden="true" /> Switch to Simulate
+          </button>
+        </details>
+      </div>
+    </section>
+  );
+}
 
 const Shell: React.FC = () => {
   const {
@@ -36,27 +98,15 @@ const Shell: React.FC = () => {
     runs,
     openRunInWorkCenter,
     appMode,
-    setAppMode,
-    remoteApiUrl,
-    setRemoteApiUrl,
-    backendConnected,
-    syncStatus,
-    lastSyncedAt,
+    hasSnapshot,
+    isStale,
     connectionError,
-    providerMismatch,
-    isHostedBackend,
-    retryConnection,
-    isOnboardWizardOpen,
+    onboarding,
     openOnboardWizard,
     closeOnboardWizard,
   } = useAppStore();
   const meta = SCREEN_META[activeScreen];
   const pending = runs.filter(needsApproval);
-  const [draftRemoteUrl, setDraftRemoteUrl] = useState(remoteApiUrl);
-
-  const showModeBanner = appMode !== 'simulate' && (connectionError || providerMismatch);
-  const hasSnapshot = appMode === 'simulate' || lastSyncedAt !== null;
-  const modeLabel = appMode === 'remote' ? 'Remote (Azure)' : 'Local';
 
   return (
     <div className="app-shell">
@@ -65,11 +115,7 @@ const Shell: React.FC = () => {
         <header className="topbar">
           <div className="topbar-title-group">
             <h1>{meta.title}</h1>
-            <p>
-              {activeScreen === 'environments' && isHostedBackend
-                ? 'Manage your hosted simulator, Windows PCs and Dev Boxes.'
-                : meta.subtitle}
-            </p>
+            <p>{meta.subtitle}</p>
           </div>
           <div className="topbar-actions">
             {pending.length > 0 && (
@@ -78,100 +124,20 @@ const Shell: React.FC = () => {
                 Review approvals ({pending.length})
               </button>
             )}
-            {activeScreen === 'environments' && hasSnapshot && (
+            {(activeScreen === 'environments' || onboarding === 'setup') && hasSnapshot && !connectionError && (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
                 onClick={openOnboardWizard}
               >
-                + Onboard Agent
+                {onboarding === 'setup' ? 'Resume onboarding' : '+ Onboard Agent'}
               </button>
             )}
           </div>
         </header>
 
         <main aria-label={meta.title}>
-          {showModeBanner && (
-            <div style={{ padding: '18px 32px 0', maxWidth: 1420 }}>
-              <div
-                className={`banner ${!backendConnected ? 'banner-danger' : 'banner-warning'}`}
-                role="alert"
-              >
-                <div className="row" style={{ gap: 10, alignItems: 'flex-start', flex: 1 }}>
-                  {!backendConnected ? (
-                    <WifiOff size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-                  ) : (
-                    <AlertTriangle
-                      size={18}
-                      aria-hidden="true"
-                      style={{ flexShrink: 0, marginTop: 2 }}
-                    />
-                  )}
-                  <div style={{ flex: 1 }}>
-                    <strong>
-                      {modeLabel} {providerMismatch ? 'provider mismatch' : 'backend not connected'}
-                    </strong>
-                    <div style={{ marginTop: 3, fontSize: 13 }}>
-                      {connectionError ?? providerMismatch}
-                      {lastSyncedAt && ` Data may be stale. Last synced ${lastSyncedAt.toLocaleString()}.`}
-                    </div>
-
-                    {appMode === 'remote' && !hosted && (
-                      <form
-                        className="row"
-                        style={{ marginTop: 10, gap: 8 }}
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          setRemoteApiUrl(draftRemoteUrl);
-                        }}
-                      >
-                        <Cloud size={14} aria-hidden="true" />
-                        <input
-                          className="input mono"
-                          style={{ maxWidth: 420, padding: '6px 10px', fontSize: 12.5 }}
-                          placeholder="https://<your-azure-api>.azurecontainerapps.io/api (optional)"
-                          value={draftRemoteUrl}
-                          onChange={(e) => setDraftRemoteUrl(e.target.value)}
-                          aria-label="Remote Azure API base URL"
-                        />
-                        <button type="submit" className="btn btn-primary btn-sm">
-                          Connect URL
-                        </button>
-                      </form>
-                    )}
-                  </div>
-                </div>
-
-                <div className="row">
-                  <button type="button" className="btn btn-sm" onClick={retryConnection}>
-                    <RefreshCw size={12} aria-hidden="true" /> Retry
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => setAppMode('simulate')}
-                  >
-                    <Sparkles size={12} aria-hidden="true" /> Switch to Simulate
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {!showModeBanner && appMode !== 'simulate' && syncStatus !== 'live' && (
-            <div className="banner banner-warning" role="status">
-              <span>
-                {!lastSyncedAt ? 'Connecting to workspace…' : (
-                  <>
-                    <strong>{syncStatus === 'stale' ? 'Refresh failed. Retrying…'
-                      : syncStatus === 'connecting' ? 'Connecting to live updates…' : 'Reconnecting to live updates…'}</strong>
-                    {' '}Data may be stale. Last synced {lastSyncedAt.toLocaleString()}.
-                  </>
-                )}
-              </span>
-              <button type="button" className="btn btn-sm" onClick={retryConnection}>Retry now</button>
-            </div>
-          )}
+          {(!hasSnapshot || isStale) && <WorkspaceNotice />}
           {hasSnapshot && (
             <>
               {activeScreen === 'team' && <TeamDashboardPage />}
@@ -183,7 +149,7 @@ const Shell: React.FC = () => {
         </main>
       </div>
 
-      {isOnboardWizardOpen && (
+      {onboarding !== 'closed' && (
         <OnboardAgentWizardModal onClose={closeOnboardWizard} />
       )}
     </div>

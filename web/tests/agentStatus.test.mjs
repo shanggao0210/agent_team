@@ -1,11 +1,71 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { agentIndicators } from '../src/components/agentIndicators.ts';
-import { canAssignTask, getTeamStatus } from '../src/utils/performance.ts';
+import { canAssignTask, computeAgentPerformance, formatRelative, getTeamStatus, standupActivity } from '../src/utils/performance.ts';
 
 const agent = { id: 'a', lifecycle: 'active', executionState: 'idle', runtimeType: 'local_pc', defaultRuntimeId: 'pc' };
 const runner = { id: 'pc', type: 'local_pc', connectivity: 'online', isMvpSupported: true };
 const failed = { agentId: 'a', runtimeId: 'pc', state: 'failed', endedAt: '2026-04-01T09:00:00Z' };
+
+test('watching unlocks only the current Standup activity and never hides a final result', () => {
+  const run = { state: 'running', events: [{ id: 'start', type: 'started' }] };
+  const first = standupActivity(run);
+  assert.equal(first.canRead, false);
+  assert.equal(standupActivity(run, first.update).canRead, true);
+  const read = { ...run, standupActivityRead: first.update };
+  assert.equal(standupActivity({ ...read, revision: 'renewed' }).read, true);
+  const progress = { ...read, events: [...run.events, { id: 'progress', type: 'message' }] };
+  assert.equal(standupActivity(progress, first.update).read, false);
+  assert.equal(standupActivity(progress, first.update).canRead, false);
+  assert.equal(standupActivity({ ...read, state: 'completed' }), undefined);
+});
+
+test('a Stop attempt alone does not unlock the update; an accepted cancellation request does', () => {
+  const attempt = { state: 'cancelling', cancelRequestedAt: '2026-04-01T10:00:00Z',
+    events: [{ id: 'start', type: 'started' }], standupActivityRead: 'running:start' };
+  assert.equal(standupActivity(attempt).read, false);
+  assert.equal(standupActivity(attempt).canRead, false);
+  const accepted = { ...attempt, events: [...attempt.events, { id: 'stop', type: 'cancel_requested' }] };
+  assert.equal(standupActivity(accepted).canRead, true);
+  assert.equal(standupActivity({ ...accepted, events: [...accepted.events, { id: 'next', type: 'message' }] }).canRead, false);
+});
+
+test('pending decisions cannot be cleared by watching, but approval and rejection unlock their updates', () => {
+  const waiting = { state: 'waiting', events: [{ id: 'request', type: 'approval_requested' }],
+    dispatch: { approval: { consumed: false, approved: null } } };
+  assert.equal(standupActivity(waiting, 'waiting:request'), undefined);
+  for (const approved of [true, false]) {
+    const decided = { ...waiting, dispatch: { approval: { consumed: false, approved } },
+      events: [...waiting.events, { id: 'decision', type: approved ? 'approval_approved' : 'approval_rejected' }] };
+    const activity = standupActivity(decided);
+    assert.equal(activity.canRead, true);
+    assert.equal(activity.decision, approved);
+    assert.equal(standupActivity({ ...decided, events: [...decided.events, { id: 'later', type: 'message' }] }).canRead, false);
+    const resumed = { ...decided, state: 'running', dispatch: { approval: { consumed: true, approved } },
+      standupActivityRead: activity.update, events: [...decided.events, { id: 'ack', type: 'approval_consumed' }] };
+    assert.equal(standupActivity(resumed).canRead, true);
+    assert.equal(standupActivity({ ...resumed, events: [...resumed.events, { id: 'next', type: 'message' }] }).canRead, false);
+    assert.equal(standupActivity({ ...waiting, standupActivityRead: activity.update }), undefined);
+  }
+});
+
+test('performance distinguishes delivery issues from poorly rated successful runs', () => {
+  const completed = { ...failed, state: 'completed', managerRating: 3, artifacts: [] };
+  const interrupted = { ...completed, state: 'interrupted' };
+  const delivery = computeAgentPerformance(agent, [completed, interrupted]);
+  assert.equal(delivery.standingLabel, 'Low success rate');
+  assert.equal(delivery.deliveryRate, 50);
+  const quality = computeAgentPerformance(agent, [completed, { ...completed, state: 'cancelled' }]);
+  assert.equal(quality.standingLabel, 'Low average rating');
+  assert.equal(quality.deliveryRate, 100);
+});
+
+test('relative times tolerate clock skew and distinguish a recent heartbeat from a missed minute', () => {
+  const last = Date.parse(failed.endedAt);
+  assert.equal(formatRelative(failed.endedAt, last - 1000), '0s ago');
+  assert.equal(formatRelative(failed.endedAt, last + 59000), '59s ago');
+  assert.equal(formatRelative(failed.endedAt, last + 60000), '1m ago');
+});
 
 test('a failure is historical, even when the agent is idle or the runner is offline', () => {
   const online = getTeamStatus([agent], [runner], [failed]);
@@ -18,9 +78,10 @@ test('a failure is historical, even when the agent is idle or the runner is offl
 });
 
 test('the latest finished run supersedes stale failure state regardless of snapshot order', () => {
-  const completed = { ...failed, state: 'completed', endedAt: '2026-04-01T09:15:00Z' };
+  const completed = { ...failed, state: 'completed', startedAt: '2026-04-01T08:00:00Z', endedAt: '2026-04-01T09:15:00Z' };
   const stale = { ...agent, executionState: 'failed' };
-  const team = getTeamStatus([stale], [runner], [completed, failed]);
+  const team = getTeamStatus([stale], [runner], [completed, { ...failed, startedAt: '2026-04-01T08:50:00Z' }]);
+  assert.equal(team.agentStatuses.a.lastFinished, completed);
   assert.deepEqual(agentIndicators(team.agentStatuses.a, true), ['available']);
 });
 

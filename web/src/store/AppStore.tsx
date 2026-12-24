@@ -44,11 +44,12 @@ import type {
   RuntimeType,
   ScheduleFrequency,
   ScheduleRecord,
+  StandupReadItem,
   TaskPriority,
   TaskRecord,
   WorkCenterTab,
 } from '../types/domain';
-import { getTeamStatus, type AgentStatus } from '../utils/performance';
+import { getTeamStatus, standupActivity, type AgentStatus } from '../utils/performance';
 import { nextOccurrence, scheduleWeekday } from '../utils/schedule';
 import { useNavigation } from './useNavigation';
 
@@ -190,7 +191,8 @@ interface AppContextValue {
   activeWorkTab: WorkCenterTab;
   workRoute: ReturnType<typeof useNavigation>['workRoute'];
   setWorkFilters: ReturnType<typeof useNavigation>['setWorkFilters'];
-  isOnboardWizardOpen: boolean;
+  onboarding: 'closed' | 'open' | 'setup';
+  setupOnboardingRunner: () => void;
   appMode: AppMode;
   setAppMode: (mode: AppMode) => void;
   remoteApiUrl: string;
@@ -198,6 +200,8 @@ interface AppContextValue {
   backendConnected: boolean;
   syncStatus: 'connecting' | 'live' | 'reconnecting' | 'stale';
   lastSyncedAt: Date | null;
+  hasSnapshot: boolean;
+  isStale: boolean;
   connectionError: string | null;
   providerMismatch: string | null;
   providerStatus: ProviderStatusDto | null;
@@ -247,6 +251,9 @@ interface AppContextValue {
   registerLocalRunner: (input: RegisterLocalRunnerInput) => Promise<RuntimeInstance>;
   checkRuntimeHealth: (runtimeId: string) => Promise<RuntimeHealthApiResult | null>;
   deleteRuntime: (runtimeId: string) => Promise<DeleteRuntimeApiResult>;
+  watchedUpdates: Readonly<Record<string, string>>;
+  watchRun: (run: RunRecord) => void;
+  markStandupRead: (runId: string, item: StandupReadItem) => Promise<void>;
   rateRun: (runId: string, rating: number) => Promise<void>;
   addCoachingNote: (
     agentId: string,
@@ -346,13 +353,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadInitialAppMode() === 'simulate' ? loadSimulateState() : EMPTY_STATE
   );
   const { showRun, resetNavigation, ...navigation } = useNavigation(state.runs);
-  const [isOnboardWizardOpen, setIsOnboardWizardOpen] = useState(false);
+  const [watchedUpdates, setWatchedUpdates] = useState<Record<string, string>>({});
+  const watchRun = useCallback((run: RunRecord) => {
+    const activity = standupActivity(run);
+    if (!activity || activity.read || activity.canRead) return;
+    setWatchedUpdates(prev => prev[run.id] === activity.update ? prev : { ...prev, [run.id]: activity.update });
+  }, []);
+  const [onboarding, setOnboarding] = useState<AppContextValue['onboarding']>('closed');
   const [backendConnected, setBackendConnected] = useState(false);
   const [syncStatus, setSyncStatus] = useState<AppContextValue['syncStatus']>('connecting');
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [providerMismatch, setProviderMismatch] = useState<string | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatusDto | null>(null);
+  const hasSnapshot = appMode === 'simulate' || lastSyncedAt !== null;
+  const isStale = lastSyncedAt !== null && syncStatus !== 'live';
   const isHostedBackend =
     appMode === 'remote' && (providerStatus ? providerStatus.runnerExecutionMode === 'HostedSimulation' : hosted);
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
@@ -375,6 +390,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setAppMode = (nextMode: AppMode) => {
     if (nextMode === appMode) return;
+    setWatchedUpdates({});
+    setOnboarding('closed');
     resetNavigation(navigation.activeScreen);
     setLastSyncedAt(null);
     setSyncStatus('connecting');
@@ -403,10 +420,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setRemoteApiUrl = useCallback((url: string) => {
     const trimmed = url.trim();
     if (trimmed !== remoteApiUrl) {
+      setWatchedUpdates({});
+      setOnboarding('closed');
       setState(EMPTY_STATE);
       setLastSyncedAt(null);
       setBackendConnected(false);
       setProviderStatus(null);
+      setConnectionError(null);
+      setProviderMismatch(null);
     }
     try {
       if (trimmed) {
@@ -430,22 +451,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const applySnapshot = useCallback((snapshot: PersistedState) => {
     setState(snapshot);
     setLastSyncedAt(new Date());
+    setConnectionError(null);
   }, []);
 
   const refreshFromBackend = useCallback(async () => {
     const connection = connectionRef.current;
-    if (!connection?.active || connection.client !== activeClient) return;
+    // A reconnect must validate the provider before a background refresh can replace the snapshot.
+    if (!connection?.active || !connection.stream || connection.client !== activeClient) return;
     const version = ++connection.version;
     try {
       const snapshot = await activeClient.getState();
       if (!connection.active || version !== connection.version) return;
       applySnapshot(snapshot);
-      const stream = connection.stream;
-      if (stream && stream.readyState === stream.OPEN) setSyncStatus('live');
+      if (connection.stream.readyState === connection.stream.OPEN) setSyncStatus('live');
       return snapshot;
     } catch (error) {
       if (connection.active && version === connection.version) {
         console.error('Workspace refresh failed', error);
+        setConnectionError('The latest workspace update could not be loaded.');
         setSyncStatus('stale');
       }
     }
@@ -483,17 +506,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setProviderStatus(providers);
         if ((appMode === 'remote') !== isAzureBackend) {
           setProviderMismatch(isAzureBackend
-            ? `Connected backend is running in Azure/Remote mode (${providers.database}). Restart backend in Local mode or switch the UI to Remote.`
-            : `Connected backend is running in Local mode (${providers.database}). Point Remote mode to your Azure backend URL or start the backend with Resources__Mode=Azure.`);
+            ? 'Local mode reached an Azure workspace. Switch to Remote in Settings or start the local API in Local mode.'
+            : 'Remote mode reached a local workspace. Check that the API address points to the Azure workspace.');
+          setWatchedUpdates({});
           setState(EMPTY_STATE);
           setLastSyncedAt(null);
+          setOnboarding('closed');
           setBackendConnected(false);
           return;
         }
 
         setProviderMismatch(null);
         setBackendConnected(true);
-        if (connection.version === 0) applySnapshot(snapshot);
+        applySnapshot(snapshot);
         const stream = activeClient.openEventStream();
         connection.stream = stream;
         stream.addEventListener('open', () => { if (connection.active) void refreshFromBackend(); });
@@ -517,7 +542,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error('Workspace connection failed', error);
         setBackendConnected(false);
         setProviderMismatch(null);
-        setConnectionError('Could not sync the workspace. Check the API connection and sign-in, then retry.');
+        setConnectionError('Unable to connect to your workspace');
         setSyncStatus('stale');
       }
     };
@@ -581,8 +606,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     showRun(typeof run === 'string' ? run : run.id);
   };
 
-  const openOnboardWizard = () => setIsOnboardWizardOpen(true);
-  const closeOnboardWizard = () => setIsOnboardWizardOpen(false);
+  const openOnboardWizard = () => setOnboarding('open');
+  const closeOnboardWizard = () => setOnboarding('closed');
+  const setupOnboardingRunner = () => {
+    setOnboarding('setup');
+    navigation.navigate('environments');
+  };
   const toggleTheme = () => setTheme((t) => (t === 'light' ? 'dark' : 'light'));
 
   const getArtifactDownloadUrl = useCallback(
@@ -832,9 +861,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ok: true,
       checkedAt,
       runtimeName: runtime.name,
-      summary: `Dry-run passed for "${agentName || 'Draft Agent'}" on ${runtime.name}.`,
+      summary: `Simulated check passed for "${agentName || 'Draft Agent'}" on ${runtime.name}.`,
       details: [
-        `Engine verified: ${runtime.engine}`,
+        'Browser demo only. No device, Copilot installation or credentials were checked.',
         `Explicit tool allowlist (${allowedTools.length}): ${allowedTools.join(', ') || 'none'}`,
       ],
     };
@@ -1237,7 +1266,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         checkedAt,
         summary: `Unrecognized CLI launcher "${launcher}".`,
         details: [
-          'MVP Local PC runners require Copilot CLI wrapped by Agency (e.g., "agency copilot").',
+          'Local PC runners require Copilot CLI wrapped by Agency (e.g., "agency copilot").',
         ],
       };
     }
@@ -1332,7 +1361,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       type: 'local_pc',
       engine: 'Copilot CLI wrapped by Agency',
       isMvpSupported: true,
-      availabilityLabel: 'MVP Supported',
+      availabilityLabel: 'Browser simulation',
       connectivity: 'online',
       endpoint:
         input.connectionMode === 'direct'
@@ -1354,7 +1383,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hostMetadata: input.hostMetadata,
       filesystemScope: input.filesystemScope.trim(),
       capabilities: [
-        'Real task execution',
+        'Simulated tasks',
         input.executionProtocol === 'acp' ? 'ACP JSON-RPC streaming' : 'JSONL event streaming',
         'Artifact export',
         'Cancellation',
@@ -1365,6 +1394,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     setState((prev) => ({ ...prev, runtimes: [runner, ...prev.runtimes] }));
     return runner;
+  };
+
+  const markStandupRead = async (runId: string, item: StandupReadItem) => {
+    if (typeof item !== 'string') {
+      const run = state.runs.find(r => r.id === runId);
+      const activity = run && standupActivity(run, watchedUpdates[runId]);
+      if (!activity?.canRead || activity.update !== item.activity) {
+        throw new Error('Watch the latest task update or respond to the pending approval first.');
+      }
+    }
+    if (appMode !== 'simulate') {
+      await activeClient.markStandupRead(runId, item);
+      if (!connectionRef.current?.active || connectionRef.current.client !== activeClient) return;
+    }
+    const patch = item === 'result' ? { standupResultRead: true }
+      : item === 'follow-up' ? { standupFollowUpRead: true } : { standupActivityRead: item.activity };
+    setState(prev => ({
+      ...prev,
+      runs: prev.runs.map(run => {
+        if (run.id !== runId) return run;
+        if (typeof item !== 'string' && standupActivity(run)?.update !== item.activity) return run;
+        return { ...run, ...patch };
+      }),
+    }));
+    if (appMode !== 'simulate') await refreshFromBackend();
   };
 
   const rateRun = async (runId: string, rating: number): Promise<void> => {
@@ -1414,8 +1468,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const connection = connectionRef.current;
       if (!connection?.active || connection.client !== activeClient) return;
       connection.version++;
+      setWatchedUpdates({});
       applySnapshot(fresh);
-      setIsOnboardWizardOpen(false);
+      closeOnboardWizard();
       resetNavigation('team');
       return;
     }
@@ -1425,8 +1480,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     timersRef.current.forEach((ids) => ids.forEach((id) => window.clearTimeout(id)));
     timersRef.current.clear();
     cancelledRunsRef.current.clear();
+    setWatchedUpdates({});
     setState(fresh);
-    setIsOnboardWizardOpen(false);
+    closeOnboardWizard();
     resetNavigation('team');
   };
 
@@ -1436,7 +1492,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...state,
         ...teamStatus,
         ...navigation,
-        isOnboardWizardOpen,
+        onboarding,
+        setupOnboardingRunner,
         appMode,
         setAppMode,
         remoteApiUrl,
@@ -1444,6 +1501,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         backendConnected,
         syncStatus,
         lastSyncedAt,
+        hasSnapshot,
+        isStale,
         connectionError,
         providerMismatch,
         providerStatus,
@@ -1477,6 +1536,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         registerLocalRunner,
         checkRuntimeHealth,
         deleteRuntime,
+        watchedUpdates,
+        watchRun,
+        markStandupRead,
         rateRun,
         addCoachingNote,
         resetDemoData,

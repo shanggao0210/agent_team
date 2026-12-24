@@ -1,11 +1,14 @@
 import React from 'react';
 import {
+  Bell,
   Bot,
   Cloud,
   Cpu,
   HardDrive,
   ListChecks,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
   Sparkles,
   Sun,
@@ -13,20 +16,31 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/AppStore';
 import { hosted, signOut } from '../api/hostedAccess';
-import type { AppMode, NavScreen } from '../types/domain';
-import { isActiveRunState } from '../utils/performance';
+import type { NavScreen } from '../types/domain';
+import { isActiveRunState, needsApproval } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
-import { AgentStatusBadges, ConnectivityBadge } from './StatusBadge';
+import { AgentStatusBadges } from './StatusBadge';
+
+const modeOptions = [
+  { id: 'simulate', label: 'Simulate', Icon: Sparkles },
+  { id: 'local', label: 'Local', Icon: HardDrive },
+  { id: 'remote', label: 'Remote', Icon: Cloud },
+] as const;
 
 function WorkspaceSettings() {
-  const { appMode, syncStatus, resetDemoData } = useAppStore();
+  const { appMode, setAppMode, syncStatus, resetDemoData, theme, toggleTheme, remoteApiUrl,
+    setRemoteApiUrl, providerStatus, lastSyncedAt, runtimes, providerMismatch, connectionError, hasSnapshot, isStale } = useAppStore();
   const dialog = React.useRef<HTMLDialogElement>(null);
+  const [url, setUrl] = React.useState(remoteApiUrl);
   const [confirmed, setConfirmed] = React.useState(false);
   const [pending, setPending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const demo = appMode === 'simulate';
   const workspace = demo ? 'Simulate (this browser)' : appMode === 'remote' ? 'Remote (Azure)' : 'Local';
-  const canReset = demo || syncStatus === 'live';
+  const connectionSummary = providerMismatch ?? connectionError ?? (providerStatus
+    ? `${providerStatus.database} · ${providerStatus.runnerExecutionMode}` : 'Checking connection…');
+  const canReset = demo || (!providerMismatch && syncStatus === 'live' && (appMode !== 'remote' || url.trim() === remoteApiUrl));
+  const runners = runtimes.filter(r => r.isMvpSupported);
 
   const reset = async () => {
     if (!confirmed || !canReset || pending) return;
@@ -47,17 +61,18 @@ function WorkspaceSettings() {
     <>
       <button
         type="button"
-        className="btn btn-sm"
+        className="nav-item settings-trigger"
         title="Settings"
         aria-label="Settings"
         aria-haspopup="dialog"
         onClick={() => {
           setConfirmed(false);
+          setUrl(remoteApiUrl);
           setError(null);
           dialog.current?.showModal();
         }}
       >
-        <Settings size={14} aria-hidden="true" />
+        <Settings size={17} aria-hidden="true" /><span>Settings</span>
       </button>
       <dialog
         ref={dialog}
@@ -70,7 +85,55 @@ function WorkspaceSettings() {
           if (!pending) event.currentTarget.close();
         }}
       >
-        <h2 id="workspace-settings-title">Settings</h2>
+        <div className="row-between">
+          <h2 id="workspace-settings-title" className="card-title">Settings</h2>
+          <button className="btn btn-sm" disabled={pending} onClick={() => dialog.current?.close()}>Done</button>
+        </div>
+        <h3>Environment</h3>
+        <div className="mode-switcher" role="group" aria-label="Data storage mode">
+          {modeOptions.filter(opt => !hosted || opt.id !== 'local').map(({ id, label, Icon }) => (
+            <button key={id} type="button" disabled={pending}
+              className={`mode-btn ${appMode === id ? 'active' : ''}`} aria-pressed={appMode === id}
+              onClick={() => {
+                if (appMode === id) return;
+                setConfirmed(false);
+                setError(null);
+                setUrl(remoteApiUrl);
+                setAppMode(id);
+              }}>
+              <Icon size={14} aria-hidden="true" /> {label}
+            </button>
+          ))}
+        </div>
+        <p className="muted">{demo ? 'Browser demo. No real runner or repository access.' : `${workspace} · ${connectionSummary}`}
+          {!demo && lastSyncedAt && ` · Last synced ${lastSyncedAt.toLocaleTimeString()}`}
+        </p>
+        {appMode === 'remote' && !hosted && (
+          <form className="field" onSubmit={event => {
+            event.preventDefault();
+            setConfirmed(false);
+            setRemoteApiUrl(url);
+          }}>
+            <label htmlFor="remote-api">Remote Azure API base URL</label>
+            <input id="remote-api" className="input" disabled={pending} value={url} placeholder="https://…/api"
+              onChange={event => { setUrl(event.target.value); setConfirmed(false); }} />
+            <button className="btn btn-sm" disabled={pending}>Connect URL</button>
+          </form>
+        )}
+        <details>
+          <summary>Connection details{hasSnapshot &&
+            ` · ${runners.filter(r => r.connectivity === 'online').length}/${runners.length} runners online${isStale ? ' at last sync' : ''}`}</summary>
+          {providerStatus && <p className="muted">Storage: {providerStatus.storage} · Secrets: {providerStatus.secrets} · Events: {providerStatus.eventBus}</p>}
+          {runners.map(r => <p className="muted" key={r.id}>{r.name} · {r.connectivity}</p>)}
+        </details>
+        <div className="row-between">
+          <strong>Appearance</strong>
+          <button type="button" className="btn btn-sm" onClick={toggleTheme}>
+            {theme === 'light' ? <><Moon size={14} aria-hidden="true" /> Use dark theme</>
+              : <><Sun size={14} aria-hidden="true" /> Use light theme</>}
+          </button>
+        </div>
+        {hosted && <button className="btn" type="button" disabled={pending} onClick={() => void signOut()}>Sign out</button>}
         <div className="danger-zone">
           <h3>Danger Zone</h3>
           <p>
@@ -109,50 +172,26 @@ export const Sidebar: React.FC = () => {
     agents,
     agentStatuses,
     runs,
-    runtimes,
     appMode,
-    setAppMode,
     backendConnected,
     syncStatus,
-    lastSyncedAt,
-    providerStatus,
-    isHostedBackend,
+    hasSnapshot,
+    isStale,
+    connectionError,
     providerMismatch,
-    theme,
-    toggleTheme,
   } = useAppStore();
-  const status = appMode === 'simulate' ? 'Demo'
-    : providerMismatch ? 'Check'
+  const [collapsed, setCollapsed] = React.useState(false);
+  const status = appMode === 'simulate' ? 'Browser cache'
+    : providerMismatch ? 'Mismatch'
+    : connectionError ? (hasSnapshot ? 'Stale' : 'Offline')
     : syncStatus === 'connecting' ? 'Connecting'
     : syncStatus === 'reconnecting' ? 'Reconnecting'
-    : syncStatus === 'stale' ? (lastSyncedAt ? 'Stale' : 'Offline')
-    : 'Live';
-
-  const modeOptions: Array<{ id: AppMode; label: string; icon: React.ReactNode; title: string }> = [
-    {
-      id: 'simulate',
-      label: 'Simulate',
-      icon: <Sparkles size={12} aria-hidden="true" />,
-      title: 'Demo agents and data stored in browser cache (localStorage)',
-    },
-    {
-      id: 'local',
-      label: 'Local',
-      icon: <HardDrive size={12} aria-hidden="true" />,
-      title: 'Real local SQLite & filesystem resources via local backend',
-    },
-    {
-      id: 'remote',
-      label: 'Remote',
-      icon: <Cloud size={12} aria-hidden="true" />,
-      title: 'Azure resources (PostgreSQL, Blob Storage, Key Vault, Service Bus)',
-    },
-  ];
+    : backendConnected ? 'Connected' : 'Offline';
+  const environment = `${appMode === 'simulate' ? 'Demo' : appMode === 'remote' ? 'Azure' : 'Local'} · ${status}`;
 
   const activeAgents = agents.filter((a) => a.lifecycle === 'active');
   const runningCount = runs.filter((r) => isActiveRunState(r.state)).length;
-  const runners = runtimes.filter(r => r.isMvpSupported);
-  const primaryLocal = runners[0];
+  const approvals = runs.filter(needsApproval);
 
   const navItems: Array<{
     id: NavScreen;
@@ -164,19 +203,19 @@ export const Sidebar: React.FC = () => {
       id: 'team',
       label: 'My Agent Team',
       icon: <Users size={17} aria-hidden="true" />,
-      count: activeAgents.length,
+      count: hasSnapshot ? activeAgents.length : undefined,
     },
     {
       id: 'roster',
       label: 'Agent Roster',
       icon: <Bot size={17} aria-hidden="true" />,
-      count: agents.length,
+      count: hasSnapshot ? agents.length : undefined,
     },
     {
       id: 'work',
       label: 'Work Center',
       icon: <ListChecks size={17} aria-hidden="true" />,
-      count: runningCount > 0 ? runningCount : runs.length,
+      count: hasSnapshot ? runningCount : undefined,
     },
     {
       id: 'environments',
@@ -186,15 +225,19 @@ export const Sidebar: React.FC = () => {
   ];
 
   return (
-    <aside className="sidebar" aria-label="Primary navigation">
+    <aside className={`sidebar${collapsed ? ' collapsed' : ''}`} aria-label="Primary navigation">
       <div className="sidebar-brand">
         <div className="brand-mark" aria-hidden="true">
           AT
         </div>
-        <div>
+        <div className="brand-copy">
           <div className="brand-title">Agent Team</div>
           <div className="brand-sub">Your Personal AI Squad</div>
         </div>
+        <button className="collapse-sidebar" type="button" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setCollapsed(!collapsed)}>
+          {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+        </button>
       </div>
 
       <div>
@@ -208,6 +251,8 @@ export const Sidebar: React.FC = () => {
                 type="button"
                 className={`nav-item ${isActive ? 'active' : ''}`}
                 aria-current={isActive ? 'page' : undefined}
+                title={item.label}
+                aria-label={item.count == null ? item.label : `${item.label} ${item.count}`}
                 onClick={() => navigate(item.id)}
               >
                 <span className="nav-item-left">
@@ -220,18 +265,23 @@ export const Sidebar: React.FC = () => {
               </button>
             );
           })}
+          {approvals.length > 0 && (
+            <button type="button" className="nav-item nav-approvals" title="Pending approvals"
+              aria-label={`Pending approvals ${approvals.length}`} onClick={() => openRunInWorkCenter(approvals[0])}>
+              <span className="nav-item-left"><Bell size={17} /><span>Pending approvals</span></span>
+              <span className="nav-count">{approvals.length}</span>
+            </button>
+          )}
         </nav>
       </div>
 
-      <div className="sidebar-squad" aria-label="Active teammates">
+      {hasSnapshot && <div className="sidebar-squad" aria-label="Active teammates">
         <div className="sidebar-section-label">
-          Your Squad {appMode === 'simulate' || lastSyncedAt ? `(${activeAgents.length})` : ''}
+          Your Squad ({activeAgents.length}){isStale && ' · Last sync'}
         </div>
-        {appMode !== 'simulate' && !lastSyncedAt ? (
-          <div className="sidebar-section-label">Workspace data unavailable</div>
-        ) : activeAgents.length === 0 ? (
+        {activeAgents.length === 0 ? (
           <div style={{ padding: '4px 12px', fontSize: 12, color: 'var(--text-sidebar-muted)' }}>
-            No active teammates yet.
+            {isStale ? 'No active teammates at last sync.' : 'No active teammates yet.'}
           </div>
         ) : (
           activeAgents.slice(0, 5).map((member) => {
@@ -269,114 +319,17 @@ export const Sidebar: React.FC = () => {
             );
           })
         )}
-      </div>
+        {agents.length > 5 && (
+          <button className="nav-item" type="button" onClick={() => navigate('roster')}>View all agents ({agents.length})</button>
+        )}
+      </div>}
 
       <div className="sidebar-footer">
-        <div className="mode-switcher" role="group" aria-label="Data storage mode">
-          {modeOptions.filter((opt) => !hosted || opt.id !== 'local').map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              className={`mode-btn ${appMode === opt.id ? 'active' : ''}`}
-              aria-pressed={appMode === opt.id}
-              title={opt.title}
-              onClick={() => setAppMode(opt.id)}
-            >
-              {opt.icon}
-              <span>{opt.label}</span>
-            </button>
-          ))}
+        <div className="environment-status" role="status" title={environment} aria-label={environment}>
+          {appMode === 'simulate' ? <Sparkles size={15} /> : appMode === 'remote' ? <Cloud size={15} /> : <HardDrive size={15} />}
+          <span>{environment}</span>
         </div>
-
-        {hosted && <button className="btn btn-sm" type="button" onClick={() => void signOut()}>Sign out</button>}
-        <div
-          className="runner-pill"
-          aria-label="Data mode and provider status"
-          title={
-            appMode === 'simulate'
-              ? 'Simulate mode: demo data persisted in browser localStorage'
-              : providerStatus
-              ? `DB: ${providerStatus.database}\nStorage: ${providerStatus.storage}\nSecrets: ${providerStatus.secrets}\nEventBus: ${providerStatus.eventBus}\nRunner: ${providerStatus.runnerExecutionMode}`
-              : status
-          }
-        >
-          <div>
-            <div style={{ fontWeight: 700 }}>
-              {appMode === 'simulate'
-                ? 'Simulate Mode'
-                : appMode === 'local'
-                ? 'Local Resources'
-                : 'Remote (Azure)'}
-            </div>
-            <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
-              {appMode === 'simulate'
-                ? 'Demo data · Browser cache'
-                : backendConnected
-                ? `${providerStatus?.database.includes('Azure') ? 'Azure PG' : 'SQLite'} · ${
-                    isHostedBackend ? 'Hosted API' : providerStatus?.runnerExecutionMode ?? 'Simulated'
-                  }`
-                : providerMismatch ? 'Provider mismatch' : syncStatus === 'connecting' ? 'Checking backend' : 'Backend offline'}
-              {lastSyncedAt && appMode !== 'simulate' && (
-                <div title={lastSyncedAt.toLocaleString()}>Last synced {lastSyncedAt.toLocaleTimeString()}</div>
-              )}
-            </div>
-          </div>
-          <span
-            className={`badge ${
-              status === 'Demo'
-                ? 'badge-info'
-                : status === 'Offline'
-                ? 'badge-danger'
-                : status === 'Live'
-                ? 'badge-success'
-                : 'badge-warning'
-            }`}
-          >
-            {status}
-          </span>
-        </div>
-
-        {runners.length > 1 ? (
-          <div className="runner-pill" aria-label="Runtime status">
-            <strong>Runtimes</strong>
-            <span>{runners.filter(r => r.connectivity === 'online').length}/{runners.length} online</span>
-          </div>
-        ) : primaryLocal && (
-          <div className="runner-pill" aria-label="Runtime status">
-            <div>
-              <div style={{ fontWeight: 700 }}>{primaryLocal.name}</div>
-              <div style={{ color: 'var(--text-sidebar-muted)', fontSize: 11 }}>
-                {primaryLocal.type === 'hosted_simulator' ? primaryLocal.availabilityLabel : primaryLocal.engine}
-              </div>
-            </div>
-            <ConnectivityBadge connectivity={primaryLocal.connectivity} />
-          </div>
-        )}
-
-        <div className="row">
-          <button
-            type="button"
-            className="btn btn-sm"
-            style={{
-              flex: 1,
-              background: 'rgba(148,163,184,0.12)',
-              color: '#e2e8f0',
-              borderColor: 'rgba(148,163,184,0.2)',
-            }}
-            onClick={toggleTheme}
-          >
-            {theme === 'light' ? (
-              <>
-                <Moon size={14} aria-hidden="true" /> Dark
-              </>
-            ) : (
-              <>
-                <Sun size={14} aria-hidden="true" /> Light
-              </>
-            )}
-          </button>
-          <WorkspaceSettings key={appMode} />
-        </div>
+        <WorkspaceSettings />
       </div>
     </aside>
   );

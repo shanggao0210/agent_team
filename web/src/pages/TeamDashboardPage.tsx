@@ -11,7 +11,6 @@ import {
   FileText,
   MessageSquareText,
   Network,
-  RefreshCw,
   Send,
   Star,
   UserPlus,
@@ -23,44 +22,18 @@ import { AssignTaskModal } from '../components/AssignTaskModal';
 import { AgentStatusBadges, ConnectivityBadge } from '../components/StatusBadge';
 import { indicators } from '../components/agentIndicators';
 import { useAppStore } from '../store/AppStore';
+import { EmptyTeam } from '../components/EmptyTeam';
+import { StandupItem, type StandupEntry } from '../components/StandupItem';
 import type { AgentDefinition } from '../types/domain';
-import { computeAgentPerformance, formatDuration, isActiveRunState, needsApproval } from '../utils/performance';
-
-function formatRelative(iso?: string): string {
-  if (!iso) return 'Just joined';
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  return new Date(iso).toLocaleDateString();
-}
-
-interface StandupAccomplishment {
-  id: string;
-  runId: string;
-  title: string;
-  detail: string;
-  timestamp: string;
-  artifactNames: string[];
-  isActive?: boolean;
-}
-
-interface StandupIssue {
-  id: string;
-  severity: 'danger' | 'warning';
-  title: string;
-  detail: string;
-  timestamp?: string;
-  runId?: string;
-  canRetry?: boolean;
-}
+import { computeAgentPerformance, formatDuration, formatRelative, isActiveRunState, needsApproval, standupActivity } from '../utils/performance';
 
 export const TeamDashboardPage: React.FC = () => {
   const {
     agents,
+    isStale,
+    connectionError,
     agentStatuses,
+    watchedUpdates,
     availableAgents,
     runtimes,
     isHostedBackend,
@@ -69,19 +42,13 @@ export const TeamDashboardPage: React.FC = () => {
     runs,
     schedules,
     navigate,
-    openRunInWorkCenter,
     openOnboardWizard,
-    retryRun,
   } = useAppStore();
 
   const [assignTarget, setAssignTarget] = useState<AgentDefinition | null>(null);
   const [reviewAgentId, setReviewAgentId] = useState<string | null>(null);
   const [showArchivedInOrg, setShowArchivedInOrg] = useState(false);
   const [standupFilter, setStandupFilter] = useState<'all' | 'attention'>('all');
-  const [feedback, setFeedback] = useState<{
-    type: 'info' | 'danger' | 'success';
-    text: string;
-  } | null>(null);
 
   const runners = runtimes.filter(r => r.isMvpSupported);
   const allOffline = runners.length > 0 && runners.every(r => r.connectivity !== 'online');
@@ -101,7 +68,6 @@ export const TeamDashboardPage: React.FC = () => {
     return map;
   }, [agents, runs]);
 
-  // Build per-agent standup data: accomplishments & issues needing attention
   const standupByAgent = useMemo(() => {
     return agents
       .filter((a) => a.lifecycle !== 'archived')
@@ -113,27 +79,38 @@ export const TeamDashboardPage: React.FC = () => {
           .filter((r) => r.agentId === agent.id)
           .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
 
-        const accomplishments: StandupAccomplishment[] = [];
-        const issues: StandupIssue[] = [];
+        const updates: StandupEntry[] = [];
+        const issues: StandupEntry[] = [];
+        let hasReadIssues = false;
+        let hasReadUpdates = false;
 
         agentRuns.forEach((run) => {
           const task = tasks.find((t) => t.id === run.taskId);
           const taskTitle = task?.objective ?? run.taskId;
 
           if (run.state === 'completed') {
-            accomplishments.push({
-              id: `acc-${run.id}`,
-              runId: run.id,
-              title: taskTitle,
-              detail: run.output || 'Task completed successfully.',
-              timestamp: run.endedAt ?? run.startedAt,
-              artifactNames: run.artifacts.map((art) => art.name),
-            });
+            if (run.standupResultRead) {
+              hasReadUpdates = true;
+            } else {
+              updates.push({
+                id: `acc-${run.id}`,
+                tone: 'ok',
+                readItem: 'result',
+                runId: run.id,
+                title: taskTitle,
+                detail: run.output || 'Task completed successfully.',
+                timestamp: run.endedAt ?? run.startedAt,
+                artifactNames: run.artifacts.map((art) => art.name),
+              });
+            }
 
-            if (run.attentionNote) {
+            if (run.standupFollowUpRead) {
+              hasReadIssues = true;
+            } else if (run.attentionNote?.trim()) {
               issues.push({
                 id: `att-${run.id}`,
-                severity: 'warning',
+                tone: 'warn',
+                readItem: 'follow-up',
                 title: `Follow-up from "${taskTitle}"`,
                 detail: run.attentionNote,
                 timestamp: run.endedAt ?? run.startedAt,
@@ -143,26 +120,36 @@ export const TeamDashboardPage: React.FC = () => {
           } else if (needsApproval(run)) {
             issues.unshift({
               id: `approval-${run.id}`,
-              severity: 'warning',
+              tone: 'warn',
               title: `Waiting for approval: ${taskTitle}`,
               detail: 'Review the requested action in Work Center.',
               runId: run.id,
             });
           } else if (isActiveRunState(run.state)) {
+            const activity = standupActivity(run, watchedUpdates[run.id]);
+            if (!activity || activity.read) {
+              hasReadUpdates = true;
+              return;
+            }
             const latestEv = run.events[run.events.length - 1];
-            accomplishments.unshift({
-              id: `live-${run.id}`,
+            const label = activity.decision == null ? indicators[run.state].label
+              : activity.decision ? 'Approved' : 'Rejected';
+            updates.unshift({
+              id: `live-${run.id}-${activity.update}`,
+              tone: 'live',
               runId: run.id,
-              title: `${indicators[run.state].label}: ${taskTitle}`,
+              readItem: activity.canRead ? { activity: activity.update } : undefined,
+              title: `${label}: ${taskTitle}`,
               detail: latestEv?.summary ?? 'Task in progress.',
               timestamp: latestEv?.timestamp ?? run.startedAt,
-              artifactNames: [],
-              isActive: true,
             });
+          } else if (run.standupResultRead) {
+            hasReadIssues = true;
           } else if (run.state === 'failed' || run.state === 'interrupted') {
             issues.push({
               id: `fail-${run.id}`,
-              severity: 'danger',
+              tone: 'danger',
+              readItem: 'result',
               title: `${run.state === 'interrupted' ? 'Interrupted' : 'Failed'}: ${taskTitle}`,
               detail: run.errorMessage || 'Run terminated with an error and requires investigation.',
               timestamp: run.endedAt ?? run.startedAt,
@@ -172,7 +159,8 @@ export const TeamDashboardPage: React.FC = () => {
           } else if (run.state === 'cancelled') {
             issues.push({
               id: `cancel-${run.id}`,
-              severity: 'warning',
+              tone: 'warn',
+              readItem: 'result',
               title: `Cancelled: ${taskTitle}`,
               detail: 'Run was stopped before completion — decide whether to re-run or drop.',
               timestamp: run.endedAt ?? run.startedAt,
@@ -185,7 +173,7 @@ export const TeamDashboardPage: React.FC = () => {
         if (status.activity === 'blocked') {
           issues.unshift({
             id: `blocked-${agent.id}`,
-            severity: 'danger',
+            tone: 'danger',
             title: 'Work is blocked',
             detail: 'Check the agent and runner before assigning more work.',
           });
@@ -194,7 +182,7 @@ export const TeamDashboardPage: React.FC = () => {
         if (status.connectivity !== 'online' || status.activity === 'unready') {
           issues.unshift({
             id: `offline-${agent.id}`,
-            severity: 'warning',
+            tone: 'warn',
             title: indicators[status.activity === 'unready' ? 'unready' : status.connectivity].label,
             detail: runtime?.device?.status === 'active' && status.connectivity !== 'online'
               ? 'Tasks can queue for up to 24 hours while this runner is offline.'
@@ -202,21 +190,20 @@ export const TeamDashboardPage: React.FC = () => {
           });
         }
 
-        if (perf.standing === 'needs_coaching') {
+        if (perf.standing === 'low_score') {
           issues.push({
-            id: `coach-${agent.id}`,
-            severity: 'warning',
-            title: 'Performance standing: Needs Coaching',
-            detail:
-              perf.watchouts[0] ??
-              'Review recent failures or refine working instructions in Agent Roster.',
+            id: `score-${agent.id}`,
+            tone: 'warn',
+            title: perf.standingLabel,
+            detail: `${perf.deliveryRate}% success across ${perf.completedRuns + perf.failedRuns} finished runs` +
+              (perf.avgRating === null ? '.' : ` · Average rating: ${perf.avgRating}/5.`),
           });
         }
 
         if (agent.lifecycle === 'draft' || agent.lifecycle === 'paused') {
           issues.push({
             id: `life-${agent.id}`,
-            severity: 'warning',
+            tone: 'warn',
             title: `Agent is currently ${agent.lifecycle}`,
             detail:
               agent.lifecycle === 'draft'
@@ -228,12 +215,13 @@ export const TeamDashboardPage: React.FC = () => {
         return {
           agent,
           status,
-          perf,
-          accomplishments,
+          updates,
           issues,
+          hasReadUpdates,
+          hasReadIssues,
         };
       });
-  }, [agents, agentStatuses, runs, tasks, runtimes, perfByAgent]);
+  }, [agents, agentStatuses, runs, tasks, runtimes, perfByAgent, watchedUpdates]);
 
   // Part 2: Team-wide high-level performance metrics
   const teamMetrics = useMemo(() => {
@@ -293,15 +281,9 @@ export const TeamDashboardPage: React.FC = () => {
 
   const reviewAgent = agents.find((a) => a.id === reviewAgentId) ?? null;
 
-  const handleRetryFromStandup = async (runId: string) => {
-    const res = await retryRun(runId);
-    if (!res.ok) {
-      setFeedback({ type: 'danger', text: res.error });
-    } else {
-      setFeedback({ type: 'success', text: 'Task queued again.' });
-      openRunInWorkCenter(res.run);
-    }
-  };
+  if (agents.length === 0) {
+    return <div className="page-content"><EmptyTeam /></div>;
+  }
 
   const deliveryBarClass =
     (teamMetrics.deliveryRate ?? 0) >= 90
@@ -312,7 +294,7 @@ export const TeamDashboardPage: React.FC = () => {
 
   return (
     <div className="page-content">
-      {allOffline && (
+      {allOffline && !isStale && (
         <div className="banner banner-danger" role="alert">
           <div className="row">
             <WifiOff size={18} aria-hidden="true" />
@@ -331,28 +313,6 @@ export const TeamDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {feedback && (
-        <div
-          className={`banner ${
-            feedback.type === 'danger'
-              ? 'banner-danger'
-              : feedback.type === 'success'
-              ? 'banner-success'
-              : 'banner-info'
-          }`}
-          role="status"
-        >
-          <span>{feedback.text}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setFeedback(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       {/* PART 1: Agent Team Structure Chart */}
       <section className="card" aria-label="Agent team structure chart">
         <div className="card-header">
@@ -363,7 +323,7 @@ export const TeamDashboardPage: React.FC = () => {
             <div>
               <h2 className="card-title">Agent Team Structure</h2>
               <p className="card-subtitle">
-                Reporting hierarchy, live availability, and specialist coverage across your AI squad.
+                {isStale ? 'Team and runner status at last sync.' : 'Reporting hierarchy, live availability, and specialist coverage across your AI squad.'}
               </p>
             </div>
           </div>
@@ -380,9 +340,9 @@ export const TeamDashboardPage: React.FC = () => {
             <button type="button" className="btn btn-sm" onClick={() => navigate('roster')}>
               Manage Roster
             </button>
-            <button type="button" className="btn btn-primary btn-sm" onClick={openOnboardWizard}>
+            {!connectionError && <button type="button" className="btn btn-primary btn-sm" onClick={openOnboardWizard}>
               <UserPlus size={14} aria-hidden="true" /> Onboard Agent
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -409,10 +369,10 @@ export const TeamDashboardPage: React.FC = () => {
 
           {visibleTeamAgents.length === 0 ? (
             <div className="empty-state" style={{ marginTop: 18 }}>
-              <h3>Your team has no active agents yet</h3>
-              <p>Onboard your first specialist agent to build out your team structure.</p>
-              <button type="button" className="btn btn-primary" onClick={openOnboardWizard}>
-                <UserPlus size={14} aria-hidden="true" /> Onboard Agent
+              <h3>{isStale ? 'All agents were archived at last sync' : 'All agents are archived'}</h3>
+              <p>Show archived agents here or restore one in Agent Roster.</p>
+              <button type="button" className="btn" onClick={() => setShowArchivedInOrg(true)}>
+                Show Archived
               </button>
             </div>
           ) : (
@@ -433,7 +393,7 @@ export const TeamDashboardPage: React.FC = () => {
                       ? 'badge-success'
                       : perf.standing === 'reliable'
                       ? 'badge-info'
-                      : perf.standing === 'needs_coaching'
+                      : perf.standing === 'low_score'
                       ? 'badge-warning'
                       : 'badge-neutral';
 
@@ -504,7 +464,7 @@ export const TeamDashboardPage: React.FC = () => {
                             className="btn btn-sm"
                             onClick={() => setReviewAgentId(agent.id)}
                           >
-                            <BarChart3 size={11} aria-hidden="true" /> Review
+                            <BarChart3 size={11} aria-hidden="true" /> View details
                           </button>
                         </div>
                       </article>
@@ -622,7 +582,7 @@ export const TeamDashboardPage: React.FC = () => {
                 size={15}
                 aria-hidden="true"
                 style={{
-                  color: teamMetrics.totalIssues > 0 ? 'var(--warning)' : 'var(--success)',
+                  color: teamMetrics.totalIssues > 0 ? 'var(--warning)' : 'var(--text-muted)',
                 }}
               />
             </div>
@@ -632,14 +592,16 @@ export const TeamDashboardPage: React.FC = () => {
                 ? `Across ${teamMetrics.agentsWithIssues} teammate${
                     teamMetrics.agentsWithIssues === 1 ? '' : 's'
                   } in standup below`
-                : 'All clear — no open blockers'}
+                : isStale ? 'No unreviewed issues at last sync'
+                : standupByAgent.some(entry => entry.hasReadIssues) ? 'No issues left to review'
+                : standupByAgent.length ? 'All clear — no open blockers' : 'No agents to review'}
             </div>
           </div>
         </div>
       </section>
 
       {/* PART 3: Per-Agent Team Standup */}
-      <section className="card" aria-label="Team standup organized per agent">
+      <section className="card team-standup" aria-label="Team standup organized per agent">
         <div className="card-header">
           <div className="row" style={{ gap: 10, flexWrap: 'nowrap', alignItems: 'flex-start' }}>
             <div className="section-icon-badge" aria-hidden="true">
@@ -648,7 +610,7 @@ export const TeamDashboardPage: React.FC = () => {
             <div>
               <h2 className="card-title">Team Standup</h2>
               <p className="card-subtitle">
-                Per-agent summary of recent accomplishments and issues requiring your attention.
+                Watch a task, request Stop, or approve or reject a request to unlock Mark as read. New progress appears here.
               </p>
             </div>
           </div>
@@ -678,14 +640,12 @@ export const TeamDashboardPage: React.FC = () => {
         {visibleStandups.length === 0 ? (
           <div className="empty-state">
             <h3>
-              {standupFilter === 'attention'
-                ? 'No teammates have issues needing attention'
-                : 'No standup updates yet'}
+              {!standupByAgent.length ? 'No standup updates'
+                : isStale ? 'No unreviewed issues at last sync' : 'No issues left to review'}
             </h3>
             <p>
-              {standupFilter === 'attention'
-                ? 'Everyone is running smoothly with zero blockers.'
-                : 'Onboard an agent or assign a task to see standup summaries here.'}
+              {!standupByAgent.length ? 'Archived agents are not included in standup.'
+                : isStale ? 'Reconnect to check the latest updates.' : 'Switch to All Agents to see recent task updates.'}
             </p>
             {standupFilter === 'attention' && (
               <button
@@ -699,7 +659,7 @@ export const TeamDashboardPage: React.FC = () => {
           </div>
         ) : (
           <div className="standup-list">
-            {visibleStandups.map(({ agent, status, accomplishments, issues }) => (
+            {visibleStandups.map(({ agent, status, updates, issues, hasReadUpdates, hasReadIssues }) => (
               <article
                 key={agent.id}
                 className="standup-agent-card"
@@ -731,10 +691,9 @@ export const TeamDashboardPage: React.FC = () => {
                   </div>
 
                   <div className="row">
-                    <span className="badge badge-success">
-                      <CheckCircle2 size={11} aria-hidden="true" />
-                      {accomplishments.length} accomplishment
-                      {accomplishments.length === 1 ? '' : 's'}
+                    <span className={`badge ${updates.length ? 'badge-info' : 'badge-neutral'}`}>
+                      <Activity size={11} aria-hidden="true" />
+                      {updates.length} task update{updates.length === 1 ? '' : 's'}
                     </span>
                     <span
                       className={`badge ${
@@ -744,121 +703,49 @@ export const TeamDashboardPage: React.FC = () => {
                       <AlertTriangle size={11} aria-hidden="true" />
                       {issues.length > 0
                         ? `${issues.length} issue${issues.length === 1 ? '' : 's'} to review`
-                        : 'No issues'}
+                        : isStale ? 'None to review at last sync' : hasReadIssues ? 'All reviewed' : 'No issues'}
                     </span>
                     <button
                       type="button"
                       className="btn btn-sm"
                       onClick={() => setReviewAgentId(agent.id)}
                     >
-                      1-on-1 Review
+                      View details
                     </button>
                   </div>
                 </div>
 
                 <div className="standup-columns">
-                  {/* Column 1: Recent Accomplishments */}
                   <div className="standup-col">
-                    <div className="standup-col-title standup-col-success">
-                      <CheckCircle2 size={14} aria-hidden="true" />
-                      Recent Accomplishments ({accomplishments.length})
+                    <div className="standup-col-title">
+                      <Activity size={14} aria-hidden="true" />
+                      Task Updates ({updates.length})
                     </div>
-                    {accomplishments.length === 0 ? (
+                    {updates.length === 0 ? (
                       <div className="standup-empty">
-                        No completed deliverables yet.
+                        {hasReadUpdates ? 'No unread task updates.' : 'No task updates yet.'}
                       </div>
                     ) : (
                       <ul className="standup-items">
-                        {accomplishments.map((item) => (
-                          <li
-                            key={item.id}
-                            className={`standup-item ${
-                              item.isActive ? 'standup-item-live' : 'standup-item-ok'
-                            }`}
-                          >
-                            <div className="standup-item-main">
-                              <div className="standup-item-title">{item.title}</div>
-                              <div className="standup-item-detail">{item.detail}</div>
-                              <div className="row" style={{ marginTop: 6, gap: 6 }}>
-                                <span className="muted">{formatRelative(item.timestamp)}</span>
-                                {item.artifactNames.map((name) => (
-                                  <span key={name} className="tool-chip">
-                                    <FileText
-                                      size={10}
-                                      aria-hidden="true"
-                                      style={{ verticalAlign: '-1px', marginRight: 3 }}
-                                    />
-                                    {name}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-sm"
-                              onClick={() => openRunInWorkCenter(item.runId)}
-                            >
-                              {item.isActive ? 'Watch' : 'Details'}{' '}
-                              <ArrowUpRight size={12} aria-hidden="true" />
-                            </button>
-                          </li>
-                        ))}
+                        {updates.map(item => <StandupItem key={item.id} item={item} />)}
                       </ul>
                     )}
                   </div>
 
-                  {/* Column 2: Issues Needing Attention */}
                   <div className="standup-col">
                     <div className="standup-col-title standup-col-attention">
                       <AlertTriangle size={14} aria-hidden="true" />
                       Issues Needing Your Attention ({issues.length})
                     </div>
                     {issues.length === 0 ? (
-                      <div className="standup-empty standup-empty-clear">
-                        All clear — {agent.name} has no blockers or escalations for you.
+                      <div className={`standup-empty${isStale ? '' : ' standup-empty-clear'}`}>
+                        {isStale ? 'No unreviewed issues at last sync.'
+                          : hasReadIssues ? 'No issues left to review.'
+                          : `All clear — ${agent.name} has no blockers or escalations for you.`}
                       </div>
                     ) : (
                       <ul className="standup-items">
-                        {issues.map((issue) => (
-                          <li
-                            key={issue.id}
-                            className={`standup-item ${
-                              issue.severity === 'danger'
-                                ? 'standup-item-danger'
-                                : 'standup-item-warn'
-                            }`}
-                          >
-                            <div className="standup-item-main">
-                              <div className="standup-item-title">{issue.title}</div>
-                              <div className="standup-item-detail">{issue.detail}</div>
-                              {issue.timestamp && (
-                                <div className="muted" style={{ marginTop: 5 }}>
-                                  {formatRelative(issue.timestamp)}
-                                </div>
-                              )}
-                            </div>
-                            <div className="row" style={{ flexShrink: 0 }}>
-                              {issue.canRetry && issue.runId && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  onClick={() => handleRetryFromStandup(issue.runId!)}
-                                >
-                                  <RefreshCw size={11} aria-hidden="true" /> Retry
-                                </button>
-                              )}
-                              {issue.runId && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  onClick={() => openRunInWorkCenter(issue.runId!)}
-                                >
-                                  Inspect <ArrowUpRight size={12} aria-hidden="true" />
-                                </button>
-                              )}
-                            </div>
-                          </li>
-                        ))}
+                        {issues.map(issue => <StandupItem key={issue.id} item={issue} />)}
                       </ul>
                     )}
                   </div>

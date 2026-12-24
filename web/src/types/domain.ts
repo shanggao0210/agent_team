@@ -214,6 +214,8 @@ export interface RunApproval {
   consumed: boolean;
 }
 
+export type StandupReadItem = 'result' | 'follow-up' | { activity: string };
+
 export interface RunRecord {
   id: string;
   dispatch?: { queueUntil: string; attemptId?: string; leaseUntil?: string; sequence: number; approval?: RunApproval };
@@ -228,6 +230,9 @@ export interface RunRecord {
   errorMessage?: string;
   output?: string;
   attentionNote?: string;
+  standupResultRead?: boolean;
+  standupFollowUpRead?: boolean;
+  standupActivityRead?: string;
   logs: string[];
   events: RunEvent[];
   artifacts: ArtifactRecord[];

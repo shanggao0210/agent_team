@@ -6,7 +6,7 @@ Deliver a usable, polished **browser-based personal Agent Team control panel**: 
 ## 2. Scope and release boundary
 ### Must have (MVP)
 1. **Team dashboard:** agent cards, roles, status, runtime, current task, last run, search/filter.
-2. **Agent Roster & creation wizard:** describe → generated draft → review instructions/tools/runtime type/permissions → save → test → activate.
+2. **Agent Roster & creation wizard:** Describe → Review → Test → Activate, with the option to save a draft.
 3. **Agent management:** edit, duplicate, pause, archive/restore, and delete. Archive preserves versions and work history. Permanent deletion requires confirmation showing the affected tasks, runs, artifacts and schedules, and is blocked until all queued or active runs finish or are cancelled.
 4. **Task Work Center:** create/assign/run/cancel immediate tasks and manage one-time or recurring scheduled agent tasks; queued/running/waiting/completed/failed/cancelled states.
 5. **Execution detail:** milestone timeline, logs, output, artifacts, timestamps, errors, retry when safe.
@@ -22,19 +22,20 @@ Deliver a usable, polished **browser-based personal Agent Team control panel**: 
 | Screen | Key elements | Core interaction |
 |---|---|---|
 | My Agent Team | Agent cards, status chips, quick actions, activity strip | Select agent and assign task |
-| Agent Roster | Natural-language prompt, proposed configuration, test panel | Create agent in four steps |
+| Agent Roster | Status and runner, success rate, runs, rating, current or last task | Assign work, view details, manage agents or onboard in four steps |
 | Work Center | Task list, schedules, state, assignee, runtime, run history | Start, schedule, inspect, cancel |
 | Run Detail | Live event timeline, logs, artifact links | Understand real progress |
-| Execution Environments | Runtime cards, connectivity, capabilities | Register/inspect runner |
+| Execution Environments | Runner status, heartbeat age, permissions and troubleshooting | Register, pair, inspect or reconnect a runner |
 
 Deliver as a browser-based, desktop-first web application (not a native desktop app) with an accessible modern visual system, responsive layouts, dark/light mode, and distinct empty/error/offline states.
 
 ## 4. User stories and acceptance criteria
 ### US-01 Create agent
 **As a user**, I describe an ADO Manager agent in one sentence.
-- Draft includes editable name, role, instructions, suggested tools, and configured runtime type (pinned until manually changed).
-- No tools or privileges are silently granted.
-- I can save a draft, run a safe test, and activate after review.
+- If no runner is registered, setup comes before the description. **Runner setup** keeps the draft in memory while I visit Execution Environments. **Resume onboarding** restores it in the same tab and workspace. Closing the wizard, reloading or switching workspaces discards unsaved changes.
+- Review keeps my original request separate from editable instructions. I can edit name and role, choose a runner, expand appearance settings and explicitly grant real tools.
+- I can save a draft, run a safe test, and activate after a successful check. Pending actions show progress and prevent duplicate submission. Browser demo and hosted simulation identify simulated checks.
+- Hosted users choose **Run on my device** for real Copilot or **Try hosted simulation** for sample data without repository access. Pairing covers device permissions, prerequisites, the local command, fingerprint approval and first healthy heartbeat. **Reconnect runner** explains how to restart the process on the device and monitors connectivity; the web app cannot launch it.
 
 ### US-02 Run task
 **As a user**, I ask an agent to summarize a local repository.
@@ -47,13 +48,21 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 - Status reflects actual runtime events; stale connectivity is marked unknown/offline.
 - Available means an active agent with a ready, online default runtime and no active work. A prior failure is separate from connectivity. Approved offline devices may queue work without counting as available.
 - Agent cards distinguish lifecycle, runner connectivity and current work. Queued is distinct from running, and waiting for approval requires a pending decision. A failed or interrupted last finished run is a secondary note, never the presence indicator.
+- Roster cards prioritize **Assign Task** and **View details**. Details includes instructions, tool permissions and performance. **More actions** contains configuration, history, duplication, lifecycle controls, stop and deletion.
+- The desktop sidebar collapses to icons. Work Center counts active runs, including zero. Pending approvals have a separate shortcut. The squad lists up to five active agents and links to the full roster for larger teams.
+- Settings holds environment and connection details, theme and hosted sign-out. Light-theme warning and success badges require at least 4.5:1 text contrast.
 - Local and Remote show Live only after the event stream opens and a fresh snapshot arrives. During reconnection the last workspace and sync time remain visible. Selecting the current mode does not reset it.
+- Before the first successful sync, loading or connection recovery replaces workspace content and counts. **Retry connection** and **Troubleshoot** are available on failure. An unreadable response must not expose parser output or replace a valid snapshot.
+- After a failed refresh, show the last successful sync and label retained data as stale, not as a current all-clear. Never carry data across a workspace change. A successfully loaded empty team offers onboarding; filtered-out results offer a way to clear filters.
 - Settings > Danger Zone requires explicit confirmation to restore the browser demo or clear the connected Local or Remote workspace.
 - Agent and task states are not conflated.
 - Starting or retrying a task opens its own run in Work Center, with the live trace expanded for active runs.
 - Use **Assign Task** throughout the app. **Active** shows elapsed time, latest activity and runner status; **History** shows finished runs. Both support copying a run link and searching logs.
 - A run link follows the run into History after completion. Refresh and browser Back/Forward restore the selected run and filters. Links omit search text and require access to the same workspace.
 - Keep outputs, timeline and logs separate. Markdown reports open in Preview with Raw, Copy and Download available. Failed runs show the cause, next steps and Retry together.
+- Team Standup previews long objectives and updates in two lines each. **Show more** expands the full text and file list; **Show less** collapses them.
+- **Mark as read** hides an individual update from Standup and its counts, not from Work Center or performance history. Local and Remote save this across devices in the workspace; Simulate saves it in this browser.
+- Opening a live trace in Work Center, requesting Stop successfully, or approving or rejecting an action makes the corresponding update eligible. Viewing a pending approval is not a decision. The next progress event, approval request, final result and follow-up appear independently. Live agent and runner warnings cannot be dismissed.
 - A completed run remains inspectable after reload.
 
 ### US-04 Safe cancellation

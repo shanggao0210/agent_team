@@ -21,7 +21,7 @@ import { useAppStore } from '../store/AppStore';
 import type { TestAgentResult } from '../store/AppStore';
 import type { AvatarStyle } from '../types/domain';
 import { reportSharingNotice } from '../utils/workspace';
-import { getAgentStatus } from '../utils/performance';
+import { getAgentStatus, isRunnerReady } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge } from './StatusBadge';
 
@@ -36,9 +36,12 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   onClose,
   onCreated,
 }) => {
-  const { runtimes, isHostedBackend, runtimeTypeLabels, createAgent, testAgentConfig, navigate } = useAppStore();
+  const { runtimes, appMode, isHostedBackend, runtimeTypeLabels, createAgent, testAgentConfig,
+    onboarding, setupOnboardingRunner } = useAppStore();
   const runners = runtimes.filter((r) => r.isMvpSupported);
-  const defaultRunner = runners.find(r => r.type === 'hosted_simulator') ?? runners[0];
+  const defaultRunner = runners.find(r => r.type === 'hosted_simulator' && isRunnerReady(r))
+    ?? runners.find(isRunnerReady) ?? runners[0];
+  const demo = appMode === 'simulate';
 
   const [step, setStep] = useState<WizardStep>(1);
   const [prompt, setPrompt] = useState('');
@@ -52,26 +55,37 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   const [draftStyle, setDraftStyle] = useState<AvatarStyle>('analyst');
   const [testResult, setTestResult] = useState<TestAgentResult | null>(null);
   const [wizardNotice, setWizardNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState<'test' | 'draft' | 'active'>();
 
   useEffect(() => {
+    if (onboarding !== 'open' || busy) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, onboarding, busy]);
 
-  const selectedRunner = runners.find((r) => r.id === draftRuntimeId);
-  const isHostedSimulation = selectedRunner?.type === 'hosted_simulator' || (!selectedRunner && isHostedBackend);
+  const selectedRunner = draftRuntimeId ? runners.find(r => r.id === draftRuntimeId) : defaultRunner;
+  const ready = isRunnerReady(selectedRunner);
+  if (!ready && testResult) {
+    setTestResult(null);
+    if (step === 4) setStep(3);
+  }
+
+  // Stay mounted during runner setup, without storing private instructions in browser storage.
+  if (onboarding !== 'open') return null;
+  const isHostedSimulation = selectedRunner?.type === 'hosted_simulator';
+  const simulation = demo || isHostedSimulation;
   const profile = selectedRunner?.device?.profile;
   const tools = toolOptions(selectedRunner);
   const runtimePicker = (
-    <select id="draft-runtime" className="select" value={draftRuntimeId} onChange={e => {
+    <select id="draft-runtime" className="select" value={selectedRunner?.id ?? ''} onChange={e => {
       setDraftRuntimeId(e.target.value);
       setTestResult(null);
       setDraftTools([]);
     }}>
-      {!selectedRunner && <option value="">Choose a runtime</option>}
+      {!selectedRunner && <option value="" disabled>Choose a runner</option>}
       {runners.map(r => (
         <option key={r.id} value={r.id}>
           {r.type !== 'hosted_simulator' && `${runtimeTypeLabels[r.type]} — `}{r.name} ({r.connectivity})
@@ -80,16 +94,27 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     </select>
   );
 
+  const setup = () => {
+    setTestResult(null);
+    setWizardNotice(null);
+    if (step > 2) setStep(2);
+    setupOnboardingRunner();
+  };
+
   const handleGenerateDraft = () => {
+    if (!selectedRunner) return;
     const generated = generateAgentDraftFromPrompt(prompt);
     setDraftName(generated.name);
     setDraftRole(generated.role);
     setDraftTagline(generated.tagline);
-    setDraftInstructions(isHostedBackend ? prompt.trim() : generated.instructions);
-    setDraftTools(profile ? [] : generated.suggestedTools);
+    const request = prompt.trim();
+    const suggested = generated.instructions.startsWith(`${request}\n\n`)
+      ? generated.instructions : `${request}\n\n${generated.instructions}`;
+    setDraftInstructions(isHostedBackend ? request : suggested);
+    setDraftTools(simulation ? generated.suggestedTools : []);
     setDraftAccent(generated.accentColor);
     setDraftStyle(generated.avatarStyle);
-    setDraftRuntimeId(selectedRunner?.id ?? defaultRunner?.id ?? '');
+    setDraftRuntimeId(selectedRunner.id);
     setTestResult(null);
     setWizardNotice(null);
     setStep(2);
@@ -101,10 +126,17 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
   };
 
   const save = async (lifecycle: 'draft' | 'active') => {
+    if (busy) return;
     if (!draftName.trim() || !selectedRunner) {
       setWizardNotice('An agent name and registered runtime are required.');
       return;
     }
+    if (lifecycle === 'active' && (!ready || !testResult?.ok)) {
+      setWizardNotice('Reconnect the runner and run the check again before activation.');
+      return;
+    }
+    setBusy(lifecycle);
+    setWizardNotice(null);
     try {
       const created = await createAgent({
         name: draftName, role: draftRole || 'Engineering Teammate', tagline: draftTagline,
@@ -116,12 +148,23 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
       onClose();
     } catch (e) {
       setWizardNotice(e instanceof Error ? e.message : 'Could not save the agent.');
+    } finally {
+      setBusy(undefined);
     }
   };
 
   const handleRunTest = async () => {
-    const result = await testAgentConfig(draftRuntimeId, draftTools, draftName);
-    setTestResult(result);
+    if (busy || !selectedRunner) return;
+    setBusy('test');
+    setWizardNotice(null);
+    setTestResult(null);
+    try {
+      setTestResult(await testAgentConfig(selectedRunner.id, draftTools, draftName));
+    } catch (error) {
+      setWizardNotice(error instanceof Error ? error.message : 'Could not check this runner. Try again.');
+    } finally {
+      setBusy(undefined);
+    }
   };
 
   const handleSaveDraft = () => save('draft');
@@ -133,7 +176,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
       role="dialog"
       aria-modal="true"
       aria-labelledby="onboard-wizard-title"
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
     >
       <div
         className="modal-panel modal-panel-wide"
@@ -144,21 +187,33 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
             <h2 id="onboard-wizard-title" className="card-title">
               Onboard New Agent
             </h2>
-            <p className="card-subtitle">
-              Guided 4-step flow: <strong>Describe → Review → Test → Activate</strong>.{' '}
-              {isHostedSimulation ? 'Tool calls and results are simulated.' : 'No tools are silently granted.'}
-            </p>
+            {simulation && <p className="card-subtitle">
+              {demo ? 'Browser demo' : 'Hosted simulation'} · No real Copilot or repository access.
+            </p>}
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             aria-label="Close onboarding wizard"
+            disabled={!!busy}
             onClick={onClose}
           >
             <X size={18} aria-hidden="true" />
           </button>
         </div>
 
+        {!runners.length ? (
+          <div className="form-grid">
+            <h3 className="card-title">Set up a runner first</h3>
+            <p>{isHostedBackend ? 'Pair a Windows device or add the hosted simulator.'
+              : demo ? 'Register a simulated runner to try onboarding.' : 'Register a local runner before configuring your agent.'}
+              {' '}Your draft stays here while you set up the runner.</p>
+            <div className="row-between">
+              <button type="button" className="btn" onClick={onClose}>Cancel</button>
+              <button type="button" className="btn btn-primary" onClick={setup}>Open Execution Environments</button>
+            </div>
+          </div>
+        ) : <>
         <div className="stepper" role="list" aria-label="Onboarding steps">
           {[
             { num: 1, label: '1. Describe' },
@@ -178,7 +233,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
         </div>
 
         {wizardNotice && (
-          <div className="banner banner-info" style={{ marginBottom: 14 }}>
+          <div className="banner banner-danger" role="alert" style={{ marginBottom: 14 }}>
             <span>{wizardNotice}</span>
             <button
               type="button"
@@ -190,13 +245,25 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
           </div>
         )}
 
+        {busy && <p className="muted" role="status">
+          {busy === 'test' ? 'Checking runner and tools…' : busy === 'active' ? 'Activating agent…' : 'Saving draft…'}
+        </p>}
         <div className="wizard-split">
-          <div>
+          <fieldset className="wizard-fields" disabled={!!busy} aria-busy={!!busy}>
+            {(!ready || step < 3 || testResult?.ok === false) && (
+              <div className={`row-between wizard-setup${ready ? '' : ' banner banner-warning'}`}>
+                <span>{!selectedRunner ? 'Select a runner to continue.' : ready
+                  ? `Runner: ${selectedRunner.name}` : `${selectedRunner.name} is not ready. Reconnect before testing.`}</span>
+                <button type="button" className="btn btn-sm" onClick={setup}>
+                  {ready ? 'Runner setup' : 'Open Execution Environments'}
+                </button>
+              </div>
+            )}
             {step === 1 && (
               <div className="form-grid">
-                {isHostedBackend && runners.length > 1 && (
+                {(runners.length > 1 || !selectedRunner) && (
                   <div className="field">
-                    <label htmlFor="draft-runtime">Default Runtime</label>
+                    <label htmlFor="draft-runtime">Default runner</label>
                     {runtimePicker}
                   </div>
                 )}
@@ -207,7 +274,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <textarea
                     id="agent-prompt"
                     className="textarea"
-                    placeholder={isHostedSimulation
+                    placeholder={simulation
                       ? 'e.g., Simulate a sprint review using sample work items'
                       : 'e.g., Create an ADO Manager teammate who reviews sprint work items and flags blockers'}
                     value={prompt}
@@ -226,7 +293,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                         key={tpl.id}
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setPrompt(isHostedSimulation ? tpl.simulationPrompt : tpl.prompt)}
+                        onClick={() => setPrompt(simulation ? tpl.simulationPrompt : tpl.prompt)}
                       >
                         {tpl.label}
                       </button>
@@ -241,7 +308,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={!prompt.trim()}
+                    disabled={!prompt.trim() || !selectedRunner}
                     onClick={handleGenerateDraft}
                   >
                     <Sparkles size={15} aria-hidden="true" /> Draft Teammate
@@ -273,6 +340,9 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   </div>
                 </div>
 
+                <details className="wizard-section">
+                  <summary>Advanced settings · Bio and appearance</summary>
+                  <div className="form-grid">
                 <div className="field">
                   <label htmlFor="draft-tagline">Short Team Bio (optional)</label>
                   <input
@@ -318,8 +388,17 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   </div>
                 </div>
 
+                  </div>
+                </details>
                 <div className="field">
-                  <label htmlFor="draft-instructions">Working Instructions</label>
+                  <strong>Original request</strong>
+                  <div className="original-request task-objective">{prompt}</div>
+                  <div className="row-between">
+                    <label htmlFor="draft-instructions">Suggested instructions (editable)</label>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDraftInstructions(prompt.trim())}>
+                      Use original request
+                    </button>
+                  </div>
                   <textarea
                     id="draft-instructions"
                     className="textarea"
@@ -329,45 +408,27 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                 </div>
 
                 <div className="field">
-                  <label htmlFor="draft-runtime">
-                    {isHostedSimulation ? 'Default Runtime' : 'Pinned Workstation Type & Default Runner'}
-                  </label>
-                  {runners.length === 0 ? (
-                    <div className="banner banner-warning">
-                      <span>
-                        {isHostedSimulation
-                          ? 'Add the hosted simulator or pair a runner in Execution Environments first.'
-                          : 'No Local PC runners registered yet. Register your PC runner in Execution Environments first so this agent can be tested and activated.'}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          onClose();
-                          navigate('environments');
-                        }}
-                      >
-                        Open Execution Environments
-                      </button>
-                    </div>
-                  ) : (
-                    runtimePicker
-                  )}
+                  <label htmlFor="draft-runtime">Default runner</label>
+                  {runtimePicker}
                   <span className="field-hint">
-                    {profile
+                    {demo ? 'This runner and its tools are simulated in the browser.' : profile
                       ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.allowRead ? 'Select Filesystem Read to enable other grants.' : 'Prompt-only.'} ${reportSharingNotice(profile.shareReports)}`
                       : isHostedSimulation
                       ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
-                      : 'Pinned to Local PC (Copilot CLI wrapped by Agency, full local PC access) until manually changed.'}
+                      : 'Local PC access depends on this runner’s configuration and the tools you grant.'}
                   </span>
                 </div>
 
-                <div className="field">
-                  <label>
-                    {isHostedSimulation
-                      ? `Simulated Tools (${draftTools.length} selected)`
-                      : `Explicit Skill & Tool Allowlist (${draftTools.length} granted)`}
-                  </label>
+                <details className="wizard-section">
+                  <summary>{simulation ? 'Simulated tools' : 'Tool permissions'} ({draftTools.length} selected)</summary>
+                  {!simulation && !isHostedBackend && <p className="field-hint">
+                    Suggested: {generateAgentDraftFromPrompt(prompt).suggestedTools.map(getToolLabel).join(', ')}. Select tools to grant access.
+                  </p>}
+                  {profile && selectedRunner?.type === 'local_pc' && <p className="field-hint">
+                    Start with --restricted to disable local skills and MCP tools. Otherwise MCP calls, including writes, are automatically approved outside these grants.
+                  </p>}
+                  {!tools.length && <p>Prompt-only. No file or development tools are available.</p>}
+                  {profile?.allowRead && <p className="field-hint">Checks can run project code with your Windows permissions. Grant access only for trusted workspaces.</p>}
                   <div
                     style={{
                       display: 'grid',
@@ -403,8 +464,8 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                           />
                           <span>
                             {tool.name}
-                            {!isHostedSimulation && (
-                              <div className="muted" style={{ fontSize: 11, fontWeight: 400 }}>
+                            {!simulation && (
+                              <div className="muted" style={{ fontSize: 12, fontWeight: 400 }}>
                                 {tool.description}
                               </div>
                             )}
@@ -416,7 +477,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {profile?.actions?.includes('git_commit') && (
                     <p className="field-hint">Publishing grants build on one another: edit, commit, publish branch, then open a pull request.</p>
                   )}
-                </div>
+                </details>
 
                 <div className="row-between">
                   <button type="button" className="btn" onClick={() => setStep(1)}>
@@ -429,7 +490,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={!draftName.trim() || !selectedRunner}
+                      disabled={!draftName.trim() || !draftInstructions.trim() || !ready}
                       onClick={() => setStep(3)}
                     >
                       Continue to Test
@@ -443,16 +504,16 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
               <div className="form-grid">
                 <div className="banner banner-info">
                   <div>
-                    <strong>Safe Pre-Onboarding Check</strong>
+                    <strong>{simulation ? 'Simulated check' : 'Runner check'}</strong>
                     <div className="muted" style={{ color: 'inherit', marginTop: 2 }}>
-                      {isHostedSimulation
+                      {demo ? 'Checks simulated runner status and selected tools for ' : isHostedSimulation
                         ? 'Checks hosted simulator availability and simulated tools for '
                         : 'Checks runner connectivity and permitted tools for '}
                       <strong>{draftName}</strong> before activation.
                     </div>
                   </div>
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleRunTest}>
-                    <Wrench size={14} aria-hidden="true" /> Run Safe Test
+                  <button type="button" className="btn btn-primary btn-sm" disabled={!ready} onClick={handleRunTest}>
+                    <Wrench size={14} aria-hidden="true" /> {busy === 'test' ? 'Checking…' : 'Run Safe Test'}
                   </button>
                 </div>
 
@@ -476,7 +537,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                 )}
 
                 <div className="row-between">
-                  <button type="button" className="btn" onClick={() => setStep(2)}>
+                  <button type="button" className="btn" onClick={() => { setTestResult(null); setStep(2); }}>
                     Back to Review
                   </button>
                   <div className="row">
@@ -486,7 +547,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={!testResult?.ok}
+                      disabled={!testResult?.ok || !ready}
                       title={!testResult?.ok ? 'Run and pass the safe test first' : undefined}
                       onClick={() => setStep(4)}
                     >
@@ -499,11 +560,11 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
 
             {step === 4 && (
               <div className="form-grid">
-                <div className="banner banner-success">
+                <div className={`banner ${ready ? 'banner-success' : 'banner-warning'}`}>
                   <div>
-                    <strong>{draftName} is ready to join your squad (v1)</strong>
+                    <strong>{ready ? `${draftName} is ready to join your squad` : 'Runner unavailable'}</strong>
                     <div style={{ marginTop: 4 }}>
-                      Pinned to <strong>{selectedRunner ? runtimeTypeLabels[selectedRunner.type] : 'Unavailable'} · {selectedRunner?.name}</strong> · {isHostedSimulation ? 'Simulated tools' : 'Skills'}:{' '}
+                      Runner: <strong>{selectedRunner ? runtimeTypeLabels[selectedRunner.type] : 'Unavailable'} · {selectedRunner?.name}</strong> · {simulation ? 'Simulated tools' : 'Tool permissions'}:{' '}
                       <strong>{draftTools.map(getToolLabel).join(', ') || 'Prompt-only'}</strong>
                     </div>
                   </div>
@@ -513,13 +574,13 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   <button type="button" className="btn" onClick={() => setStep(3)}>
                     Back
                   </button>
-                  <button type="button" className="btn btn-primary" onClick={handleActivate}>
-                    <UserPlus size={15} aria-hidden="true" /> Welcome to Team
+                  <button type="button" className="btn btn-primary" disabled={!ready || !testResult?.ok} onClick={handleActivate}>
+                    <UserPlus size={15} aria-hidden="true" /> {busy === 'active' ? 'Activating…' : 'Activate Agent'}
                   </button>
                 </div>
               </div>
             )}
-          </div>
+          </fieldset>
 
           <aside aria-label="Live teammate preview">
             <div
@@ -529,7 +590,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                 fontWeight: 700,
                 textTransform: 'uppercase',
                 letterSpacing: '0.05em',
-                fontSize: 11,
+                fontSize: 12,
               }}
             >
               Live Teammate Preview
@@ -583,6 +644,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
             </div>
           </aside>
         </div>
+        </>}
       </div>
     </div>
   );

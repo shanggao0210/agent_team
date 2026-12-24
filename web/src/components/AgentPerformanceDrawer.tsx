@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/AppStore';
+import { getToolLabel } from '../data/seed';
 import type { AgentDefinition, CoachingNote } from '../types/domain';
 import { computeAgentPerformance, formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
@@ -30,7 +31,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   onClose,
   onAssignTask,
 }) => {
-  const { runs, tasks, agentStatuses, rateRun, addCoachingNote, navigate, openRunInWorkCenter } =
+  const { runs, tasks, runtimes, agentStatuses, rateRun, addCoachingNote, navigate, openRunInWorkCenter } =
     useAppStore();
   const [noteCategory, setNoteCategory] = useState<CoachingNote['category']>('coaching');
   const [noteText, setNoteText] = useState('');
@@ -54,7 +55,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
       ? 'badge-success'
       : perf.standing === 'reliable'
       ? 'badge-info'
-      : perf.standing === 'needs_coaching'
+      : perf.standing === 'low_score'
       ? 'badge-warning'
       : 'badge-neutral';
 
@@ -89,7 +90,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
             <div>
               <div className="row" style={{ marginBottom: 4 }}>
                 <h2 id="perf-drawer-title" style={{ margin: 0, fontSize: 19, fontWeight: 800 }}>
-                  {agent.name} — 1-on-1 Performance Review
+                  {agent.name} — Agent details
                 </h2>
               </div>
               <div className="row">
@@ -107,7 +108,8 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
           <button
             type="button"
             className="btn btn-ghost btn-sm"
-            aria-label="Close performance review"
+            aria-label="Close agent details"
+            autoFocus
             onClick={onClose}
           >
             <X size={18} aria-hidden="true" />
@@ -115,6 +117,18 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
         </div>
 
         <div className="drawer-body">
+          <section className="agent-configuration">
+            <h3 className="card-title">Configuration</h3>
+            {agent.tagline && <p>{agent.tagline}</p>}
+            <p><strong>Default runner:</strong> {runtimes.find(rt => rt.id === agent.defaultRuntimeId)?.name ?? agent.defaultRuntimeId}</p>
+            <p><strong>{agent.runtimeType === 'hosted_simulator' ? 'Simulated tools' : 'Tool permissions'}:</strong>{' '}
+              {agent.allowedTools.map(getToolLabel).join(', ') || 'Prompt-only'}</p>
+            <details>
+              <summary>Working instructions · v{agent.currentVersion}</summary>
+              <p className="task-objective">{agent.instructions}</p>
+              <span className="muted">Updated {new Date(agent.updatedAt).toLocaleString()}</span>
+            </details>
+          </section>
           {/* Core KPI Grid */}
           <div className="perf-kpi-grid">
             <div className="perf-kpi">
@@ -184,7 +198,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
             <div className="desk-bubble">
               <div className="desk-bubble-label">
                 <span className="row" style={{ gap: 5, color: 'var(--warning)' }}>
-                  <AlertCircle size={12} aria-hidden="true" /> Coaching Opportunities
+                  <AlertCircle size={12} aria-hidden="true" /> Areas to review
                 </span>
               </div>
               {perf.watchouts.length > 0 ? (

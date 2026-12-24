@@ -267,7 +267,7 @@ export const INITIAL_RUNTIMES: RuntimeInstance[] = [
     type: 'local_pc',
     engine: 'Copilot CLI wrapped by Agency',
     isMvpSupported: true,
-    availabilityLabel: 'MVP Supported',
+    availabilityLabel: 'Browser simulation',
     connectivity: 'online',
     endpoint: 'Outbound pairing (WebSocket / SSE)',
     connectionMode: 'outbound_pairing',
@@ -291,7 +291,7 @@ export const INITIAL_RUNTIMES: RuntimeInstance[] = [
     },
     filesystemScope: 'Anywhere on local PC (subject to agent tool allowlist)',
     capabilities: [
-      'Real task execution',
+      'Simulated tasks',
       'Event streaming',
       'Artifact export',
       'Cancellation',

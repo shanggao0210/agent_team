@@ -16,6 +16,25 @@ export function needsApproval(run: RunRecord) {
   return run.state === 'waiting' && !!approval && !approval.consumed && approval.approved == null;
 }
 
+export function standupActivity(run: RunRecord, watched?: string) {
+  if (!isActiveRunState(run.state) || needsApproval(run)) return;
+  const latest = run.events.at(-1);
+  // Heartbeats change the dispatch revision but not the update shown in Standup.
+  const update = `${run.state}:${latest?.id ?? ''}`;
+  const decision = run.dispatch?.approval?.approved;
+  const decided = decision != null && (latest?.type === 'approval_approved' ||
+    latest?.type === 'approval_rejected' || latest?.type === 'approval_consumed');
+  // Local adapters enter cancelling before they confirm Stop. Only paired runners
+  // record an accepted request separately from the final cancellation result.
+  const stopping = run.state === 'cancelling' && latest?.type === 'cancel_requested';
+  return {
+    update,
+    read: run.standupActivityRead === update,
+    canRead: watched === update || decided || stopping,
+    decision: decided ? decision : undefined,
+  };
+}
+
 export function isRunnerReady(runtime?: RuntimeInstance) {
   if (!runtime?.isMvpSupported || runtime.connectivity !== 'online') return false;
   const { device } = runtime;
@@ -36,6 +55,7 @@ export interface AgentStatus {
   activity?: ActiveRunState | 'approval' | 'blocked' | 'available' | 'unready';
   lastIssue?: 'failed' | 'interrupted';
   activeRun?: RunRecord;
+  lastFinished?: RunRecord;
 }
 
 export function getAgentStatus(
@@ -46,7 +66,7 @@ export function getAgentStatus(
 ): AgentStatus {
   const { lifecycle, executionState } = agent;
   const connectivity = runtime?.connectivity ?? 'unknown';
-  const status: AgentStatus = { lifecycle, connectivity, activeRun };
+  const status: AgentStatus = { lifecycle, connectivity, activeRun, lastFinished };
   // A queued run can already be projected as running or waiting on the agent.
   if (activeRun && isActiveRunState(activeRun.state)) {
     status.activity = needsApproval(activeRun) ? 'approval' : activeRun.state;
@@ -91,7 +111,7 @@ export function getTeamStatus(agents: AgentDefinition[], runtimes: RuntimeInstan
 export type PerformanceStanding =
   | 'top_performer'
   | 'reliable'
-  | 'needs_coaching'
+  | 'low_score'
   | 'onboarding';
 
 export interface AgentPerformance {
@@ -105,11 +125,19 @@ export interface AgentPerformance {
   artifactsDelivered: number;
   avgRating: number | null; // 1-5
   ratedRunCount: number;
-  recentOutcomes: Array<{ runId: string; state: RunRecord['state']; startedAt: string }>;
   standing: PerformanceStanding;
   standingLabel: string;
   strengths: string[];
   watchouts: string[];
+}
+
+export function formatRelative(iso?: string, now = Date.now()): string {
+  if (!iso) return 'Just joined';
+  const seconds = Math.max(0, Math.floor((now - Date.parse(iso)) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return new Date(iso).toLocaleDateString();
 }
 
 export function formatDuration(ms: number | null): string {
@@ -128,9 +156,7 @@ export function computeAgentPerformance(
   agent: AgentDefinition,
   allRuns: RunRecord[]
 ): AgentPerformance {
-  const agentRuns = allRuns
-    .filter((r) => r.agentId === agent.id)
-    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  const agentRuns = allRuns.filter(r => r.agentId === agent.id);
 
   const completed = agentRuns.filter((r) => r.state === 'completed');
   const failed = agentRuns.filter((r) => r.state === 'failed' || r.state === 'interrupted');
@@ -163,11 +189,6 @@ export function computeAgentPerformance(
         )
       : null;
 
-  const recentOutcomes = agentRuns
-    .slice(0, 7)
-    .reverse()
-    .map((r) => ({ runId: r.id, state: r.state, startedAt: r.startedAt }));
-
   let standing: PerformanceStanding = 'onboarding';
   let standingLabel = 'Onboarding';
 
@@ -185,8 +206,8 @@ export function computeAgentPerformance(
     standing = 'reliable';
     standingLabel = 'Meets Expectations';
   } else {
-    standing = 'needs_coaching';
-    standingLabel = 'Needs Coaching';
+    standing = 'low_score';
+    standingLabel = (deliveryRate ?? 0) < 70 ? 'Low success rate' : 'Low average rating';
   }
 
   const strengths: string[] = [];
@@ -228,7 +249,6 @@ export function computeAgentPerformance(
     artifactsDelivered,
     avgRating,
     ratedRunCount: ratedRuns.length,
-    recentOutcomes,
     standing,
     standingLabel,
     strengths,

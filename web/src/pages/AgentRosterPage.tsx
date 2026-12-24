@@ -2,17 +2,16 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
-  Award,
   BarChart3,
   Copy,
   Edit3,
+  Ellipsis,
   History,
   Pause,
   Play,
   RotateCcw,
   Search,
   Send,
-  Settings2,
   Square,
   Star,
   Trash2,
@@ -30,8 +29,9 @@ import {
   getToolLabel,
 } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
+import { EmptyTeam } from '../components/EmptyTeam';
 import type { AgentDefinition, AgentLifecycle } from '../types/domain';
-import { computeAgentPerformance, formatDuration } from '../utils/performance';
+import { computeAgentPerformance, formatRelative } from '../utils/performance';
 
 type RosterSortKey = 'performance' | 'deliverables' | 'speed' | 'name';
 const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 'blocked', 'cancelling',
@@ -40,6 +40,7 @@ const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 
 export const AgentRosterPage: React.FC = () => {
   const {
     agents,
+    connectionError,
     agentStatuses,
     runtimes,
     runtimeTypeLabels,
@@ -61,7 +62,6 @@ export const AgentRosterPage: React.FC = () => {
   const [lifecycleFilter, setLifecycleFilter] = useState<'all' | AgentLifecycle>('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState<RosterSortKey>('performance');
-  const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<{
     type: 'info' | 'danger' | 'success';
     text: string;
@@ -164,6 +164,10 @@ export const AgentRosterPage: React.FC = () => {
     setEditingAgent(null);
   };
 
+  const reportActionError = (error: unknown) => {
+    setFeedback({ type: 'danger', text: error instanceof Error ? error.message : 'Could not complete the agent action.' });
+  };
+
   const handleStopActive = async (runId: string) => {
     const res = await cancelRun(runId);
     setFeedback({ type: res.ok ? 'info' : 'danger', text: res.message });
@@ -171,12 +175,9 @@ export const AgentRosterPage: React.FC = () => {
 
   const handleClone = async (agent: AgentDefinition) => {
     const cloned = await duplicateAgent(agent.id);
-    if (cloned) {
-      setFeedback({
-        type: 'info',
-        text: `Cloned "${agent.name}" into draft "${cloned.name}".`,
-      });
-    }
+    setFeedback(cloned
+      ? { type: 'info', text: `Duplicated "${agent.name}" as draft "${cloned.name}".` }
+      : { type: 'danger', text: 'This agent is no longer on the roster.' });
   };
 
   const confirmDelete = async () => {
@@ -222,7 +223,7 @@ export const AgentRosterPage: React.FC = () => {
       )}
 
       {/* Roster Toolbar: Filters + Onboard Agent Trigger */}
-      <div className="filter-bar">
+      {agents.length > 0 && <div className="filter-bar">
         <div className="row" style={{ flex: 1, minWidth: 240 }}>
           <div style={{ position: 'relative', flex: '1 1 220px', maxWidth: 320 }}>
             <Search
@@ -291,18 +292,17 @@ export const AgentRosterPage: React.FC = () => {
             <strong>{filteredAgents.length}</strong> of {agents.length} agent
             {agents.length === 1 ? '' : 's'}
           </span>
-          <button type="button" className="btn btn-primary" onClick={openOnboardWizard}>
+          {!connectionError && <button type="button" className="btn btn-primary" onClick={openOnboardWizard}>
             <UserPlus size={15} aria-hidden="true" /> Onboard Agent
-          </button>
+          </button>}
         </div>
-      </div>
+      </div>}
 
-      {/* Per-Agent Performance, Configuration & Actions Grid */}
-      {filteredAgents.length === 0 ? (
+      {agents.length === 0 ? <EmptyTeam /> : filteredAgents.length === 0 ? (
         <div className="empty-state">
           <AlertTriangle size={28} aria-hidden="true" />
           <h3>No agents match your filter</h3>
-          <p>Adjust your search filters or onboard a new teammate to expand your squad.</p>
+          <p>Try a different search, lifecycle, or status.</p>
           <div className="row" style={{ justifyContent: 'center' }}>
             <button
               type="button"
@@ -315,50 +315,35 @@ export const AgentRosterPage: React.FC = () => {
             >
               Reset Filters
             </button>
-            <button type="button" className="btn btn-primary" onClick={openOnboardWizard}>
-              <UserPlus size={14} aria-hidden="true" /> Onboard Agent
-            </button>
           </div>
         </div>
       ) : (
         <div className="roster-grid">
           {filteredAgents.map((agent) => {
-            const runtime = runtimes.find((r) => r.id === agent.defaultRuntimeId);
             const status = agentStatuses[agent.id];
             const activeRun = status.activeRun;
+            const runtime = runtimes.find(r => r.id === (activeRun?.runtimeId ?? agent.defaultRuntimeId));
             const perf = perfByAgent.get(agent.id)!;
-            const isInstructionsExpanded = !!expandedInstructions[agent.id];
-
-            const standingBadgeClass =
-              perf.standing === 'top_performer'
-                ? 'badge-success'
-                : perf.standing === 'reliable'
-                ? 'badge-info'
-                : perf.standing === 'needs_coaching'
-                ? 'badge-warning'
-                : 'badge-neutral';
-
-            const barClass =
-              (perf.deliveryRate ?? 0) >= 90
-                ? 'high'
-                : (perf.deliveryRate ?? 0) >= 70
-                ? 'mid'
-                : 'low';
+            const lastRun = activeRun ?? status.lastFinished;
+            const objective = tasks.find(task => task.id === lastRun?.taskId)?.objective;
+            const menuId = `agent-actions-${agent.id}`;
 
             return (
               <article
                 key={agent.id}
                 className="teammate-card"
                 aria-label={`Agent ${agent.name}`}
+                onKeyDown={event => {
+                  if (event.key !== 'Escape') return;
+                  const menu = event.currentTarget.querySelector<HTMLElement>('.agent-actions:popover-open');
+                  if (menu) {
+                    event.preventDefault();
+                    menu.hidePopover();
+                    event.currentTarget.querySelector<HTMLButtonElement>('[popovertarget]')?.focus();
+                  }
+                }}
               >
-                <div
-                  className="teammate-card-accent"
-                  style={{
-                    background: `linear-gradient(90deg, ${agent.accentColor}, color-mix(in srgb, ${agent.accentColor} 40%, #60a5fa))`,
-                  }}
-                />
                 <div className="teammate-card-body">
-                  {/* Identity & Status */}
                   <div className="teammate-header">
                     <div className="teammate-identity">
                       <AgentAvatar
@@ -366,183 +351,44 @@ export const AgentRosterPage: React.FC = () => {
                         initials={agent.avatarInitials}
                         accentColor={agent.accentColor}
                         avatarStyle={agent.avatarStyle}
-                        size={52}
+                        size={44}
                         status={status}
                         decorative
                       />
                       <div>
                         <h3 className="teammate-name">{agent.name}</h3>
                         <div className="teammate-role">{agent.role}</div>
-                        {agent.tagline && (
-                          <div className="muted" style={{ marginTop: 2 }}>
-                            {agent.tagline}
-                          </div>
-                        )}
                       </div>
                     </div>
-                    <span className={`badge ${standingBadgeClass}`} title="Performance standing">
-                      <Award size={12} aria-hidden="true" /> {perf.standingLabel}
-                    </span>
+                    <button type="button" className="btn btn-ghost btn-sm" popoverTarget={menuId}
+                      aria-label={`More actions for ${agent.name}`} title="More actions">
+                      <Ellipsis size={18} aria-hidden="true" />
+                    </button>
                   </div>
 
                   <div className="row">
-                    <AgentStatusBadges status={status} />
-                    <span className="muted mono" style={{ marginLeft: 'auto' }}>
-                      v{agent.currentVersion}
+                    <AgentStatusBadges status={status} compact />
+                    <span className="muted">{runtime?.name ?? agent.defaultRuntimeId}</span>
+                  </div>
+
+                  <div className="roster-metrics" aria-label={`${agent.name} performance`}>
+                    <span title={`${perf.completedRuns} completed · ${perf.failedRuns} failed or interrupted`}>
+                      <strong>{perf.deliveryRate === null ? '—' : `${perf.deliveryRate}%`}</strong> success
                     </span>
+                    <span><strong>{perf.totalRuns}</strong> {perf.totalRuns === 1 ? 'run' : 'runs'}</span>
+                    <span title="Average rating out of 5"><Star size={13} aria-hidden="true" /> {perf.avgRating ?? 'Unrated'}</span>
                   </div>
 
-                  {/* Performance Summary */}
-                  <div className="perf-scorecard" aria-label={`${agent.name} performance`}>
-                    <div className="perf-metrics-row">
-                      <div className="perf-metric-cell">
-                        <span className="perf-metric-label">Reliability</span>
-                        <span className="perf-metric-val">
-                          {perf.deliveryRate !== null ? `${perf.deliveryRate}%` : 'New'}
-                        </span>
-                        <span className="muted">
-                          {perf.completedRuns}/{perf.completedRuns + perf.failedRuns} shipped
-                        </span>
-                      </div>
-
-                      <div className="perf-metric-cell">
-                        <span className="perf-metric-label">Turnaround</span>
-                        <span className="perf-metric-val">
-                          {formatDuration(perf.avgDurationMs)}
-                        </span>
-                        <span className="muted">
-                          {perf.artifactsDelivered} artifact
-                          {perf.artifactsDelivered === 1 ? '' : 's'}
-                        </span>
-                      </div>
-
-                      <div className="perf-metric-cell">
-                        <span className="perf-metric-label">Quality</span>
-                        <span className="perf-metric-val">
-                          {perf.avgRating !== null ? (
-                            <>
-                              {perf.avgRating}
-                              <Star
-                                size={13}
-                                fill="#f59e0b"
-                                color="#f59e0b"
-                                aria-hidden="true"
-                              />
-                            </>
-                          ) : (
-                            'Unrated'
-                          )}
-                        </span>
-                        <span className="muted">
-                          {perf.ratedRunCount > 0 ? `${perf.ratedRunCount} reviews` : 'No rating'}
-                        </span>
-                      </div>
-                    </div>
-
-                    {perf.deliveryRate !== null && (
-                      <div
-                        className="perf-bar-track"
-                        role="img"
-                        aria-label={`Delivery reliability ${perf.deliveryRate}%`}
-                      >
-                        <div
-                          className={`perf-bar-fill ${barClass}`}
-                          style={{ width: `${perf.deliveryRate}%` }}
-                        />
-                      </div>
-                    )}
-
-                    <div className="streak-row">
-                      <span className="muted" style={{ fontWeight: 600 }}>
-                        Recent track record ({perf.recentOutcomes.length})
-                      </span>
-                      {perf.recentOutcomes.length === 0 ? (
-                        <span className="muted">No runs yet</span>
-                      ) : (
-                        <div className="streak-dots" aria-label="Recent run outcomes">
-                          {perf.recentOutcomes.map((o) => (
-                            <button
-                              key={o.runId}
-                              type="button"
-                              className={`streak-dot-btn streak-dot ${o.state}`}
-                              title={`${o.runId}: ${o.state} — click to inspect`}
-                              aria-label={`Inspect run ${o.runId} (${o.state})`}
-                              onClick={() => openRunInWorkCenter(o.runId)}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Configuration Summary */}
-                  <div className="roster-config-box" aria-label={`${agent.name} configuration`}>
-                    <div className="desk-bubble-label">
-                      <span className="row" style={{ gap: 5 }}>
-                        <Settings2 size={12} aria-hidden="true" /> Configuration
-                      </span>
-                      <span>Updated {new Date(agent.updatedAt).toLocaleDateString()}</span>
-                    </div>
-
-                    <div className="roster-config-grid">
-                      <div>
-                        <span className="roster-config-key">Pinned Runtime</span>
-                        <div className="roster-config-val">
-                          {runtime?.name ??
-                            `${runtimeTypeLabels[agent.runtimeType]} (${agent.defaultRuntimeId})`}
-                        </div>
-                      </div>
-                      <div>
-                        <span className="roster-config-key">
-                          {agent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Allowed Skills'} ({agent.allowedTools.length})
-                        </span>
-                        <div className="chip-list" style={{ marginTop: 4 }}>
-                          {agent.allowedTools.length > 0 ? (
-                            agent.allowedTools.map((tool) => (
-                              <span key={tool} className="skill-pill">
-                                {getToolLabel(tool)}
-                              </span>
-                            ))
-                          ) : (
-                            <span className="muted">Prompt-only</span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ marginTop: 4 }}>
-                      <div className="row-between">
-                        <span className="roster-config-key">Working Instructions</span>
-                        {agent.instructions.length > 120 && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            style={{ padding: '2px 6px', fontSize: 11 }}
-                            onClick={() =>
-                              setExpandedInstructions((prev) => ({
-                                ...prev,
-                                [agent.id]: !prev[agent.id],
-                              }))
-                            }
-                          >
-                            {isInstructionsExpanded ? 'Collapse' : 'Expand'}
-                          </button>
-                        )}
-                      </div>
-                      <p
-                        className={`roster-instructions ${
-                          isInstructionsExpanded ? 'expanded' : ''
-                        }`}
-                      >
-                        {agent.instructions}
-                      </p>
-                    </div>
-                  </div>
+                  {lastRun ? (
+                    <button type="button" className="roster-task" onClick={() => openRunInWorkCenter(lastRun)}
+                      title={objective ?? lastRun.taskId}>
+                      <span>{activeRun ? 'Active' : 'Last task'}: {objective ?? lastRun.taskId}</span>
+                      <time dateTime={lastRun.endedAt ?? lastRun.startedAt}>{formatRelative(lastRun.endedAt ?? lastRun.startedAt)}</time>
+                    </button>
+                  ) : <span className="muted">No tasks yet</span>}
                 </div>
 
-                {/* Actions Footer */}
-                <div className="teammate-footer roster-actions-footer">
-                  <div className="row">
+                <div className="teammate-footer">
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -557,50 +403,51 @@ export const AgentRosterPage: React.FC = () => {
                       className="btn btn-sm"
                       onClick={() => setReviewAgentId(agent.id)}
                     >
-                      <BarChart3 size={12} aria-hidden="true" /> 1-on-1 Review
+                      <BarChart3 size={12} aria-hidden="true" /> View details
                     </button>
-
+                </div>
+                <div popover="auto" id={menuId} className="agent-actions" role="group" aria-label={`Manage ${agent.name}`}
+                  onClickCapture={event => {
+                    if (event.target instanceof Element && event.target.closest('button')) event.currentTarget.hidePopover();
+                  }}>
                     {activeRun && (
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
                         disabled={activeRun.state === 'cancelling'}
-                        onClick={() => handleStopActive(activeRun.id)}
+                        onClick={() => handleStopActive(activeRun.id).catch(reportActionError)}
                       >
                         <Square size={11} aria-hidden="true" />
                         {activeRun.state === 'cancelling' ? 'Stopping…' : 'Stop'}
                       </button>
                     )}
-                  </div>
-
-                  <div className="row">
                     <button
                       type="button"
                       className="btn btn-sm"
                       onClick={() => startEditing(agent)}
                     >
-                      <Edit3 size={12} aria-hidden="true" /> Edit
+                      <Edit3 size={12} aria-hidden="true" /> Edit configuration
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm"
                       onClick={() => setHistoryAgentId(agent.id)}
                     >
-                      <History size={12} aria-hidden="true" /> Versions
+                      <History size={12} aria-hidden="true" /> Version history
                     </button>
                     <button
                       type="button"
                       className="btn btn-sm"
                       title="Duplicate agent as draft"
-                      onClick={() => handleClone(agent)}
+                      onClick={() => handleClone(agent).catch(reportActionError)}
                     >
-                      <Copy size={12} aria-hidden="true" /> Clone
+                      <Copy size={12} aria-hidden="true" /> Duplicate
                     </button>
                     {agent.lifecycle === 'active' ? (
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setAgentLifecycle(agent.id, 'paused')}
+                        onClick={() => setAgentLifecycle(agent.id, 'paused').catch(reportActionError)}
                       >
                         <Pause size={12} aria-hidden="true" /> Pause
                       </button>
@@ -608,17 +455,17 @@ export const AgentRosterPage: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setAgentLifecycle(agent.id, 'active')}
+                        onClick={() => setAgentLifecycle(agent.id, 'active').catch(reportActionError)}
                       >
                         <Play size={12} aria-hidden="true" />{' '}
-                        {agent.lifecycle === 'archived' ? 'Restore' : 'Activate'}
+                        {agent.lifecycle === 'archived' ? 'Restore' : agent.lifecycle === 'paused' ? 'Resume' : 'Activate'}
                       </button>
                     )}
                     {agent.lifecycle !== 'archived' && (
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setAgentLifecycle(agent.id, 'archived')}
+                        onClick={() => setAgentLifecycle(agent.id, 'archived').catch(reportActionError)}
                       >
                         <Archive size={12} aria-hidden="true" /> Archive
                       </button>
@@ -636,7 +483,6 @@ export const AgentRosterPage: React.FC = () => {
                     >
                       <Trash2 size={12} aria-hidden="true" /> Delete
                     </button>
-                  </div>
                 </div>
               </article>
             );
@@ -687,6 +533,7 @@ export const AgentRosterPage: React.FC = () => {
           aria-modal="true"
           aria-labelledby="edit-agent-title"
           onClick={() => setEditingAgent(null)}
+          onKeyDown={event => { if (event.key === 'Escape') setEditingAgent(null); }}
         >
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <h2 id="edit-agent-title" className="card-title" style={{ marginBottom: 12 }}>
@@ -697,6 +544,7 @@ export const AgentRosterPage: React.FC = () => {
                 <label htmlFor="edit-name">Name</label>
                 <input
                   id="edit-name"
+                  autoFocus
                   className="input"
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
@@ -805,6 +653,7 @@ export const AgentRosterPage: React.FC = () => {
           aria-modal="true"
           aria-labelledby="history-modal-title"
           onClick={() => setHistoryAgentId(null)}
+          onKeyDown={event => { if (event.key === 'Escape') setHistoryAgentId(null); }}
         >
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="card-header">
@@ -820,6 +669,7 @@ export const AgentRosterPage: React.FC = () => {
                 type="button"
                 className="btn btn-sm"
                 onClick={() => setHistoryAgentId(null)}
+                autoFocus
               >
                 Close
               </button>

@@ -40,6 +40,9 @@ public sealed record RunRecord
     public string? ErrorMessage { get; init; }
     public string? Output { get; init; }
     public string? AttentionNote { get; init; }
+    public bool StandupResultRead { get; init; }
+    public bool StandupFollowUpRead { get; init; }
+    public string? StandupActivityRead { get; init; }
     public required List<string> Logs { get; init; }
     public required List<RunEvent> Events { get; init; }
     public required List<ArtifactRecord> Artifacts { get; init; }

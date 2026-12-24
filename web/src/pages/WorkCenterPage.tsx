@@ -121,6 +121,8 @@ function ApprovalPanel({ approval }: { approval: RunApproval }) {
 export const WorkCenterPage: React.FC = () => {
   const {
     agents,
+    isStale,
+    connectionError,
     agentStatuses,
     availableAgents,
     runtimes,
@@ -135,6 +137,7 @@ export const WorkCenterPage: React.FC = () => {
     setSelectedRunId,
     setWorkFilters,
     openRunInWorkCenter,
+    watchRun,
     cancelRun,
     saveSchedule,
     toggleScheduleEnabled,
@@ -229,6 +232,13 @@ export const WorkCenterPage: React.FC = () => {
   const selectedCard = useRef<HTMLElement>(null);
   const selectedCurrentId = currentRuns.find(run => run.id === selectedRunId)?.id;
   useEffect(() => {
+    if (activeWorkTab !== 'active') return;
+    for (const run of currentRuns) {
+      if (run.id === selectedCurrentId || openTraces.includes(run.id)) watchRun(run);
+    }
+  }, [activeWorkTab, currentRuns, selectedCurrentId, openTraces, watchRun]);
+
+  useEffect(() => {
     if (activeWorkTab !== 'active' || !selectedCurrentId) return;
     selectedCard.current?.focus({ preventScroll: true });
     selectedCard.current?.scrollIntoView({ block: 'start' });
@@ -290,6 +300,10 @@ export const WorkCenterPage: React.FC = () => {
           new Date(a.nextOccurrenceAt).getTime() - new Date(b.nextOccurrenceAt).getTime()
       );
   }, [schedules, futureAgentFilter, futureTypeFilter]);
+
+  const canCreateTask = activeAgents.length > 0 && !connectionError;
+  const showToolbarAction = activeWorkTab === 'history' ||
+    (activeWorkTab === 'scheduled' ? schedules.length > 0 : currentRuns.length > 0);
 
   const openAssignment = () => {
     setFeedback(null);
@@ -451,7 +465,8 @@ export const WorkCenterPage: React.FC = () => {
 
       {selectedRunId && !runs.some(run => run.id === selectedRunId) && (
         <div role="alert" className="banner banner-warning">
-          This run was not found in this workspace.
+          {isStale ? 'This run was not in the last sync. Reconnect to check again.'
+            : 'This run was not found in this workspace.'}
           <button className="btn btn-sm" onClick={() => setSelectedRunId(null)}>Dismiss</button>
         </div>
       )}
@@ -490,12 +505,11 @@ export const WorkCenterPage: React.FC = () => {
           </button>
         </div>
 
-        <div className="row">
+        {canCreateTask && showToolbarAction && <div className="row">
           {activeWorkTab === 'scheduled' ? (
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={activeAgents.length === 0}
               onClick={() => openSchedule()}
             >
               <Plus size={14} aria-hidden="true" /> Schedule Task
@@ -504,13 +518,12 @@ export const WorkCenterPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={activeAgents.length === 0}
               onClick={openAssignment}
             >
               <Send size={13} aria-hidden="true" /> Assign Task
             </button>
           )}
-        </div>
+        </div>}
       </div>
 
       {activeWorkTab === 'active' && (
@@ -538,21 +551,20 @@ export const WorkCenterPage: React.FC = () => {
 
             {currentRuns.length === 0 ? (
               <div className="empty-state">
-                <h3>No tasks running right now</h3>
+                <h3>{isStale ? 'No active tasks at last sync' : 'No tasks running right now'}</h3>
                 <p>
-                  {availableAgents.length > 0
+                  {isStale ? 'Reconnect to check current activity.' : availableAgents.length > 0
                     ? 'Assign a new task or trigger a scheduled routine.'
-                    : 'No agents are ready to start a task immediately.'}
+                    : activeAgents.length ? 'No agents are ready to start a task immediately.'
+                    : agents.length ? 'Activate an agent in Agent Roster to start a task.'
+                    : 'Onboard your first agent in Agent Roster to start a task.'}
                 </p>
                 <div className="row" style={{ justifyContent: 'center' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={activeAgents.length === 0}
-                    onClick={openAssignment}
-                  >
-                    <Send size={14} aria-hidden="true" /> Assign Task
-                  </button>
+                  {canCreateTask && (
+                    <button type="button" className="btn btn-primary" onClick={openAssignment}>
+                      <Send size={14} aria-hidden="true" /> Assign Task
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn"
@@ -649,11 +661,12 @@ export const WorkCenterPage: React.FC = () => {
                               type="button"
                               className="btn btn-danger btn-sm"
                               onClick={async () => {
-                                const res = await cancelRun(run.id);
-                                setFeedback({
-                                  type: res.ok ? 'info' : 'danger',
-                                  text: res.message,
-                                });
+                                try {
+                                  const res = await cancelRun(run.id);
+                                  setFeedback({ type: res.ok ? 'info' : 'danger', text: res.message });
+                                } catch (error) {
+                                  setFeedback({ type: 'danger', text: error instanceof Error ? error.message : 'Could not confirm Stop. Check the latest run status.' });
+                                }
                               }}
                             >
                               <Square size={11} aria-hidden="true" /> Stop
@@ -799,7 +812,7 @@ export const WorkCenterPage: React.FC = () => {
             <div className="card-header">
               <div>
                 <h2 className="card-title">
-                  Available Agents ({availableAgents.length})
+                  Available Agents{isStale && ' at last sync'} ({availableAgents.length})
                 </h2>
                 <p className="card-subtitle">
                   Active teammates with a ready runner and no work in progress.
@@ -809,7 +822,7 @@ export const WorkCenterPage: React.FC = () => {
 
             {activeAgents.length === 0 ? (
               <div className="banner banner-warning">
-                <span>No active teammates available. Activate or onboard one in Agent Roster.</span>
+                <span>{isStale ? 'No active teammates at last sync.' : 'Activate or onboard a teammate in Agent Roster.'}</span>
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -851,6 +864,7 @@ export const WorkCenterPage: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={!!connectionError}
                           onClick={() => setAssignment(member)}
                         >
                           <Send size={12} aria-hidden="true" /> Assign Task
@@ -867,7 +881,7 @@ export const WorkCenterPage: React.FC = () => {
 
       {activeWorkTab === 'history' && (
         <>
-          <div className="card" style={{ padding: '14px 18px' }}>
+          {historicalRuns.length > 0 && <div className="card" style={{ padding: '14px 18px' }}>
             <div className="filter-bar">
               <div className="row" style={{ flex: 1, minWidth: 240 }}>
                 <div style={{ position: 'relative', flex: '1 1 200px', maxWidth: 280 }}>
@@ -944,7 +958,7 @@ export const WorkCenterPage: React.FC = () => {
                 </button>
               </div>
             </div>
-          </div>
+          </div>}
 
           {selectedOutsideFilter && (
             <div className="banner banner-info">
@@ -956,7 +970,8 @@ export const WorkCenterPage: React.FC = () => {
           )}
           {filteredHistoricalRuns.length === 0 && !selectedHistoricalRun ? (
             <div className="empty-state">
-              <h3>No historical runs match your filter</h3>
+              <h3>{historicalRuns.length ? 'No historical runs match your filter'
+                : isStale ? 'No finished runs at last sync' : 'No finished runs yet'}</h3>
               <p>
                 {historicalRuns.length === 0
                   ? 'Finished tasks will appear here with full timelines, logs, and artifacts.'
@@ -1038,7 +1053,7 @@ export const WorkCenterPage: React.FC = () => {
 
       {activeWorkTab === 'scheduled' && (
         <>
-          <div className="card" style={{ padding: '14px 18px' }}>
+          {schedules.length > 0 && <div className="card" style={{ padding: '14px 18px' }}>
             <div className="filter-bar">
               <div className="row">
                 <select
@@ -1078,23 +1093,26 @@ export const WorkCenterPage: React.FC = () => {
                 <strong>{filteredFutureSchedules.filter((s) => s.enabled).length}</strong> active
               </span>
             </div>
-          </div>
+          </div>}
 
           {filteredFutureSchedules.length === 0 ? (
             <div className="empty-state">
-              <h3>{schedules.length ? 'No schedules match these filters' : 'No tasks scheduled'}</h3>
-              <p>
-                Schedule a one-time future assignment or recurring routine so your agents stay
-                proactive.
-              </p>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={activeAgents.length === 0}
-                onClick={() => openSchedule()}
-              >
-                <Plus size={14} aria-hidden="true" /> Schedule Task
-              </button>
+              <h3>{schedules.length ? 'No schedules match these filters'
+                : isStale ? 'No schedules at last sync' : 'No tasks scheduled'}</h3>
+              {schedules.length > 0 ? (
+                <button type="button" className="btn"
+                  onClick={() => setWorkFilters({ scheduleAgent: 'all', scheduleType: 'all' })}>
+                  Clear Filters
+                </button>
+              ) : connectionError ? (
+                <p>Reconnect to check the latest schedules.</p>
+              ) : canCreateTask ? (
+                <button type="button" className="btn btn-primary" onClick={() => openSchedule()}>
+                  <Plus size={14} aria-hidden="true" /> Schedule Task
+                </button>
+              ) : (
+                <button type="button" className="btn" onClick={() => navigate('roster')}>Open Agent Roster</button>
+              )}
             </div>
           ) : (
             <div className="grid-cards">

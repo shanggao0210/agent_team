@@ -464,20 +464,114 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Null(await store.GetScheduleAsync(schedule.Id));
     }
 
-    [Fact]
-    public async Task Schedule_Api_Exposes_Browser_Timezone_And_Updates_In_Place()
+    private static WebApplication BuildWorkspaceApi(TaskOrchestratorService orch, SqliteDataStore store)
     {
-        var (orch, store) = await CreateOrchestratorAsync();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
         builder.Services.AddSingleton(orch);
         builder.Services.AddSingleton<AgentTeam.Core.Contracts.IDataStore>(store);
         builder.Services.AddSingleton<AgentTeam.Core.Contracts.IEventBus>(new InMemoryEventBus());
-        await using var app = builder.Build();
+        var app = builder.Build();
         var api = app.MapGroup("/api");
         api.MapWorkspaceEndpoints();
         api.MapScheduleEndpoints();
+        api.MapTaskAndRunEndpoints();
+        return app;
+    }
+
+    [Fact]
+    public async Task Standup_Reads_Are_Independent_Durable_And_Do_Not_Remove_History()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        await using var app = BuildWorkspaceApi(orch, store);
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/") };
+        var run = (await store.GetRunsAsync()).First(r => r.State == "completed" && r.AttentionNote != null);
+        var path = $"runs/{run.Id}/standup";
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"{path}/result/read", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"{path}/result/read", null)).StatusCode);
+        var snapshot = await client.GetFromJsonAsync<WorkspaceSnapshot>("state");
+        var saved = snapshot!.Runs.Single(r => r.Id == run.Id);
+        Assert.True(saved.StandupResultRead);
+        Assert.False(saved.StandupFollowUpRead);
+
+        await Task.WhenAll(
+            client.PutAsync($"{path}/follow-up/read", null),
+            client.PutAsJsonAsync($"runs/{run.Id}/rating", new { rating = 5 }));
+        var (reopened, _) = await CreateOrchestratorAsync();
+        var restored = (await reopened.GetSnapshotAsync()).Runs.Single(r => r.Id == run.Id);
+        Assert.True(restored.StandupResultRead);
+        Assert.True(restored.StandupFollowUpRead);
+        Assert.Equal(5, restored.ManagerRating);
+        Assert.Equal(run.Output, restored.Output);
+        Assert.Equal(run.AttentionNote, restored.AttentionNote);
+        Assert.Equal(run.Artifacts, restored.Artifacts);
+        Assert.Equal(HttpStatusCode.NotFound, (await client.PutAsync("runs/missing/standup/result/read", null)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Standup_Does_Not_Dismiss_Live_Work_As_Results_Or_Nonexistent_FollowUps()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        var failed = (await store.GetRunsAsync()).First(r => r.State == "failed");
+        var waiting = failed with { Id = "waiting", State = "waiting", EndedAt = null };
+        await store.UpsertRunAsync(waiting);
+        await using var app = BuildWorkspaceApi(orch, store);
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/runs/") };
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync("waiting/standup/result/read", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync($"{failed.Id}/standup/follow-up/read", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync($"{failed.Id}/standup/invalid/read", null)).StatusCode);
+        Assert.False((await store.GetRunAsync(waiting.Id))!.StandupResultRead);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync($"{failed.Id}/standup/result/read", null)).StatusCode);
+        var result = (await store.GetRunAsync(failed.Id))!;
+        Assert.True(result.StandupResultRead);
+        Assert.False(result.StandupFollowUpRead);
+        Assert.Equal("failed", result.State);
+    }
+
+    [Fact]
+    public async Task Standup_Activity_Read_Is_Bound_To_The_Exact_Watched_Update()
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var (box, request) = await EnrollAsync(orch, Profile);
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        var attempt = (await orch.PulseAsync(box.RuntimeId, new(Profile, [], true), default))!.Job!.Attempt;
+        await orch.ReportAsync(box.RuntimeId, new(attempt, 1, [new("started", "Ready")]), default);
+        var run = (await store.GetRunAsync(attempt.RunId))!;
+        await using var app = BuildWorkspaceApi(orch, store);
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/runs/") };
+        var path = $"{run.Id}/standup/activity/read";
+        var update = $"running:{run.Events[^1].Id}";
+        var mark = $"{path}?update={Uri.EscapeDataString(update)}";
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync(path, null)).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync(mark, null)).StatusCode);
+        clock.Now = clock.Now.AddSeconds(10);
+        Assert.Contains(attempt, (await orch.PulseAsync(box.RuntimeId, new(Profile, [attempt], false), default))!.Renewed);
+        var read = (await store.GetRunAsync(run.Id))!;
+        Assert.Equal(update, read.StandupActivityRead);
+        Assert.Equal(run.Events.Count, read.Events.Count);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PutAsync(mark, null)).StatusCode);
+        await orch.ReportAsync(box.RuntimeId, new(attempt, 2, [new("message", "Progress")]), default);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync(mark, null)).StatusCode);
+        var progress = (await store.GetRunAsync(run.Id))!;
+        Assert.Equal("Progress", progress.Events[^1].Summary);
+        Assert.NotEqual($"running:{progress.Events[^1].Id}", progress.StandupActivityRead);
+        await orch.ReportAsync(box.RuntimeId, new(attempt, 3, [new("completed", "Done", "Report")]), default);
+        var done = (await store.GetRunAsync(run.Id))!;
+        Assert.Equal("completed", done.State);
+        Assert.False(done.StandupResultRead);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsync($"{path}?update=completed:{done.Events[^1].Id}", null)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Schedule_Api_Exposes_Browser_Timezone_And_Updates_In_Place()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        await using var app = BuildWorkspaceApi(orch, store);
         await app.StartAsync();
         using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/") };
         var input = new CreateScheduleRequest
@@ -674,10 +768,14 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         var pulse = new RunnerPulse(Profile, [], true);
         var attempt = (await orch.PulseAsync(box.RuntimeId, pulse, default))!.Job!.Attempt;
         Assert.True((await orch.CancelRunAsync(attempt.RunId)).Ok);
-        Assert.Equal("cancelling", (await store.GetRunAsync(attempt.RunId))!.State);
+        var cancelling = (await store.GetRunAsync(attempt.RunId))!;
+        Assert.Equal("cancelling", cancelling.State);
+        Assert.True(await orch.MarkStandupReadAsync(cancelling.Id, "activity", $"cancelling:{cancelling.Events[^1].Id}"));
         Assert.Contains(attempt, (await orch.PulseAsync(box.RuntimeId, new(Profile, [attempt], false), default))!.Cancel);
         await orch.ReportAsync(box.RuntimeId, new(attempt, 1, [new("cancelled", "Stopped")]), default);
-        Assert.Equal("cancelled", (await store.GetRunAsync(attempt.RunId))!.State);
+        var cancelled = (await store.GetRunAsync(attempt.RunId))!;
+        Assert.Equal("cancelled", cancelled.State);
+        Assert.False(cancelled.StandupResultRead);
         var stale = await orch.StartTaskAsync(request);
         var claim = (await orch.PulseAsync(box.RuntimeId, pulse, default))!.Job!;
         clock.Now = clock.Now.AddSeconds(55);
@@ -897,10 +995,13 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal("waiting", waiting!.State);
         Assert.Equal("waiting", (await store.GetAgentAsync(request.AgentId))!.ExecutionState);
         Assert.Equal(action, waiting.Dispatch!.Approval!.Request);
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.MarkStandupReadAsync(waiting.Id, "activity", $"waiting:{waiting.Events[^1].Id}"));
         Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Too early", "Report")]), default));
         var changed = action with { Digest = new string('B', 64) };
         Assert.False(await orch.DecideApprovalAsync(attempt.RunId, new(changed, true), default));
         Assert.True(await orch.DecideApprovalAsync(attempt.RunId, new(action, true), default));
+        var approved = (await store.GetRunAsync(attempt.RunId))!;
+        Assert.True(await orch.MarkStandupReadAsync(approved.Id, "activity", $"waiting:{approved.Events[^1].Id}"));
         Assert.False(await orch.DecideApprovalAsync(attempt.RunId, new(action, false), default));
         Assert.Null(await orch.RequestApprovalAsync(id, changed, default));
         var (restarted, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
@@ -909,8 +1010,12 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal("running", (await store.GetRunAsync(attempt.RunId))!.State);
         var second = action with { Number = 2 };
         Assert.Null((await restarted.RequestApprovalAsync(id, second, default))!.Approved);
+        var next = (await store.GetRunAsync(attempt.RunId))!;
+        await Assert.ThrowsAsync<ArgumentException>(() => restarted.MarkStandupReadAsync(next.Id, "activity", $"waiting:{next.Events[^1].Id}"));
         Assert.False(await restarted.DecideApprovalAsync(attempt.RunId, new(action, true), default));
         Assert.True(await restarted.DecideApprovalAsync(attempt.RunId, new(second, false), default));
+        var rejected = (await store.GetRunAsync(attempt.RunId))!;
+        Assert.True(await restarted.MarkStandupReadAsync(rejected.Id, "activity", $"waiting:{rejected.Events[^1].Id}"));
         Assert.False((await restarted.RequestApprovalAsync(id, second, default))!.Approved);
         Assert.Null(await restarted.ReportAsync(id, new(attempt, 2, [new("completed", "Rejected", "Report")]), default));
         await restarted.ReportAsync(id, new(attempt, 2, [new("failed", "Rejected")]), default);

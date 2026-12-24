@@ -1,5 +1,6 @@
 import { EventSource as AuthorizedEventSource } from 'eventsource';
 import { apiFetch, hosted } from './hostedAccess';
+import { readApiResponse } from './response';
 import type {
   ActionRequest,
   AgentDefinition,
@@ -14,6 +15,7 @@ import type {
   RuntimeConnectivity,
   RuntimeInstance,
   ScheduleRecord,
+  StandupReadItem,
   TaskRecord,
 } from '../types/domain';
 import type {
@@ -98,23 +100,13 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       },
     });
 
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : undefined;
-    if (!res.ok) {
-      if (data && typeof data === 'object' && 'ok' in data) {
-        return data as T;
-      }
-      throw new Error(
-        (data && typeof data === 'object' && 'error' in data && String(data.error)) ||
-          `HTTP ${res.status} calling ${path}`
-      );
-    }
-    return data as T;
+    return await readApiResponse(res) as T;
   }
 
   async function requestWorkspace(path: string, init?: RequestInit) {
     const data = await requestJson<WorkspaceSnapshotDto>(path, init);
-    if (!data || ![data.agents, data.runtimes, data.tasks, data.runs, data.schedules, data.auditEvents].every(Array.isArray)) {
+    if (!data || typeof data !== 'object' || ('ok' in data && data.ok === false) ||
+        ![data.agents, data.runtimes, data.tasks, data.runs, data.schedules, data.auditEvents].every(Array.isArray)) {
       throw new Error('The API did not return a complete workspace. Refresh before trying again.');
     }
     return data;
@@ -202,6 +194,11 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       requestJson<StartTaskApiResult>(`/runs/${encodeURIComponent(runId)}/retry`, {
         method: 'POST',
       }),
+
+    markStandupRead: (runId: string, item: StandupReadItem) => {
+      const path = typeof item === 'string' ? `${item}/read` : `activity/read?update=${encodeURIComponent(item.activity)}`;
+      return requestJson<void>(`/runs/${encodeURIComponent(runId)}/standup/${path}`, { method: 'PUT' });
+    },
 
     rateRun: (runId: string, rating: number) =>
       requestJson<RunRecord>(`/runs/${encodeURIComponent(runId)}/rating`, {

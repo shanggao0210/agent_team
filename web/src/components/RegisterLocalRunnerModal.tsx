@@ -126,7 +126,9 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   onClose,
   onRegistered,
 }) => {
-  const { registerLocalRunner, verifyLocalRunner } = useAppStore();
+  const { registerLocalRunner, verifyLocalRunner, appMode, providerStatus } = useAppStore();
+  const demo = appMode === 'simulate';
+  const simulated = demo || providerStatus?.runnerExecutionMode === 'Simulated';
 
   const [step, setStep] = useState<RunnerWizardStep>(1);
   const [name, setName] = useState('');
@@ -148,16 +150,18 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [registering, setRegistering] = useState(false);
   const [checkResult, setCheckResult] = useState<PreflightCheckResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    if (registering) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, registering]);
 
   const trimmedName = name.trim();
   const trimmedLauncher = launcherCommand.trim();
@@ -213,13 +217,13 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
   const capabilities = useMemo(
     () => [
-      'Real task execution',
+      simulated ? 'Simulated tasks' : 'Real task execution',
       executionProtocol === 'acp' ? 'ACP JSON-RPC streaming' : 'JSONL event streaming',
       'Artifact export',
       'Cancellation',
       'Scheduled triggers',
     ],
-    [executionProtocol]
+    [executionProtocol, simulated]
   );
 
   const handleApplyPreset = (preset: RunnerPreset) => {
@@ -270,6 +274,8 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   };
 
   const handleRunPreflight = async () => {
+    setCheckResult(null);
+    setNotice(null);
     setChecking(true);
     try {
       const result = await verifyLocalRunner({
@@ -300,28 +306,36 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   };
 
   const handleRegister = async () => {
-    if (!trimmedName) return;
-    const created = await registerLocalRunner({
-      name: trimmedName,
-      connectionMode,
-      localBffUrl: connectionMode === 'local_bff' ? trimmedBffUrl : undefined,
-      launcherCommand: trimmedLauncher,
-      executionProtocol,
-      defaultWorkingDir: trimmedWorkDir,
-      artifactDir,
-      filesystemScope: filesystemScopeText,
-      defaultModel,
-      mcpPolicy,
-      agencyProfile: mcpPolicy === 'profile_only' ? trimmedProfile : undefined,
-      disableAutoUpdate,
-      sandboxShell,
-      maxConcurrentRuns,
-      runTimeoutMinutes,
-      labels: parsedLabels,
-      hostMetadata: checkResult?.hostMetadata,
-    });
-    onRegistered?.(created.name);
-    onClose();
+    if (registering || !checkResult?.ok) return;
+    setNotice(null);
+    setRegistering(true);
+    try {
+      const created = await registerLocalRunner({
+        name: trimmedName,
+        connectionMode,
+        localBffUrl: connectionMode === 'local_bff' ? trimmedBffUrl : undefined,
+        launcherCommand: trimmedLauncher,
+        executionProtocol,
+        defaultWorkingDir: trimmedWorkDir,
+        artifactDir,
+        filesystemScope: filesystemScopeText,
+        defaultModel,
+        mcpPolicy,
+        agencyProfile: mcpPolicy === 'profile_only' ? trimmedProfile : undefined,
+        disableAutoUpdate,
+        sandboxShell,
+        maxConcurrentRuns,
+        runTimeoutMinutes,
+        labels: parsedLabels,
+        hostMetadata: checkResult.hostMetadata,
+      });
+      onRegistered?.(created.name);
+      onClose();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not register the runner.');
+    } finally {
+      setRegistering(false);
+    }
   };
 
   return (
@@ -330,7 +344,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
       role="dialog"
       aria-modal="true"
       aria-labelledby="register-runner-title"
-      onClick={onClose}
+      onClick={registering ? undefined : onClose}
     >
       <div
         className="modal-panel modal-panel-wide"
@@ -342,14 +356,15 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
               Register Local PC Runner
             </h2>
             <p className="card-subtitle">
-              Guided 3-step flow: <strong>Configure → Verify → Register</strong>. Local mode runs on
-              the API machine. For outbound PC or Dev Box pairing, use the hosted application.
+              {demo ? 'Browser demo only. This won’t check your PC, credentials or Copilot installation.'
+                : 'Local mode checks the API machine. To pair another PC or Dev Box, use the hosted application.'}
             </p>
           </div>
           <button
             type="button"
             className="btn btn-ghost btn-sm"
             aria-label="Close register runner dialog"
+            disabled={registering}
             onClick={onClose}
           >
             <X size={18} aria-hidden="true" />
@@ -402,7 +417,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                           key={preset.id}
                           type="button"
                           className="btn btn-sm"
-                          style={{ padding: '4px 9px', fontSize: 11.5 }}
+                          style={{ padding: '4px 9px', fontSize: 12 }}
                           onClick={() => handleApplyPreset(preset)}
                         >
                           {preset.label}
@@ -501,7 +516,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       value={scopeOption}
                       onChange={(e) => setScopeOption(e.target.value as FilesystemScopeOption)}
                     >
-                      <option value="full_pc">Full Local PC (--allow-all-paths, MVP default)</option>
+                      <option value="full_pc">Full Local PC (--allow-all-paths)</option>
                       <option value="working_dir_only">Working Directory Only (-C)</option>
                     </select>
                   </div>
@@ -520,7 +535,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                       Advanced Settings (Protocol, Agency MCP &amp; Guardrails)
                     </span>
                     <span className="row" style={{ gap: 6 }}>
-                      <span className="muted" style={{ fontSize: 11.5 }}>
+                      <span className="muted">
                         {executionProtocol.toUpperCase()} · {formatMcpPolicyShort(mcpPolicy, trimmedProfile)} ·{' '}
                         {maxConcurrentRuns}×{runTimeoutMinutes}m
                       </span>
@@ -758,20 +773,21 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
 
                 <div className="desk-bubble" style={{ gap: 6 }}>
                   <div className="desk-bubble-label">
-                    <span>Per-Run Engine Invocation Preview (spawned by runner)</span>
+                    <span>{simulated ? 'Example only' : 'Command preview'}</span>
                     <span className="mono">{executionProtocol.toUpperCase()}</span>
                   </div>
-                  <pre className="code-block" style={{ margin: 0, fontSize: 11.5 }}>
+                  <pre className="code-block" style={{ margin: 0, fontSize: 12 }}>
                     {perRunInvocationPreview}
                   </pre>
                 </div>
 
                 <div className="banner banner-info">
                   <div>
-                    <strong>Pre-Flight &amp; Auto-Detection Check</strong>
+                    <strong>{demo ? 'Simulated check' : 'Pre-flight check'}</strong>
                     <div className="muted" style={{ color: 'inherit', marginTop: 2 }}>
-                      Checks <code>{trimmedLauncher}</code>, local Copilot configuration
-                      and <code>{trimmedWorkDir}</code> on the API machine.
+                      {demo ? 'Checks the launcher text and returns sample host data.'
+                        : <>Checks <code>{trimmedLauncher}</code>, local Copilot configuration
+                          and <code>{trimmedWorkDir}</code> on the API machine.</>}
                     </div>
                   </div>
                   <button
@@ -781,7 +797,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                     onClick={() => void handleRunPreflight()}
                   >
                     <Wrench size={14} aria-hidden="true" />{' '}
-                    {checking ? 'Checking PC…' : 'Verify on This PC'}
+                    {checking ? 'Checking…' : demo ? 'Run simulated check' : 'Verify on API machine'}
                   </button>
                 </div>
 
@@ -798,14 +814,14 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                         ))}
                       </ul>
                       <div className="muted" style={{ marginTop: 6, color: 'inherit' }}>
-                        Verified at {new Date(checkResult.checkedAt).toLocaleTimeString()}
+                        Checked at {new Date(checkResult.checkedAt).toLocaleTimeString()}
                       </div>
                     </div>
                   </div>
                 )}
 
                 <div className="row-between">
-                  <button type="button" className="btn" onClick={() => setStep(1)}>
+                  <button type="button" className="btn" disabled={checking} onClick={() => setStep(1)}>
                     Back to Configure
                   </button>
                   <button
@@ -827,7 +843,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
               <div className="form-grid">
                 <div className="banner banner-success">
                   <div>
-                    <strong>{trimmedName} is verified and ready to enroll</strong>
+                    <strong>{trimmedName} is ready to register{demo && ' in the browser demo'}</strong>
                     <div style={{ marginTop: 4 }}>
                       Engine: <span className="mono">{trimmedLauncher}</span> (
                       {executionProtocol.toUpperCase()}) · Policy:{' '}
@@ -837,7 +853,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   </div>
                 </div>
 
-                {checkResult?.hostMetadata && (
+                {!demo && checkResult?.hostMetadata && (
                   <div className="desk-bubble">
                     <div className="desk-bubble-label">
                       <span>Auto-Detected Host Telemetry</span>
@@ -854,11 +870,11 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 )}
 
                 <div className="row-between">
-                  <button type="button" className="btn" onClick={() => setStep(2)}>
+                  <button type="button" className="btn" disabled={registering} onClick={() => setStep(2)}>
                     Back
                   </button>
-                  <button type="button" className="btn btn-primary" onClick={handleRegister}>
-                    <Plus size={15} aria-hidden="true" /> Register Local Runner
+                  <button type="button" className="btn btn-primary" disabled={registering} onClick={handleRegister}>
+                    <Plus size={15} aria-hidden="true" /> {registering ? 'Registering…' : 'Register Local Runner'}
                   </button>
                 </div>
               </div>
@@ -874,10 +890,10 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 fontWeight: 700,
                 textTransform: 'uppercase',
                 letterSpacing: '0.05em',
-                fontSize: 11,
+                fontSize: 12,
               }}
             >
-              Live Runner Preview
+              Runner Preview
             </div>
             <div className="workstation-card">
               <div className="card-header" style={{ marginBottom: 0 }}>
@@ -887,7 +903,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                   </div>
                   <div>
                     <h3 className="card-title">{trimmedName || 'New Local Runner'}</h3>
-                    <p className="card-subtitle">Local PC · Copilot CLI wrapped by Agency</p>
+                    <p className="card-subtitle">{simulated ? 'Simulated tasks' : 'Local PC · Copilot CLI wrapped by Agency'}</p>
                   </div>
                 </div>
                 {checkResult?.ok ? (
@@ -965,7 +981,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                 </div>
               )}
 
-              {checkResult?.hostMetadata && (
+              {!demo && checkResult?.hostMetadata && (
                 <div className="desk-bubble" style={{ padding: '8px 10px' }}>
                   <div className="desk-bubble-label">
                     <span>Detected Host</span>

@@ -699,14 +699,14 @@ public sealed partial class TaskOrchestratorService
 
         // Transition to `cancelling` first (honest cancellation)
         var reqTs = UtcNow();
-        var cancellingRun = run with
+        var cancellingRun = await ChangeRunAsync(runId, latest => latest.State is "running" or "waiting" or "queued" ? latest with
         {
             State = "cancelling",
             CancelRequestedAt = reqTs,
-            Logs = [.. run.Logs, $"[{reqTs}] [orchestrator] Cancellation signal sent to {run.RuntimeId}; awaiting runner confirmation"]
-        };
-        if (!await _dataStore.TryUpdateRunAsync(cancellingRun, ct))
-            return new CancelRunResult { Ok = false, Message = "Run not found." };
+            Logs = [.. latest.Logs, $"[{reqTs}] [orchestrator] Cancellation signal sent to {latest.RuntimeId}; awaiting runner confirmation"]
+        } : null, ct);
+        if (cancellingRun is null)
+            return new CancelRunResult { Ok = false, Message = "Run changed. Refresh before cancelling." };
         await AuditAsync("run.cancel_requested", "run", runId, "Cancellation requested; awaiting runner confirmation", ct);
         await NotifyAsync("run_updated", runId, ct);
 
@@ -758,19 +758,69 @@ public sealed partial class TaskOrchestratorService
         }, null, ct, task.RepositoryBinding), ct);
     }
 
+    // Standup reads, ratings and cancellation must not overwrite concurrent progress or decisions.
+    private async Task<RunRecord?> ChangeRunAsync(string runId, Func<RunRecord, RunRecord?> change, CancellationToken ct)
+    {
+        var gate = _runLocks.GetOrAdd(runId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        var dispatchLocked = false;
+        try
+        {
+            var run = await _dataStore.GetRunAsync(runId, ct);
+            if (run is { Dispatch: not null, EndedAt: null })
+            {
+                await _dispatchGate.WaitAsync(ct);
+                dispatchLocked = true;
+                run = await _dataStore.GetRunAsync(runId, ct);
+            }
+            if (run is null) return null;
+            var updated = change(run);
+            if (updated is null || updated == run) return updated;
+            if (run is { Dispatch: not null, EndedAt: null })
+            {
+                updated = updated with { Revision = Revision() };
+                if (!await _dataStore.TryUpdateDispatchAsync(updated, run.Revision!, ct))
+                    throw new ArgumentException("The task changed. Check its latest update.");
+                return updated;
+            }
+            return await _dataStore.TryUpdateRunAsync(updated, ct) ? updated : null;
+        }
+        finally
+        {
+            if (dispatchLocked) _dispatchGate.Release();
+            gate.Release();
+        }
+    }
+
+    public async Task<bool> MarkStandupReadAsync(string runId, string item, string? update, CancellationToken ct = default)
+    {
+        var updated = await ChangeRunAsync(runId, run => item switch
+        {
+            "result" when run.State is "completed" or "failed" or "cancelled" or "interrupted"
+                => run with { StandupResultRead = true },
+            "follow-up" when run.State == "completed" && !string.IsNullOrWhiteSpace(run.AttentionNote)
+                => run with { StandupFollowUpRead = true },
+            "activity" when run.State is "queued" or "running" or "waiting" or "cancelling"
+                && run.Dispatch?.Approval is not { Approved: null, Consumed: false }
+                && update == $"{run.State}:{run.Events.LastOrDefault()?.Id}"
+                => run with { StandupActivityRead = update },
+            "activity" => throw new ArgumentException("Check the latest task update or respond to the pending approval first."),
+            _ => throw new ArgumentException("Only finished run results and existing follow-ups can be marked as read.")
+        }, ct);
+        if (updated is null) return false;
+        await NotifyAsync("run_updated", runId, ct);
+        return true;
+    }
+
     public async Task<RunRecord?> RateRunAsync(string runId, RateRunRequest req, CancellationToken ct = default)
     {
-        var run = await _dataStore.GetRunAsync(runId, ct);
-        if (run is null) return null;
-        if (run.Dispatch is not null && run.EndedAt is null) return null;
-
         var clamped = Math.Clamp(req.Rating, 1, 5);
-        var updated = run with
+        var updated = await ChangeRunAsync(runId, run => run.Dispatch is not null && run.EndedAt is null ? null : run with
         {
             ManagerRating = clamped,
             ManagerFeedback = req.Feedback ?? run.ManagerFeedback
-        };
-        if (!await _dataStore.TryUpdateRunAsync(updated, ct)) return null;
+        }, ct);
+        if (updated is null) return null;
         await AuditAsync("run.rated", "run", runId, $"Manager rated deliverable {clamped}/5", ct);
         await NotifyAsync("run_updated", runId, ct);
         return updated;

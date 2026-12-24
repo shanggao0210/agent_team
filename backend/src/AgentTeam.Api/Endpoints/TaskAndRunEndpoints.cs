@@ -43,6 +43,20 @@ public static class TaskAndRunEndpoints
             return updated is null ? Results.NotFound() : Results.Ok(updated);
         });
 
+        runs.MapPut("/{id}/standup/{item}/read", async (string id, string item, string? update, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+        {
+            try
+            {
+                return await orchestrator.MarkStandupReadAsync(id, item, update, ct)
+                    ? Results.NoContent()
+                    : Results.NotFound(new { error = "Run no longer exists." });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
         runs.MapGet("/{id}/artifacts/{artifactId}/download", async (
             string id,
             string artifactId,

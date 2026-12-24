@@ -1,9 +1,8 @@
 import React, { useState } from 'react';
 import {
   Activity,
-  CheckCircle2,
+  Cloud,
   Cpu,
-  Lock,
   Plus,
   Trash2,
   Wifi,
@@ -12,7 +11,7 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { RegisterLocalRunnerModal } from '../components/RegisterLocalRunnerModal';
-import { PairedRunners } from '../components/PairedRunners';
+import { Heartbeat, PairedRunners } from '../components/PairedRunners';
 import { ConnectivityBadge } from '../components/StatusBadge';
 import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
@@ -21,6 +20,12 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
   const {
     agents,
     runtimes,
+    appMode,
+    providerStatus,
+    connectionError,
+    isStale,
+    onboarding,
+    openOnboardWizard,
     isHostedBackend,
     registerLocalRunner,
     setRuntimeConnectivity,
@@ -29,6 +34,7 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
   } = useAppStore();
 
   const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [pairing, setPairing] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{
@@ -36,13 +42,16 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
     text: string;
   } | null>(null);
 
-  const mvpRuntimes = runtimes.filter((r) => r.isMvpSupported);
-  const futureRuntimes = runtimes.filter((r) => !r.isMvpSupported);
+  const registered = runtimes.filter((r) => r.isMvpSupported);
+  const simulated = appMode === 'simulate' || providerStatus?.runnerExecutionMode === 'Simulated';
+  const resume = onboarding === 'setup';
 
   const addSimulator = async () => {
     setRegistering(true);
+    setNotice(null);
     try {
       await registerLocalRunner({ name: 'Hosted simulator', hostedSimulation: true });
+      if (resume) openOnboardWizard();
     } catch (error) {
       setNotice({ type: 'danger', text: error instanceof Error ? error.message : 'Could not add simulator.' });
     } finally {
@@ -50,16 +59,17 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
     }
   };
 
+  const reportRunnerError = (error: unknown) => {
+    setNotice({ type: 'danger', text: error instanceof Error ? error.message : 'Could not update this runner.' });
+  };
+
   const handleCheckHealth = async (runtimeId: string) => {
     setCheckingId(runtimeId);
     try {
       const res = await checkRuntimeHealth(runtimeId);
-      if (res) {
-        setNotice({
-          type: res.check.ok ? 'success' : 'danger',
-          text: res.check.summary,
-        });
-      }
+      setNotice(res
+        ? { type: res.check.ok ? 'success' : 'danger', text: res.check.summary }
+        : { type: 'danger', text: 'This runner is no longer registered.' });
     } catch (err) {
       setNotice({
         type: 'danger',
@@ -81,28 +91,40 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
 
   if (isHostedBackend) {
     return (
-      <div className="page-content">
-        <PairedRunners />
-        <section className="card">
-          <h2 className="card-title">Hosted simulation</h2>
-          <p>
-            The simulator stores sample runs and artifacts in Azure. It never uses Copilot or a paired workspace.
-          </p>
-          {notice && <p role="alert">{notice.text}</p>}
-          {mvpRuntimes.some((r) => r.type === 'hosted_simulator') ? (
-            <p role="status">Hosted simulator registered. You can onboard agents in Agent Roster.</p>
-          ) : (
-            <button type="button" className="btn btn-primary" disabled={registering} onClick={() => void addSimulator()}>
-              {registering ? 'Adding simulator...' : 'Add hosted simulator'}
+      <div className="page-content environments">
+        {resume && !connectionError && <div className="banner banner-info">Your onboarding draft is waiting. Finish setup or resume it from the header.</div>}
+        <div className="grid-two">
+          <section className="card runner-choice">
+            <h2 className="card-title"><Cpu size={18} /> Run on my device</h2>
+            <p>Use real Copilot on a paired Windows PC or Dev Box with access to approved repositories.</p>
+            <button className="btn btn-primary" disabled={!!connectionError} onClick={() => setPairing(true)}>
+              <Plus size={15} /> Pair runner
             </button>
-          )}
-        </section>
+          </section>
+          <section className="card runner-choice">
+            <h2 className="card-title"><Cloud size={18} /> Try hosted simulation</h2>
+            <p>No installation. Use sample data stored in Azure, without Copilot or real repository access.</p>
+            {notice && <p role="alert">{notice.text}</p>}
+            {registered.some(r => r.type === 'hosted_simulator') ? (
+              <div className="row">
+                <span role="status">{isStale ? 'Simulator registered at last sync' : 'Simulator added'}</span>
+                {!connectionError && <button className="btn" onClick={openOnboardWizard}>{resume ? 'Resume onboarding' : 'Onboard Agent'}</button>}
+              </div>
+            ) : (
+              <button type="button" className="btn" disabled={registering || !!connectionError} onClick={addSimulator}>
+                {registering ? 'Adding simulator…' : 'Add hosted simulator'}
+              </button>
+            )}
+          </section>
+        </div>
+        <PairedRunners open={pairing} onClose={() => setPairing(false)} />
       </div>
     );
   }
 
   return (
-    <div className="page-content">
+    <div className="page-content environments">
+      {resume && !connectionError && <div className="banner banner-info">Your draft is waiting. Register or reconnect a runner, then resume onboarding.</div>}
       {notice && (
         <div
           className={`banner ${
@@ -125,56 +147,41 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
         </div>
       )}
 
-      <div className="banner banner-info">
-        <div className="row">
-          <Lock size={17} aria-hidden="true" />
-          <div>
-            <strong>Runtime-Type Pinning Policy:</strong> Once an agent is configured with a runtime
-            type (e.g., Local PC), it remains pinned to that type until manually changed—never
-            automatically switching across runtime types. Reassignment across multiple instances of
-            the <em>same</em> runtime type is supported.
-          </div>
-        </div>
-      </div>
-
-      {/* MVP Supported: Local PC Runners */}
       <section className="card" aria-label="Local PC Runners">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Local PC Runners (MVP Supported)</h2>
+            <h2 className="card-title">Local PC runners</h2>
             <p className="card-subtitle">
-              Backed by <strong>Copilot CLI wrapped by Agency</strong> with full local PC access
-              (subject to each agent's tool allowlist).
+              {simulated ? 'Simulated tasks only. No real Copilot execution.'
+                : 'Copilot runs through Agency on the API machine, using each agent’s allowed tools.'}
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => setShowRegisterModal(true)}
-          >
-            <Plus size={14} aria-hidden="true" /> Register Local Runner
-          </button>
-        </div>
-
-        {mvpRuntimes.length === 0 ? (
-          <div className="empty-state">
-            <Cpu size={28} aria-hidden="true" />
-            <h3>No Local PC runners registered yet</h3>
-            <p>
-              Register your PC’s <code>agency copilot</code> environment with a live pre-flight
-              check to start onboarding agents and executing local tasks.
-            </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => setShowRegisterModal(true)}
-            >
+          {registered.length > 0 && !connectionError && (
+            <button className="btn btn-primary btn-sm" onClick={() => setShowRegisterModal(true)}>
               <Plus size={14} aria-hidden="true" /> Register Local Runner
             </button>
+          )}
+        </div>
+
+        {registered.length === 0 ? (
+          <div className="empty-state">
+            <Cpu size={28} aria-hidden="true" />
+            <h3>{isStale ? 'No Local PC runners at last sync' : 'No Local PC runners registered yet'}</h3>
+            {!connectionError && (
+              <>
+                <p>
+                  {appMode === 'simulate' ? 'Register a demo runner to try onboarding.'
+                    : 'Register your PC and check the Agency installation before onboarding.'}
+                </p>
+                <button type="button" className="btn btn-primary" onClick={() => setShowRegisterModal(true)}>
+                  <Plus size={14} aria-hidden="true" /> Register Local Runner
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <div className="grid-cards">
-            {mvpRuntimes.map((rt) => {
+            {registered.map((rt) => {
             const assignedTeammates = agents.filter((a) => a.defaultRuntimeId === rt.id);
             return (
               <article key={rt.id} className="workstation-card">
@@ -182,12 +189,15 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                   <div>
                     <h3 className="card-title">{rt.name}</h3>
                     <p className="card-subtitle">
-                      {RUNTIME_TYPE_LABELS[rt.type]} · {rt.engine}
+                      {RUNTIME_TYPE_LABELS[rt.type]} · {simulated ? 'Simulated tasks' : rt.engine}
                     </p>
                   </div>
                   <ConnectivityBadge connectivity={rt.connectivity} />
                 </div>
 
+                <Heartbeat runtime={rt} />
+                <details>
+                  <summary>Advanced configuration and capabilities</summary>
                 <div className="runner-spec-grid">
                   <div className="runner-spec-cell">
                     <span className="roster-config-key">Connection</span>
@@ -197,12 +207,6 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                       ) : (
                         rt.endpoint
                       )}
-                    </div>
-                    <div className="muted">
-                      Heartbeat:{' '}
-                      {rt.lastHeartbeatAt
-                        ? new Date(rt.lastHeartbeatAt).toLocaleTimeString()
-                        : 'Never'}
                     </div>
                   </div>
 
@@ -260,7 +264,10 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                   </div>
                 )}
 
-                <div className="desk-bubble">
+                  {!simulated && <p className="muted">{rt.capabilities.join(' · ')}</p>}
+                  <p className="field-hint">Agents can switch between runners of the same type. They never switch types automatically.</p>
+                </details>
+                <div>
                   <div className="desk-bubble-label">
                     <span>Teammates stationed here ({assignedTeammates.length})</span>
                   </div>
@@ -284,14 +291,6 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                   )}
                 </div>
 
-                <div className="chip-list">
-                  {rt.capabilities.map((cap) => (
-                    <span key={cap} className="badge badge-success">
-                      <CheckCircle2 size={11} aria-hidden="true" /> {cap}
-                    </span>
-                  ))}
-                </div>
-
                 <div
                   className="row-between"
                   style={{ paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}
@@ -300,33 +299,28 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
-                      disabled={checkingId === rt.id}
+                      disabled={checkingId !== null}
                       onClick={() => void handleCheckHealth(rt.id)}
                     >
                       <Activity size={12} aria-hidden="true" />{' '}
-                      {checkingId === rt.id ? 'Checking…' : 'Check Health'}
+                      {checkingId === rt.id ? 'Checking…' : rt.connectivity === 'online' ? 'Check Health' : 'Reconnect runner'}
                     </button>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${rt.connectivity === 'online' ? '' : ''}`}
-                      onClick={() => void setRuntimeConnectivity(rt.id, 'online')}
-                    >
-                      <Wifi size={12} aria-hidden="true" /> Online
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${rt.connectivity === 'offline' ? 'btn-danger' : ''}`}
-                      onClick={() => void setRuntimeConnectivity(rt.id, 'offline')}
-                    >
-                      <WifiOff size={12} aria-hidden="true" /> Offline
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void setRuntimeConnectivity(rt.id, 'unknown')}
-                    >
-                      <HelpCircle size={12} aria-hidden="true" /> Unknown
-                    </button>
+                    <details>
+                      <summary>Troubleshooting</summary>
+                      <p className="field-hint">{appMode === 'simulate' ? 'Simulate connectivity changes.'
+                        : 'Check Agency sign-in and the working directory, then run a health check. Manual status changes do not start a runner.'}</p>
+                      <div className="row">
+                        <button className="btn btn-sm" onClick={() => setRuntimeConnectivity(rt.id, 'online').catch(reportRunnerError)}>
+                          <Wifi size={12} aria-hidden="true" /> Online
+                        </button>
+                        <button className="btn btn-sm" onClick={() => setRuntimeConnectivity(rt.id, 'offline').catch(reportRunnerError)}>
+                          <WifiOff size={12} aria-hidden="true" /> Offline
+                        </button>
+                        <button className="btn btn-sm" onClick={() => setRuntimeConnectivity(rt.id, 'unknown').catch(reportRunnerError)}>
+                          <HelpCircle size={12} aria-hidden="true" /> Unknown
+                        </button>
+                      </div>
+                    </details>
                   </div>
 
                   <button
@@ -334,7 +328,7 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
                     className="btn btn-danger btn-sm"
                     title={`Unregister ${rt.name}`}
                     aria-label={`Unregister ${rt.name}`}
-                    onClick={() => void handleDeleteRuntime(rt.id, rt.name)}
+                    onClick={() => handleDeleteRuntime(rt.id, rt.name).catch(reportRunnerError)}
                   >
                     <Trash2 size={12} aria-hidden="true" />
                   </button>
@@ -346,65 +340,16 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
         )}
       </section>
 
-      {/* Post-MVP Adapter Targets */}
-      <section className="card" aria-label="Future adapter targets">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Post-MVP Runtime Adapters (Not Connected)</h2>
-            <p className="card-subtitle">
-              MVP supports the Local PC runner only. These adapters are planned in sequence:
-              DevBox next, followed by AgentHive and Microsoft Scout.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid-cards">
-          {futureRuntimes.map((rt) => (
-            <article key={rt.id} className="adapter-blueprint">
-              <div className="card-header">
-                <div className="row">
-                  <Cpu size={16} aria-hidden="true" />
-                  <div>
-                    <h3 className="card-title">{rt.name}</h3>
-                    <p className="card-subtitle">{rt.availabilityLabel}</p>
-                  </div>
-                </div>
-                <span className="badge badge-neutral">Not Connected</span>
-              </div>
-
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 10 }}>
-                <div>
-                  <strong>Runtime Type:</strong> {RUNTIME_TYPE_LABELS[rt.type]}
-                </div>
-                <div style={{ marginTop: 4 }}>
-                  <strong>Engine:</strong> {rt.engine}
-                </div>
-                <div style={{ marginTop: 4 }}>
-                  <strong>Scope:</strong> {rt.filesystemScope}
-                </div>
-              </div>
-
-              <div className="chip-list">
-                {rt.unsupportedCapabilities.map((item) => (
-                  <span key={item} className="tool-chip">
-                    {item}
-                  </span>
-                ))}
-              </div>
-            </article>
-          ))}
-        </div>
-      </section>
-
       {showRegisterModal && (
         <RegisterLocalRunnerModal
           onClose={() => setShowRegisterModal(false)}
-          onRegistered={(runnerName) =>
+          onRegistered={(runnerName) => {
             setNotice({
               type: 'success',
-              text: `Registered "${runnerName}" as a verified Local PC runner.`,
-            })
-          }
+              text: `Registered "${runnerName}"${appMode === 'simulate' ? ' in the browser demo' : ''}.`,
+            });
+            if (resume) openOnboardWizard();
+          }}
         />
       )}
     </div>

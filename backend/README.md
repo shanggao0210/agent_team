@@ -67,7 +67,7 @@ $env:AzureResources__BlobStorage__ServiceUri = "https://<account>.blob.core.wind
 
 ## Delete an agent
 
-**Agent Roster → Delete** shows the affected counts and requires confirmation. Use **Archive** instead to keep the agent and its history for later restoration.
+**Agent Roster → More actions (…) → Delete** shows the affected counts and requires confirmation. Use **Archive** instead to keep the agent and its history for later restoration.
 
 `DELETE /api/agents/{id}` returns `409` while any run is queued, running, waiting for approval or cancelling. Finish or cancel that work first. A missing agent returns `404`. Successful deletion (`204`) removes the agent, versions, coaching notes, tasks, schedules (including paused schedules), runs, logs, timelines and stored artifacts. Related audit entries are replaced by an `agent.deleted` event. Browser Demo applies the same deletion to its own browser cache.
 
@@ -85,7 +85,7 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
    ```
 
    Copy the **entire** matching `backend\src\AgentTeam.Runner\bin\Release\net10.0\<RID>\publish` directory to the machine. Run as the signed-in user, not as administrator or a system service. Install `agency.exe` on PATH and verify local Copilot sign-in and folder trust first. The readiness check verifies the executable and directories, not account entitlement.
-2. In the hosted UI open **Execution Environments → Pair runner**, select **Local PC** or **Dev Box**, name it and create a code. Use the command shown in the dialog from the published folder. Verify the HTTPS API origin before entering the one-time code at the hidden prompt. Example:
+2. In the hosted UI open **Execution Environments → Run on my device → Pair runner**. Name the Local PC or Dev Box, choose permissions, and review the prerequisites and sharing policy before creating a code. Copy the command, replace example directories, and run it from the published folder. Verify the HTTPS API origin before entering the one-time code at the hidden prompt. Example:
 
    ```powershell
    .\agentteam-runner.exe pair https://YOUR-API-HOST/api devbox sample "C:\Work\Sample"
@@ -96,12 +96,12 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
 
    ```powershell
    .\agentteam-runner.exe status
-   .\agentteam-runner.exe run
+   .\agentteam-runner.exe run --restricted
    ```
 
-   **On Local PC, `run` enables local skills and automatically approves MCP calls, including writes, for every agent.** To keep the previous tool restrictions, start with `.\agentteam-runner.exe run --restricted` instead. Dev Box always runs restricted.
+   The wizard recommends `run --restricted` on Local PC. **Omitting `--restricted` on Local PC enables local skills and automatically approves MCP calls, including writes, for every agent.** Dev Box always runs restricted.
 
-   Leave the console open. No inbound ports, fixed workstation IP, cloud data-plane credentials or automatic machine startup are required. Idle runners long-poll over HTTPS. Use **Ctrl+C** to stop.
+   Leave the console open. The wizard refreshes automatically; select **Finish** after a healthy heartbeat arrives. **Reconnect runner** shows how to restart a stopped process on the device and monitors the heartbeat. No inbound ports, fixed workstation IP, cloud data-plane credentials or automatic machine startup are required. Idle runners long-poll over HTTPS. Use **Ctrl+C** to stop.
 4. Onboard a new agent, choose the paired instance, verify its heartbeat and explicitly grant runner tools. Use **Assign Task** or **Work Center → Scheduled** to choose a named workspace for assignments and schedules. Existing simulator agents remain simulator-only. For a first check, use restricted mode, fictional text and no tools. A real paired run uses the device's Copilot account and may consume credits.
 
 ### Local PC skills and MCP servers

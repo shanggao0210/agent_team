@@ -1,7 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readApiResponse } from '../src/api/response.ts';
 import { parseNavigation, runLink } from '../src/store/useNavigation.ts';
 import { nextOccurrence, scheduleWeekday } from '../src/utils/schedule.ts';
+
+test('unreadable API responses do not expose proxy content or parser diagnostics', async () => {
+  await assert.rejects(readApiResponse(new Response('{"agents":[')), /unreadable response/i);
+  for (const status of [200, 401, 502]) {
+    const response = new Response('<html>internal proxy details</html>', { status });
+    await assert.rejects(readApiResponse(response), error => {
+      assert.doesNotMatch(error.message, /html|proxy|JSON|Unexpected token/i);
+      assert.match(error.message, status === 401 ? /sign-in/ : status === 502 ? /502/ : /refresh/i);
+      return true;
+    });
+  }
+});
+
+test('structured action failures and empty successful deletes retain their API contracts', async () => {
+  const success = { ok: true, run: { id: 'new-run' } };
+  assert.deepEqual(await readApiResponse(Response.json(success)), success);
+  const failure = { ok: false, error: 'Runner is offline.' };
+  assert.deepEqual(await readApiResponse(Response.json(failure, { status: 409 })), failure);
+  await assert.rejects(readApiResponse(Response.json({ error: 'Schedule changed.' }, { status: 400 })), /Schedule changed/);
+  assert.equal(await readApiResponse(new Response(null, { status: 204 })), undefined);
+  assert.equal(await readApiResponse(new Response(null, { status: 200 })), undefined);
+});
 
 test('a run link round trips its ID without sharing search text, workspace options or a fragment', () => {
   const page = new URL('https://example.org/team/?view=work&tab=history&search=private#details');
