@@ -91,7 +91,7 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
    .\agentteam-runner.exe pair https://YOUR-API-HOST/api devbox sample "C:\Work\Sample"
    ```
 
-   Substitute `local_pc` for a PC. The alias `sample`, not the directory path, is advertised. The runner shares final Markdown reports with the paired API, including reports on failed checks. Only pair to a control plane authorized to receive these results. Pairing and approval must finish within 10 minutes. Never put the code in shell arguments, URLs or logs. If lost, revoke the invitation and create another.
+   Substitute `local_pc` for a PC. The alias `sample`, not the directory path, is advertised. A registered directory is still required for pairing but can be an empty folder. Registered workspace reports, including reports on failed checks, are shared with the paired API. Scratch reports stay local. Only pair to an authorized control plane. Pairing and approval must finish within 10 minutes. Never put the code in shell arguments, URLs or logs. If lost, revoke the invitation and create another.
 3. Compare the full fingerprint in the console and in the hosted UI. Reject a mismatch. Approve only the intended device, then run:
 
    ```powershell
@@ -99,19 +99,63 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
    .\agentteam-runner.exe run --restricted
    ```
 
-   The wizard recommends `run --restricted` on Local PC. **Omitting `--restricted` on Local PC enables local skills and automatically approves MCP calls, including writes, for every agent.** Dev Box always runs restricted.
+   V2 workers deny ambient Skills and MCPs on every start. `run` and `run --restricted` start with no managed integrations. Dev Box does not accept a capability file.
 
    Leave the console open. The wizard refreshes automatically; select **Finish** after a healthy heartbeat arrives. **Reconnect runner** shows how to restart a stopped process on the device and monitors the heartbeat. No inbound ports, fixed workstation IP, cloud data-plane credentials or automatic machine startup are required. Idle runners long-poll over HTTPS. Use **Ctrl+C** to stop.
-4. Onboard a new agent, choose the paired instance, verify its heartbeat and explicitly grant runner tools. Use **Assign Task** or **Work Center → Scheduled** to choose a named workspace for assignments and schedules. Existing simulator agents remain simulator-only. For a first check, use restricted mode, fictional text and no tools. A real paired run uses the device's Copilot account and may consume credits.
+4. Onboard a new agent, choose the paired instance, verify its heartbeat and explicitly grant runner tools. In **Assign Task** or **Work Center → Scheduled**, choose **Scratch** for repository-free work or a registered workspace for shared reports. Existing simulator agents remain simulator-only. For a first check, use restricted mode, fictional text and no tools. A real paired run uses the device's Copilot account and may consume credits.
 
 ### Local PC skills and MCP servers
 
-The startup choice applies to the whole worker, including existing pairings, scheduled tasks, reports and each development step. No re-pairing or task option is needed. To switch modes, let active work finish and restart the worker. `--restricted` must be supplied on **each** restricted start.
+**V2.0 upgrade:** Drain work, stop the worker, upgrade the hosted API/UI first, and replace the complete runner package. Restart without re-pairing. The first V2 heartbeat enables scratch and advertises an explicit inventory, including an empty one. It does not grant any tools to agents. A V2 registration cannot then heartbeat as a legacy worker. Review old agents and schedules: workers predating V2 may allow unmediated MCP writes.
 
-- Normal runs use the signed-in user's Agency and Copilot CLI configuration: personal and project skills, enabled plugins, configured skill directories, default and configured MCP servers, and the full built-in GitHub MCP toolset where available. VS Code-only integrations are not imported. Disabled tools, skills that disallow model invocation, organization policies, missing sign-ins and requests needing interactive consent can still prevent use.
-- The runner does not grant folder trust. Workspace MCPs depend on the CLI's trust rules for the actual working directory. Temporary worktrees may not inherit the source checkout's trust. Configure servers needed across checkouts at user level (for example, `~/.copilot/mcp-config.json`) rather than trusting the entire temporary directory.
-- **MCP actions use the server's credentials and permissions, outside Agent Roster grants and broker approvals.** Even a task with no runner tools can use an MCP to read data, post a message or change a work item. Review servers, plugins and queued work before starting. External writes are not rolled back on cancellation or failure; check the destination before retrying. Use restricted mode if this access is inappropriate.
-- Copilot's native tool list remains limited to task completion and, with `fs_read`, workspace view/search. Normal Local PC runs add `skill` and `mcp:*` to this list and auto-approve the listed tools. Direct shell and file writes remain denied; skills cannot grant them. Runner edits and checks still use the broker, and broker commits, pushes and PRs still require separate approvals.
+1. Create a trusted local JSON file outside all registered workspaces. For example, start with `C:\AgentTeam\capabilities.json` containing `{"servers":{"boards":{"organization":"skype"}}}`. Stop the worker and run:
+
+   ```powershell
+   .\agentteam-runner.exe inspect C:\AgentTeam\capabilities.json
+   ```
+
+   `inspect` and startup **launch** the configured servers as the Windows user and list tools, without calling them. Never load an untrusted file or project-provided server. Agency's built-in ADO proxy uses `agency mcp ado --organization skype --no-aec --transport stdio`, not Git-based organization detection. It requires sign-in and can contact Azure DevOps. The organization is the scope, not a project-level authorization boundary. Use an identity with only the necessary permissions.
+
+2. Use exact names from `inspect`. The following illustrates the optional settings; remove missing tools, directories and executables. Do not put credentials in the file or arguments.
+
+   ```json
+   {
+     "scratchReportDays": 30,
+     "skillRoots": ["C:\\AgentTeam\\Skills"],
+     "servers": {
+       "boards": {
+         "organization": "skype",
+         "read": ["wit_get_work_item", "wit_get_work_items_for_query"],
+         "approve": ["wit_update_work_item"]
+       },
+       "reference": {
+         "command": "C:\\TrustedTools\\reference-mcp.exe",
+         "arguments": ["--stdio"],
+         "read": ["lookup"]
+       }
+     }
+   }
+   ```
+
+   - Skill roots discover immediate `<name>\SKILL.md` files (64 KiB each, names of up to 64 letters, digits, underscores or hyphens). Only selected instructions are supplied to Copilot, not scripts or other files.
+   - Only Agency ADO or trusted local `.exe` stdio servers with fixed arguments are supported. No arbitrary HTTP endpoints. Servers inherit the local identity and environment. Trust the implementation, dependencies and its tool annotations, not just its name. Never label a general command, arbitrary API request or mutating operation as a read. `read` requires a read-only hint without a destructive hint, or a recognized Agency ADO query with no conflicting hint. Unclassified tools require `approve` or omission. Omitted tools are denied.
+   - Up to 16 servers, 128 total grants and 20,000 characters of identifiers. Only aliases, tool names, access modes, fingerprints and retention settings are advertised. Changes to a skill, executable, server arguments, tool definition or access mode can invalidate an agent grant. Restart after changing configuration; remove stale grants and explicitly review replacements in **Agent Roster**.
+
+3. Start the worker, confirm its inventory under **Execution Environments → Permissions and configuration**, then select the required grants during onboarding or editing. The safe test checks the heartbeat and grants, not a live query.
+
+   ```powershell
+   .\agentteam-runner.exe run --capabilities=C:\AgentTeam\capabilities.json
+   ```
+
+   For an ADO Manager, select only approved board queries and optionally a planning skill. Leave native grants unchecked. Choose **Scratch** and ask for a review of a known work item or query in the authorized project. To permit updates later, configure the specific operation under `approve` and grant it to the agent. Review the exact arguments and digest on the device before approving once in Work Center. The digest binds the attempt, workspace, operation number, tool fingerprint and arguments. Rejection, expiry or cancellation before execution stops the call. External changes already made cannot be rolled back; verify the destination before retrying.
+
+Each execution session has its own bounded context. Managed calls are proposed as JSON and executed by the runner, never by enabling ambient CLI tools. Each turn can start a new Copilot process. Up to 32 managed calls are allowed; results are text or structured JSON capped at 16,000 characters per call. Use focused queries. The execution timeout includes owner review.
+
+### Scratch reports and data boundaries
+
+`@scratch` is a reserved workspace for V2 tasks and schedules with **no repository selection and no native grants**. A new temporary directory is removed after execution, including cancellation. The worker keeps reports in `%LOCALAPPDATA%\AgentTeam\Runner\ScratchReports\<run-id>.md`. Startup and daily idle cleanup use the current runner policy (`scratchReportDays` 1–365, default 30); cleanup waits while the runner is stopped. This policy does not delete engineering reports, Copilot's own session data, logs or external service records.
+
+The API stores agent configuration, objectives, inputs, status, approval metadata and timing even for scratch runs. It does not receive scratch reports or tool results. Copilot and selected servers still process task data. **Local report does not mean offline execution.** Use only approved organizations, accounts and data. Choosing a registered workspace instead shares its report, which may include MCP-derived information.
 
 ### Development permissions and action profiles
 
@@ -274,9 +318,8 @@ Use one workspace alias for a directory containing 1–32 explicitly listed Git 
 
 - Pairing defaults to no native tool grants, one slot and a 30-minute execution limit. [Local PC skills and MCP servers](#local-pc-skills-and-mcp-servers) are controlled separately at startup. The pairing flags `--slots=1` through `--slots=4` and `--timeout=1` through `--timeout=120` set local ceilings; the stricter of local and hosted limits wins.
 - `--read` permits an agent granted `fs_read` to use Copilot view/search tools. Only the named workspace supplies `-C`; task context cannot select a directory. CLI permissions are **not** an OS filesystem sandbox. Review local Copilot settings, plugins, hooks and linked files. Do not use confidential inputs or credentials. File content and action diagnostics can be processed by Copilot.
-- **Report sharing is mandatory for PCs and Dev Boxes.** Open **Work Center → History**, select the run and open **Outputs & Artifacts**. The API requires a nonempty Markdown report before marking a run complete. If a final report is produced with unresolved checks or scripts, the run stays **failed**, publication stays blocked and the report includes the failed actions. If execution fails after acceptance without a final report, the runner generates a diagnostic with the failure reason and recorded actions, not the rejected proposal. Rejected assignments, cancellations and lease interruptions do not generate these reports. Update the API before the runner: older APIs reject reports on failed runs.
-- The runner saves the full result in `%LOCALAPPDATA%\AgentTeam\Runner\<run-id>.md`, applies best-effort redaction before upload and marks shared copies truncated to the 128 KiB UTF-8 limit. CLI stdout, stderr and transcripts are not uploaded as progress. Reports can still contain sensitive data.
-- **Existing pairings:** Let active work finish, stop the runner, upgrade the API/UI, then update and restart the runner. Its first heartbeat enables sharing without changing the device ID, grants or checkout trust. Older runners with sharing disabled cannot accept work. The generated command includes `--share-reports` for older clients; updated runners always share, even without the flag. Previously saved local reports are not uploaded retroactively.
+- **Report sharing is mandatory for registered workspace runs.** Open **Work Center → History**, select the run and open **Outputs & Artifacts**. The API requires a nonempty Markdown report before marking these runs complete. If a final report is produced with unresolved checks or scripts, the run stays **failed**, publication stays blocked and the report includes the failed actions. If execution fails after acceptance without a final report, the runner generates a diagnostic with the failure reason and recorded actions, not the rejected proposal. Rejected assignments, cancellations and lease interruptions do not generate these reports.
+- For registered workspaces the runner saves the full result in `%LOCALAPPDATA%\AgentTeam\Runner\<run-id>.md`, applies best-effort redaction before upload and marks shared copies truncated to the 128 KiB UTF-8 limit. CLI stdout, stderr and transcripts are not uploaded as progress. Reports can still contain sensitive data. `--share-reports` remains accepted for compatibility. See [scratch reporting](#scratch-reports-and-data-boundaries) for the local-only alternative.
 - For prompt-only or read-only registrations **without native actions or discovery**, stop the runner before changing its local mapping. Run `.\agentteam-runner.exe workspace add docs "C:\Work\Docs"` or `.\agentteam-runner.exe workspace remove docs`, then `run`. Keep at least one alias. Do not reuse an alias for a different directory while jobs or schedules reference it. Removed aliases cannot be claimed. To change permissions, revoke and pair anew.
 - Registration and pending progress are protected with Windows CurrentUser DPAPI. One registration is supported per Windows user on each machine. **Disable** blocks access until re-enabled; **Revoke** is permanent. Stop the runner and use `.\agentteam-runner.exe forget` to remove the local registration. Forgetting does not revoke the remote device or remove reports.
 - Offline assignments wait for up to 24 hours on the chosen instance. The server lease and heartbeat freshness expire after 90 seconds. Active heartbeats and small progress updates retry after a 10-second request timeout. If renewal fails, execution stops 65 seconds from the last acknowledged heartbeat's send time. For up to 20 more seconds the runner may deliver queued progress and the known result, or report an interruption. It cannot resume work or start another action in that window. The server still rejects expired attempts. Cancelling unclaimed work is immediate. Claimed work stays cancelling until the device confirms, finishes or loses its lease. Disable/revoke prevents further requests, not instantaneous termination on an unreachable machine.

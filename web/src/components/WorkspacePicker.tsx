@@ -1,9 +1,44 @@
+import { useState } from 'react';
 import type { RuntimeInstance, ScheduleRecord } from '../types/domain';
-import { reportSharingNotice } from '../utils/workspace';
+import { reportSharingNotice, SCRATCH } from '../utils/workspace';
+import { isManagedTool } from '../data/seed';
 
-export function WorkspacePicker({ runtime, schedule }: { runtime?: RuntimeInstance; schedule?: ScheduleRecord }) {
-  if (!runtime?.device) return null;
+export function WorkspacePicker({ runtime, schedule, grants }: {
+  runtime?: RuntimeInstance; schedule?: ScheduleRecord; grants: string[];
+}) {
+  if (!runtime?.device?.profile) return null;
   const initial = runtime.id === schedule?.runtimeId ? schedule : undefined;
+  const scratch = !!runtime.device.profile.managedTools && grants.every(isManagedTool);
+  if (!scratch && initial?.workspace !== SCRATCH) return <RegisteredWorkspace runtime={runtime} initial={initial} />;
+  return <SessionPicker key={`${runtime.id}:${initial?.id ?? ''}`} runtime={runtime} initial={initial} scratch={scratch} />;
+}
+
+interface WorkspaceProps { runtime: RuntimeInstance; initial?: ScheduleRecord }
+
+function SessionPicker({ runtime, initial, scratch }: WorkspaceProps & { scratch: boolean }) {
+  const [local, setLocal] = useState(!initial || initial.workspace === SCRATCH);
+  return <>
+    <label className="field">
+      Execution workspace
+      <select className="select" value={local ? SCRATCH : 'registered'} onChange={e => setLocal(e.target.value === SCRATCH)}>
+        <option value={SCRATCH} disabled={!scratch}>Scratch · no repository · local report</option>
+        <option value="registered">Registered workspace · shared report</option>
+      </select>
+    </label>
+    {local ? <>
+      <input type="hidden" name="workspace" value={SCRATCH} />
+      {!scratch && <span role="alert">Scratch requires a V2 runner and no native tool grants. Review this schedule before changing report sharing.</span>}
+      <span className="field-hint">
+        A temporary folder on {runtime.name} is removed after the task. Reports stay on the device for {runtime.device?.profile?.scratchReportDays ?? 30} days.
+        The objective, inputs, status and approval metadata are still hosted. Copilot and selected tools process task data.
+        {runtime.connectivity !== 'online' && ' The runner is unavailable. Work queues for up to 24 hours.'}
+      </span>
+    </> : <RegisteredWorkspace runtime={runtime} initial={initial?.workspace === SCRATCH ? undefined : initial} />}
+  </>;
+}
+
+function RegisteredWorkspace({ runtime, initial }: WorkspaceProps) {
+  if (!runtime.device) return null;
   const { profile, trustedRepositories } = runtime.device;
   if (profile?.repositories) {
     const repositories = profile.repositories.filter(repo =>

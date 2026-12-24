@@ -10,7 +10,7 @@ internal sealed class ActionDeniedException(string message) : InvalidOperationEx
 internal sealed class DevelopmentBroker(RunnerJob job, string workspace, ExecutionPolicy? policy,
     RunCommand run,
     Func<ActionRequest, CancellationToken, Task> requestApproval,
-    Func<string, CancellationToken, Task> milestone, IsolatedWorkspace? isolated = null)
+    Func<string, CancellationToken, Task> milestone, IsolatedWorkspace? isolated = null, Func<int>? nextApproval = null)
 {
     private sealed record Step(string Action, TextEdit? Edit = null, string? Report = null, string? Repository = null,
         string? Note = null, string[]? Targets = null, PullRequestDraft? PullRequest = null);
@@ -122,7 +122,7 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
 
     private async Task ApproveAsync(string? alias, string tool, string description, CancellationToken ct)
     {
-        var number = ++_number;
+        var number = nextApproval?.Invoke() ?? ++_number;
         var data = JsonSerializer.SerializeToUtf8Bytes(new { job.Attempt, job.Workspace, alias, number, tool, description });
         var digest = Convert.ToHexString(SHA256.HashData(data));
         if (tool == "create_pr")

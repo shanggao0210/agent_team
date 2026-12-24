@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Copy, X } from 'lucide-react';
-import { toolOptions } from '../data/seed';
+import { getToolLabel, toolOptions } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { DeviceAction, PairInvitation, PairRequest, RuntimeInstance } from '../types/domain';
 import { reportSharingNotice } from '../utils/workspace';
@@ -242,8 +242,16 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   <details>
                     <summary>Permissions and configuration</summary>
                     <p>{profile.platform} · Agency {profile.agencyVersion} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
-                    <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'Prompt-only'}</p>
-                    {rt.type === 'local_pc' && <p>Local skills and MCP tools are controlled separately at startup. Use --restricted to disable them.</p>}
+                    <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'No file access'}</p>
+                    {profile.managedTools ? <>
+                      <p>Scratch available · no repository · reports kept locally for {profile.scratchReportDays ?? 30} days</p>
+                      {rt.type === 'local_pc' && <>
+                        <p>Skills and MCP tools ({profile.managedTools.length}) · grant individually in Agent Roster.</p>
+                        {profile.managedTools.length ? <ul style={{ overflowWrap: 'anywhere' }}>
+                          {profile.managedTools.map(id => <li key={id}>{getToolLabel(id)}</li>)}
+                        </ul> : <p className="field-hint">Use <code>run --capabilities=FILE</code> with a trusted local configuration to enable tools.</p>}
+                      </>}
+                    </> : <p>Legacy runner. Upgrade for scratch workspaces and per-agent skill and MCP permissions.</p>}
                     <p className="field-hint">{reportSharingNotice(profile.shareReports)}</p>
                     {profile.executionProfile && <p>Native actions: <strong>{profile.executionProfile}</strong> · {profile.actions?.join(', ')}</p>}
                     <ProfileDependencies runtime={rt} />
@@ -357,8 +365,8 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 <div className="field-hint">
                   <strong>Requirements on this {request.type === 'devbox' ? 'Dev Box' : 'PC'}</strong>
                   <p>Install Agency, sign in to Copilot and open PowerShell in the published Windows runner folder. Use your regular Windows account and allow outbound HTTPS.</p>
-                  <p>Report sharing is required. Every completed run uploads a redacted Markdown report to Work Center. Redaction is best effort. Only use workspaces approved for sharing.</p>
-                  {request.type === 'local_pc' && <p>Use <code>run --restricted</code> on every start. Otherwise local skills and MCP tools are enabled for all agents, including automatically approved writes outside these permissions.</p>}
+                  <p>Registered workspace reports are shared in Work Center. Redaction is best effort. V2 scratch reports stay on the device. Task descriptions and inputs are always hosted.</p>
+                  {request.type === 'local_pc' && <p>V2 runs deny ambient tools. Use <code>inspect FILE</code> to review a trusted capability file before starting with <code>run --capabilities=FILE</code>.</p>}
                   {actions !== 'none' && <>
                     <p>Granted checks run automatically in the checkout. Project code can access files and services with your Windows permissions, even without an edit grant.</p>
                     {discover ? <>
@@ -386,10 +394,10 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   {!ready && <>
                     <p>On this device, check that Agency is signed in and the workspace is available. If the runner is stopped, start it from the published folder:</p>
                     <RunnerCommand command={selected.type === 'local_pc' ? '.\\agentteam-runner.exe run --restricted' : '.\\agentteam-runner.exe run'} />
-                    {selected.type === 'local_pc' && <p className="field-hint">Use --restricted on every start to keep local skills and MCP tools off. Without it, MCP actions including writes are automatically approved for all agents.</p>}
+                    {selected.type === 'local_pc' && <p className="field-hint">Restricted mode disables all skills and MCPs. On V2 use <code>run --capabilities=FILE</code> instead to advertise reviewed tools.</p>}
                     {!selected.device?.profile?.shareReports && <p role="alert">{reportSharingNotice(false)}</p>}
                   </>}
-                  {selected.device?.profile?.discoverRepositories && <p>Review and trust individual checkouts in Paired runners before assigning work.</p>}
+                  {selected.device?.profile?.discoverRepositories && <p>Review and trust individual checkouts in Paired runners before assigning repository work. Scratch tasks need no checkout.</p>}
                   <button className="btn btn-primary" disabled={!ready || busy} onClick={() => {
                     close();
                     if (onboarding === 'setup') openOnboardWizard();
@@ -400,7 +408,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 <p>On {request.name}, open PowerShell in the published runner folder. Check the API address and replace the example with a trusted directory.</p>
                 <RunnerCommand command={`.\\agentteam-runner.exe pair ${pairApi} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" --share-reports --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`} />
                 {discover && <p>Use a parent directory, not a single clone. After device approval start the runner, then review and trust individual checkouts.</p>}
-                <p>The pairing command sets the workspace permissions. Final reports are shared in Work Center → History → Outputs &amp; Artifacts.</p>
+                <p>The pairing command sets workspace permissions. Registered workspace reports are shared in Work Center → History → Outputs &amp; Artifacts. Scratch reports stay local.</p>
                 {actions === 'checks' && <p>Review the detected native commands before entering the code. Grant checks to agents only for trusted repositories.</p>}
                 {actions === 'profile' && <p>Replace the example profile with a trusted local JSON file. Review the commands before entering the code. Scripts, publishing and deployment require approval in Work Center.</p>}
                 <p>Enter this code only at the hidden prompt, never in the command. It expires at {new Date(invitation.expiresAt).toLocaleTimeString()}.</p>

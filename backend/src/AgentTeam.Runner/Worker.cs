@@ -11,8 +11,22 @@ using AgentTeam.Infrastructure.Local.Runners;
 namespace AgentTeam.Runner;
 
 internal sealed class Worker(Registration device, HttpClient client, string root, Func<RunnerProfile> getProfile,
-    Func<RunnerJob, string, bool, Action<RunnerNote>, string?, CancellationToken, Task<string>> execute)
+    InvokeCopilot execute, ManagedCatalog? catalog = null)
 {
+    private readonly ManagedCatalog _catalog = catalog ?? new();
+    private string ScratchReports => Path.Combine(root, "ScratchReports");
+
+    internal void PruneScratchReports(DateTime utcNow)
+    {
+        if (!Directory.Exists(ScratchReports)) return;
+        if (File.GetAttributes(ScratchReports).HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("Scratch report directory cannot be a link.");
+        foreach (var file in new DirectoryInfo(ScratchReports).EnumerateFiles("*.md"))
+            if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "D", out _) &&
+                !file.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
+                file.LastWriteTimeUtc <= utcNow.AddDays(-_catalog.ScratchReportDays)) file.Delete();
+    }
+
     internal sealed class Active : IDisposable
     {
         public readonly CancellationTokenSource Delivery;
@@ -63,8 +77,14 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             }
 
             RunnerProfile? profile = null;
+            var nextPrune = DateTime.MinValue;
             while (!stop.IsCancellationRequested)
             {
+                if (_active.Count == 0 && DateTime.UtcNow >= nextPrune)
+                {
+                    PruneScratchReports(DateTime.UtcNow);
+                    nextPrune = DateTime.UtcNow.AddDays(1);
+                }
                 foreach (var done in _active.Where(a => a.Work.IsCompleted).ToArray())
                 {
                     await done.Work;
@@ -75,7 +95,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 if (profile == null || device.Policy == null && device.Discovery == null || _active.Count == 0)
                 {
                     var previous = profile;
-                    profile = getProfile();
+                    profile = getProfile() with { ManagedTools = _catalog.Grants, ScratchReportDays = _catalog.ScratchReportDays };
                     if (device.Discovery is { } discovery)
                     {
                         var workspace = device.Workspaces.Values.Single();
@@ -179,10 +199,13 @@ internal sealed class Worker(Registration device, HttpClient client, string root
 
         try
         {
-            if (job.Type != device.Type || !device.Workspaces.TryGetValue(job.Workspace, out var path) ||
-                !profile.Allows(job.Tools) || !profile.AllowsRepositories(job.Repositories) ||
-                profile.Binding(job.Repositories) != job.RepositoryBinding || job.TimeoutMinutes is < 1 or > 120 ||
-                !Directory.Exists(path) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+            var scratch = job.Workspace == RunnerProfile.Scratch;
+            var path = device.Workspaces.GetValueOrDefault(job.Workspace);
+            if (job.Type != device.Type || !profile.Allows(job.Tools) || job.TimeoutMinutes is < 1 or > 120 ||
+                profile.Binding(job.Repositories) != job.RepositoryBinding ||
+                (scratch ? !profile.AllowsScratch(job.Tools, job.Repositories) :
+                    !profile.AllowsRepositories(job.Repositories) || !Directory.Exists(path) ||
+                    File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint)))
             {
                 await Report(new("failed", "Assignment rejected by local workspace or tool policy."));
                 File.Delete(journal);
@@ -192,12 +215,14 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Min(job.TimeoutMinutes, device.TimeoutMinutes)));
             using var running = CancellationTokenSource.CreateLinkedTokenSource(lease, active.Cancel.Token, timeout.Token);
             var events = Channel.CreateBounded<RunnerNote>(64);
-            const string cleanupWarning = "Cleanup warning: a temporary checkout or its directory may remain. Check the runner console and git worktree list before retrying.";
+            var cleanupWarning = scratch ? "Cleanup warning: a temporary scratch directory may remain. Check the runner console." :
+                "Cleanup warning: a temporary checkout or its directory may remain. Check the runner console and git worktree list before retrying.";
             var cleanupFailed = false;
             async Task<RunnerNote> Run()
             {
                 DevelopmentBroker? broker = null;
                 IsolatedWorkspace? isolated = null;
+                DirectoryInfo? temporary = null;
                 string? report = null;
                 string? failure = null;
                 try
@@ -206,25 +231,35 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     var omitted = 0;
                     void Publish(RunnerNote note)
                     {
+                        if (scratch)
+                            note = note.Kind == "tool_called" ? new("tool_called", "Runner invoked a permitted tool.") :
+                                new("message", "Copilot session progressed.");
                         if (!events.Writer.TryWrite(note)) omitted++;
                     }
-                    if (device.Discovery != null || device.Policy?.Repositories != null || job.Tools.Any(t => t != "fs_read"))
+                    var session = new ExecutionSession(job, _catalog, execute, Publish, RequestApprovalAsync);
+                    var native = job.Tools.Where(t => !RunnerActions.IsManaged(t)).ToArray();
+                    if (scratch)
                     {
+                        if (device.Workspaces.Values.Any(w => WorkspaceFiles.Within(w, Path.GetTempPath())))
+                            throw new ActionDeniedException("TEMP must be outside registered workspaces.");
+                        temporary = Directory.CreateTempSubdirectory("at-scratch-");
+                        WorkspaceFiles.CheckRoot(temporary.FullName, root, null);
+                        report = await session.AskAsync(temporary.FullName, null, running.Token);
+                    }
+                    else if (device.Discovery != null || device.Policy?.Repositories != null || native.Any(t => t != "fs_read"))
+                    {
+                        ArgumentNullException.ThrowIfNull(path);
                         WorkspaceFiles.CheckRoot(path, root, device.Discovery?.Overrides);
                         if (job.Tools.Contains("git_commit")) isolated = new IsolatedWorkspace(path, root);
                         var policy = device.Discovery == null ? device.Policy :
                             await device.Discovery.ResolveAsync(path, profile, job.Repositories!, job.Tools.Any(RunnerActions.IsCheck),
                                 running.Token, isolated);
-                        broker = new DevelopmentBroker(job, path, policy, isolated?.Run ?? ActionProcess.ForWorkspace(path),
-                            RequestApprovalAsync, (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask(), isolated);
-                        // Only native reads go to the CLI. Local MCP permissions are separate from broker grants.
-                        (report, failure) = await broker.RunAsync((checkout, prompt, ct) => execute(job with
-                        {
-                            Attempt = job.Attempt with { RunId = Guid.NewGuid().ToString() },
-                            Tools = job.Tools.Contains("fs_read") ? ["fs_read"] : []
-                        }, checkout, device.AllowRead, Publish, prompt, ct), running.Token);
+                        broker = new DevelopmentBroker(job with { Tools = native }, path, policy, isolated?.Run ?? ActionProcess.ForWorkspace(path),
+                            RequestApprovalAsync, (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask(),
+                            isolated, session.NextApproval);
+                        (report, failure) = await broker.RunAsync(session.AskAsync, running.Token);
                     }
-                    else report = await execute(job, path, device.AllowRead, Publish, null, running.Token);
+                    else report = await session.AskAsync(path!, null, running.Token);
                     running.Token.ThrowIfCancellationRequested();
                     if (omitted > 0)
                         await events.Writer.WriteAsync(new("message", $"{omitted} progress updates coalesced during backpressure."), running.Token);
@@ -246,7 +281,8 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     failure = ex.Message;
                 }
                 catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or ArgumentException or
-                    InvalidOperationException or JsonException or HttpRequestException)
+                    InvalidOperationException or JsonException or HttpRequestException or ModelContextProtocol.McpException or
+                    TimeoutException or OperationCanceledException)
                 {
                     Console.Error.WriteLine($"Execution failed: {ex.GetType().Name}: {ex.Message}");
                     failure = $"Local execution failed ({ex.GetType().Name}). Check the runner console, profile, permissions and workspace.";
@@ -254,6 +290,15 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 finally
                 {
                     events.Writer.TryComplete();
+                    if (temporary != null)
+                    {
+                        try { await new TemporaryDirectoryCleanup().DeleteAsync(temporary.FullName, temporary.FullName, recursive: true); }
+                        catch (Exception ex) when (ex is ActionDeniedException or IOException or UnauthorizedAccessException)
+                        {
+                            cleanupFailed = true;
+                            Console.Error.WriteLine($"Cleanup warning for {temporary.FullName}: {ex.Message}");
+                        }
+                    }
                     if (isolated != null)
                     {
                         // Disposal must not replace an execution failure, cancellation or successful publication.
@@ -276,9 +321,11 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                         $"No final Copilot report was received. {advice}" + broker?.ActionSummary();
                 }
                 if (cleanupFailed) report = $"> {cleanupWarning}\n\n{report}";
-                var local = Path.Combine(root, $"{job.Attempt.RunId}.md");
+                var local = Path.Combine(scratch ? ScratchReports : root, $"{job.Attempt.RunId}.md");
                 try
                 {
+                    if (scratch && Directory.CreateDirectory(ScratchReports).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        throw new IOException("Scratch report directory cannot be a link.");
                     await File.WriteAllTextAsync(local, report, delivery);
                     Console.WriteLine($"Report saved: {local}");
                 }
@@ -287,6 +334,9 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     Console.Error.WriteLine($"Report save failed: {ex.Message}");
                     return new("failed", "Could not save the local report. Check the runner console and data directory.");
                 }
+                if (scratch) return failure == null
+                    ? new("completed", "Report saved locally on the runner. No report uploaded.")
+                    : new("failed", "Scratch execution failed. Review the local report on the runner.");
                 return FinalReport(report, failure);
             }
             var execution = Run();

@@ -371,6 +371,12 @@ public sealed partial class TaskOrchestratorService
             };
         }
 
+        if (req.AllowedTools.Any(RunnerActions.IsManaged))
+            return new TestAgentConfigResult
+            {
+                Ok = false, RuntimeName = runtime.Name, CheckedAt = UtcNow(),
+                Summary = "Managed tools require a paired runner.", Details = ["Choose a paired Local PC."]
+            };
         if (_adapters.TryGetValue(AdapterType(runtime), out var adapter))
         {
             return await adapter.ValidateAsync(runtime, req.AllowedTools, req.AgentName, ct);
@@ -432,9 +438,11 @@ public sealed partial class TaskOrchestratorService
         }
 
         var paired = runtime.Device is not null;
+        if (!paired && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
+            return new() { Ok = false, Error = "Scratch tasks and managed tools require a paired runner." };
         if (paired)
         {
-            var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories);
+            var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories, agent.AllowedTools);
             if (error is not null) return new StartTaskResult { Ok = false, Error = error };
             if ((schedule?.RepositoryBinding ?? retryBinding) is { } expected &&
                 runtime.Device!.Profile!.Binding(req.Repositories) != expected)
@@ -489,7 +497,8 @@ public sealed partial class TaskOrchestratorService
             RuntimeId = runtime.Id,
             RuntimeType = runtime.Type,
             State = "queued",
-            Dispatch = paired ? new Dispatch(_clock.GetUtcNow().AddHours(24)) : null,
+            Dispatch = paired ? new Dispatch(_clock.GetUtcNow().AddHours(24),
+                LocalReportOnly: req.Workspace == RunnerProfile.Scratch) : null,
             Revision = paired ? Revision() : null,
             StartedAt = ts,
             Logs =
@@ -865,12 +874,14 @@ public sealed partial class TaskOrchestratorService
         var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
         if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
             throw new ArgumentException("Schedule must match the agent's runtime type.");
+        if (runtime.Device == null && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
+            throw new ArgumentException("Scratch tasks and managed tools require a paired runner.");
         if (Hosted || runtime.Device is not null)
         {
             await ValidateBindingAsync(agent.RuntimeType, runtime.Id, agent.AllowedTools, ct);
             if (runtime.Device is not null)
             {
-                var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories);
+                var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories, agent.AllowedTools);
                 if (error is not null) throw new ArgumentException(error);
                 if (previous?.RepositoryBinding is { } binding && previous.RuntimeId == runtime.Id &&
                     runtime.Device.Profile!.Binding(previous.Repositories) != binding)

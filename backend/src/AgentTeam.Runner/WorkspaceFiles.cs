@@ -5,6 +5,38 @@ namespace AgentTeam.Runner;
 
 internal sealed record TextEdit(string Path, string OldText, string NewText);
 
+internal sealed class TemporaryDirectoryCleanup
+{
+    private int _remainingDeleteDelayMs = 15_000;
+
+    internal async Task DeleteAsync(string root, string path, bool recursive = false)
+    {
+        const int sharingViolation = unchecked((int)0x80070020);
+        const int lockViolation = unchecked((int)0x80070021);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint) ||
+                    File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                    throw new ActionDeniedException("Refusing to remove a linked temporary directory.");
+                Directory.Delete(path, recursive);
+                return;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Windows may hold a working directory open after Git or Copilot has exited.
+                if (attempt >= 6 && ex.HResult is not (sharingViolation or lockViolation)) throw;
+                var delay = Math.Min(_remainingDeleteDelayMs, attempt < 6 ? 50 << attempt : 500);
+                if (delay == 0) throw;
+                _remainingDeleteDelayMs -= delay;
+                await Task.Delay(delay);
+            }
+        }
+    }
+}
+
 internal static class WorkspaceFiles
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);

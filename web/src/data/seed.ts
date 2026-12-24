@@ -100,6 +100,9 @@ const pairedLabels: Record<string, string> = {
 };
 
 export function getToolLabel(toolId: string): string {
+  const [kind, alias, name, access] = toolId.split(':');
+  if (kind === 'skill') return `Skill: ${alias}`;
+  if (kind === 'mcp') return `${alias} / ${name} · ${access === 'read' ? 'Read only' : 'Approval required'}`;
   if (toolId.startsWith('script:')) return `Script: ${toolId.slice(7)}`;
   return AVAILABLE_TOOLS.find((t) => t.id === toolId)?.name ?? pairedLabels[toolId] ?? toolId;
 }
@@ -107,12 +110,19 @@ export function getToolLabel(toolId: string): string {
 export function toolOptions(runtime?: RuntimeInstance): ToolOption[] {
   if (!runtime?.device) return AVAILABLE_TOOLS;
   const profile = runtime.device.profile;
-  if (!profile?.allowRead) return [];
-  const ids = ['fs_read', ...(profile.allowWrite ? ['fs_write'] : []), ...(profile.actions ?? [])];
+  if (!profile) return [];
+  const ids = [
+    ...(profile.managedTools ?? []),
+    ...(profile.allowRead ? ['fs_read', ...(profile.allowWrite ? ['fs_write'] : []), ...(profile.actions ?? [])] : []),
+  ];
   return ids.map((id) => ({
     id, name: getToolLabel(id), supportedInMvp: true,
-    category: id.startsWith('fs_') ? 'filesystem' : id.startsWith('git_') ? 'git' : 'shell',
-    description: id === 'fs_read' ? 'Read and search the selected workspace.'
+    category: id.startsWith('skill:') ? 'skill' : id.startsWith('mcp:') ? 'mcp'
+      : id.startsWith('fs_') ? 'filesystem' : id.startsWith('git_') ? 'git' : 'shell',
+    description: id.startsWith('skill:') ? 'Load local SKILL.md instructions only. No scripts or extra tool access.'
+      : id.startsWith('mcp:') ? (id.split(':')[3] === 'read' ? 'MCP read using the runner account.'
+        : 'MCP call requires one-time owner approval. Review arguments on the runner.')
+      : id === 'fs_read' ? 'Read and search the selected workspace.'
       : id === 'fs_write' ? 'Create and edit text files in the workspace without prompting.'
       : id === 'git_read' ? 'Inspect local Git status and change statistics.'
       : ['build_project', 'run_tests', 'run_lint'].includes(id) ? 'Automatically run project code in the checkout with the runner user’s Windows permissions.'
@@ -127,7 +137,11 @@ const prerequisites: Record<string, string> = {
 };
 
 export function missingPrerequisite(id: string, grants: string[]) {
-  return id !== 'fs_read' && !grants.includes(prerequisites[id] ?? 'fs_read');
+  return !isManagedTool(id) && id !== 'fs_read' && !grants.includes(prerequisites[id] ?? 'fs_read');
+}
+
+export function isManagedTool(id: string) {
+  return id.startsWith('skill:') || id.startsWith('mcp:');
 }
 
 export function toggleTool(grants: string[], id: string, paired: boolean) {
@@ -135,6 +149,7 @@ export function toggleTool(grants: string[], id: string, paired: boolean) {
   const remaining = grants.filter(t => t !== id);
   if (!paired) return remaining;
   return remaining.filter(t => {
+    if (isManagedTool(t)) return true;
     while (t !== 'fs_read') {
       t = prerequisites[t] ?? 'fs_read';
       if (!remaining.includes(t)) return false;

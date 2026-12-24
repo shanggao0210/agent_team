@@ -592,8 +592,17 @@ export const AgentRosterPage: React.FC = () => {
               <div className="field">
                 <label>{editingAgent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Tool Allowlist'}</label>
                 {editingRuntime?.device?.profile?.allowRead && (
-                  <span className="field-hint">Read is required for other grants. Edits and native checks run automatically. Checks can execute project code as the Windows user. Scripts, Git writes and deployments require approval. Grant edit, commit, push and PR in order.</span>
+                  <span className="field-hint">Filesystem Read is required for native grants. Edits and native checks run automatically. Checks can execute project code as the Windows user. Scripts, Git writes and deployments require approval. Grant edit, commit, push and PR in order.</span>
                 )}
+                {editingRuntime?.device && <span className="field-hint">
+                  {editingRuntime.device.profile?.managedTools
+                    ? 'Unselected tools are denied. Skills and MCPs need no filesystem access. Omit native grants for scratch tasks with local-only reports.'
+                    : 'Legacy runner: upgrade before relying on per-agent skill and MCP permissions.'}
+                </span>}
+                {editingRuntime?.device && editTools.filter(id => !editOptions.some(t => t.id === id)).map(id =>
+                  <button type="button" className="btn btn-sm" key={id} onClick={() => setEditTools(prev => toggleTool(prev, id, true))}>
+                    Remove changed or unavailable grant: {getToolLabel(id)}
+                  </button>)}
                 <div className="row">
                   {!editOptions.length && <span>Prompt-only</span>}
                   {editOptions.map((tool) => {
@@ -616,7 +625,7 @@ export const AgentRosterPage: React.FC = () => {
                           disabled={!!editingRuntime?.device && missingPrerequisite(tool.id, editTools)}
                           onChange={() => setEditTools(prev => toggleTool(prev, tool.id, !!editingRuntime?.device))}
                         />
-                        {editingRuntime?.device ? tool.name : tool.id}
+                        <span style={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{editingRuntime?.device ? tool.name : tool.id}</span>
                       </label>
                     );
                   })}

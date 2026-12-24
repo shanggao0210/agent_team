@@ -412,7 +412,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {runtimePicker}
                   <span className="field-hint">
                     {demo ? 'This runner and its tools are simulated in the browser.' : profile
-                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.allowRead ? 'Select Filesystem Read to enable other grants.' : 'Prompt-only.'} ${reportSharingNotice(profile.shareReports)}`
+                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.managedTools ? 'Scratch reports stay local.' : ''} ${reportSharingNotice(profile.shareReports)}`
                       : isHostedSimulation
                       ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
                       : 'Local PC access depends on this runner’s configuration and the tools you grant.'}
@@ -424,9 +424,14 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {!simulation && !isHostedBackend && <p className="field-hint">
                     Suggested: {generateAgentDraftFromPrompt(prompt).suggestedTools.map(getToolLabel).join(', ')}. Select tools to grant access.
                   </p>}
-                  {profile && selectedRunner?.type === 'local_pc' && <p className="field-hint">
-                    Start with --restricted to disable local skills and MCP tools. Otherwise MCP calls, including writes, are automatically approved outside these grants.
+                  {profile && <p className="field-hint">
+                    {profile.managedTools ? 'Unselected tools are denied. Grant only skills and MCP tools for repository-free tasks. Filesystem Read enables native grants and requires a registered workspace.'
+                      : 'Legacy runner: upgrade before relying on per-agent skill and MCP permissions.'}
                   </p>}
+                  {profile && draftTools.filter(id => !tools.some(t => t.id === id)).map(id =>
+                    <button type="button" className="btn btn-sm" key={id} onClick={() => toggleDraftTool(id)}>
+                      Remove changed or unavailable grant: {getToolLabel(id)}
+                    </button>)}
                   {!tools.length && <p>Prompt-only. No file or development tools are available.</p>}
                   {profile?.allowRead && <p className="field-hint">Checks can run project code with your Windows permissions. Grant access only for trusted workspaces.</p>}
                   <div
@@ -462,7 +467,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                             disabled={!!profile && missingPrerequisite(tool.id, draftTools)}
                             onChange={() => toggleDraftTool(tool.id)}
                           />
-                          <span>
+                          <span style={{ overflowWrap: 'anywhere' }}>
                             {tool.name}
                             {!simulation && (
                               <div className="muted" style={{ fontSize: 12, fontWeight: 400 }}>

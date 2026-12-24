@@ -6,13 +6,53 @@ using AgentTeam.Core.Models;
 
 namespace AgentTeam.Infrastructure.Local.Runners;
 
+public sealed record PairedPrompt(string Action, string? LocalContext = null);
+
 public sealed partial class LocalPcRuntimeAdapter
 {
-    public bool RestrictPairedTools { get; init; }
+    // In stdin mode some engines omit phase. Accept only a tool-free top-level answer from
+    // a matching, completed turn, followed by a successful session result and process exit.
+    private sealed class PipedAnswer
+    {
+        private string? _turn;
+        private string? _candidate;
+        private bool _ended;
+
+        public string? Observe(string type, JsonElement root, JsonElement data)
+        {
+            var id = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("turnId", out var turn) &&
+                turn.ValueKind == JsonValueKind.String ? turn.GetString() : null;
+            switch (type)
+            {
+                case "assistant.turn_start":
+                    _turn = id;
+                    _candidate = null;
+                    _ended = false;
+                    break;
+                case "assistant.message":
+                    _candidate = !_ended && !string.IsNullOrEmpty(_turn) && id == _turn &&
+                        !data.TryGetProperty("phase", out _) &&
+                        data.TryGetProperty("toolRequests", out var tools) && tools.ValueKind == JsonValueKind.Array &&
+                        tools.GetArrayLength() == 0 && data.TryGetProperty("content", out var text) &&
+                        text.ValueKind == JsonValueKind.String ? text.GetString()?.Trim() : null;
+                    break;
+                case "assistant.turn_end":
+                    _ended = id == _turn;
+                    break;
+                case "user.message" or "tool.execution_start" or "session.error":
+                    _candidate = null;
+                    break;
+                case "result" when _ended && root.TryGetProperty("exitCode", out var code) &&
+                    code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out var exitCode) && exitCode == 0:
+                    return _candidate;
+            }
+            return null;
+        }
+    }
 
     // A paired task is data, never a command, executable, absolute path or CLI flag.
-    internal static ProcessStartInfo PairedStartInfo(RunnerJob job, string workspace, bool allowRead,
-        string? actionPrompt = null, bool restricted = false)
+    internal static (ProcessStartInfo Info, string? Input) PairedStartInfo(RunnerJob job, string workspace,
+        bool allowRead, PairedPrompt? prompt = null)
     {
         if (!Guid.TryParseExact(job.Attempt.RunId, "D", out _) || !Path.IsPathFullyQualified(workspace) ||
             !Directory.Exists(workspace) || job.Tools.Any(tool => tool != "fs_read" || !allowRead))
@@ -25,69 +65,79 @@ public sealed partial class LocalPcRuntimeAdapter
         };
         info.Environment.Remove("COPILOT_ALLOW_ALL");
         info.Environment.Remove("COPILOT_ASSISTED_APPROVAL");
+        info.Environment.Remove("COPILOT_SKILLS_DIRS");
+        info.Environment["COPILOT_AUTO_UPDATE"] = "false";
         void Add(params string[] args)
         {
             foreach (var arg in args) info.ArgumentList.Add(arg);
         }
 
-        var localTools = job.Type == "local_pc" && !restricted;
         var read = job.Tools.Contains("fs_read");
-        Add("copilot", "--no-input-processing");
-        if (localTools)
+        Add("copilot", "--no-input-processing", "--no-aec", "--no-config-plugins", "--no-default-mcps", "--disable-builtin-mcps");
+        if (job.Workspace == RunnerProfile.Scratch) Add("--no-eager-powershell-resolution");
+        Add("--deny-tool", "memory", "--deny-tool", "url");
+        if (!read)
         {
-            // mcp:* selects tools, not permissions. Keep auto-approval paired with the allowlist below.
-            Add("--enable-all-github-mcp-tools", "--allow-all-tools", "--deny-tool", "memory", "--deny-tool", "url");
-            if (!read) Add("--deny-tool", "read");
+            info.Environment["COPILOT_ALLOW_PROCESS_SPAWN"] = "false";
+            Add("--deny-tool", "read");
         }
-        else Add("--no-aec", "--no-config-plugins", "--no-default-mcps", "--disable-builtin-mcps");
         Add("--no-custom-instructions", "--no-auto-update", "--no-ask-user", "--disallow-temp-dir", "--sync-session=off",
             "--deny-tool", "shell", "--deny-tool", "write", "--available-tools", "task_complete");
-        if (localTools) Add("skill", "mcp:*");
         if (read) Add("view", "glob", "grep");
-        if (actionPrompt != null)
+        if (prompt != null)
         {
             // Agency enables autopilot. Only the broker can continue after executing a proposed step.
             Add("--max-autopilot-continues", "0");
         }
-        Add("--session-id", job.Attempt.RunId, "-C", workspace, "--output-format", "json", "--stream", "on", "-p");
-        var guidance = localTools ? """
-            You may invoke available skills and MCP tools directly before returning your answer. Use them only within
-            the requested task. Do not repeat external writes or use MCPs to bypass runner grants or approvals.
-            Use only the runner's broker for workspace edits, checks, scripts, commits, pushes, PR creation and deployment.
-            """ : "";
-        info.ArgumentList.Add($"""
+        Add("--session-id", job.Attempt.RunId, "-C", workspace, "--output-format", "json", "--stream", "on");
+        var text = $"""
             You are {job.Name} ({job.Role}). {job.Instructions}
             Objective: {job.Objective}
             Context: {job.Inputs}
-            {guidance}
-            {actionPrompt ?? "Return a standalone Markdown report."}
+            {prompt?.Action ?? "Return a standalone Markdown report."}
             Do not include secrets or credentials.
-            """);
-        return info;
+            """;
+        // Agency replaces inherited stdin when -p is present. Pipe the entire managed turn instead.
+        if (prompt?.LocalContext != null) return (info, $"{text}\n{prompt.LocalContext}\n");
+        Add("-p", text);
+        return (info, null);
     }
 
     public static string? FindAgency() => Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator)
         .Where(Path.IsPathFullyQualified).Select(dir => Path.Combine(dir, "agency.exe")).FirstOrDefault(File.Exists);
 
     public Task<string> ExecutePairedAsync(RunnerJob job, string workspace, bool allowRead,
-        Action<RunnerNote> publish, string? actionPrompt, CancellationToken ct)
+        Action<RunnerNote> publish, PairedPrompt? prompt, CancellationToken ct)
     {
-        var info = PairedStartInfo(job, workspace, allowRead, actionPrompt, RestrictPairedTools);
+        var (info, input) = PairedStartInfo(job, workspace, allowRead, prompt);
         info.FileName = FindAgency() ?? throw new InvalidOperationException("Install agency.exe on PATH.");
-        return RunPairedProcessAsync(info, job.Attempt.RunId, publish, ct, brokerTurn: actionPrompt != null);
+        if (job.Workspace == RunnerProfile.Scratch)
+        {
+            // Agency helpers can outlive the CLI and hold the launch directory open. Copilot uses -C.
+            info.WorkingDirectory = Path.GetDirectoryName(info.FileName)!;
+        }
+        return RunPairedProcessAsync(info, job.Attempt.RunId, publish, ct, prompt != null, input);
     }
 
     internal async Task<string> RunPairedProcessAsync(ProcessStartInfo info, string runId,
-        Action<RunnerNote> publish, CancellationToken ct, bool brokerTurn = false)
+        Action<RunnerNote> publish, CancellationToken ct, bool brokerTurn = false, string? standardInput = null)
     {
         using var process = new Process { StartInfo = info };
         ct.ThrowIfCancellationRequested();
         process.Start();
         var last = new StringBuilder();
+        var piped = brokerTurn && standardInput != null ? new PipedAnswer() : null;
         string? summary = null;
         try
         {
-            process.StandardInput.Close();
+            // Keep local skill text, schemas and results off the command line. Drain both output pipes concurrently.
+            async Task SupplyContextAsync()
+            {
+                await using var pipe = process.StandardInput;
+                if (standardInput != null)
+                    await pipe.BaseStream.WriteAsync(Encoding.UTF8.GetBytes(standardInput), ct);
+            }
+            var input = SupplyContextAsync();
             var errors = process.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
             while (await process.StandardOutput.ReadLineAsync(ct) is { } line)
             {
@@ -102,7 +152,7 @@ public sealed partial class LocalPcRuntimeAdapter
                             _ => new("message", "Copilot produced a response.")
                         });
                     return Task.CompletedTask;
-                }, line, last, ct, brokerTurn);
+                }, line, last, ct, brokerTurn, piped);
                 if (string.IsNullOrWhiteSpace(output)) continue;
                 if (!brokerTurn) summary = output;
                 else if (summary == null && output.StartsWith('{') &&
@@ -110,7 +160,7 @@ public sealed partial class LocalPcRuntimeAdapter
                     summary = output;
             }
             await process.WaitForExitAsync(ct);
-            await errors;
+            await Task.WhenAll(input, errors);
             if (process.ExitCode != 0) throw new InvalidOperationException($"Agency exited with code {process.ExitCode}.");
             if (brokerTurn)
                 return summary ?? throw new JsonException("Agency did not return a standalone JSON broker action.");

@@ -3,6 +3,23 @@ import test from 'node:test';
 import { readApiResponse } from '../src/api/response.ts';
 import { parseNavigation, runLink } from '../src/store/useNavigation.ts';
 import { nextOccurrence, scheduleWeekday } from '../src/utils/schedule.ts';
+import { getToolLabel, missingPrerequisite, toggleTool, toolOptions } from '../src/data/seed.ts';
+import { workspaceLabel } from '../src/utils/workspace.ts';
+
+test('managed grants survive removing native access and do not expose stale identities', () => {
+  const read = `mcp:boards:lookup:read:${'A'.repeat(64)}`;
+  const write = `mcp:boards:update:approve:${'B'.repeat(64)}`;
+  const skill = `skill:coordinator:${'C'.repeat(64)}`;
+  const managedTools = [read, write, skill];
+  const runtime = { device: { profile: { managedTools, allowRead: false } } };
+  assert.deepEqual(toolOptions(runtime).map(t => t.id), managedTools);
+  assert.equal(getToolLabel(read), 'boards / lookup · Read only');
+  assert.equal(getToolLabel(write), 'boards / update · Approval required');
+  assert.equal(getToolLabel(skill), 'Skill: coordinator');
+  assert.ok(managedTools.every(id => !missingPrerequisite(id, [])));
+  assert.deepEqual(toggleTool([...managedTools, 'fs_read', 'fs_write', 'git_commit'], 'fs_read', true), managedTools);
+  assert.match(workspaceLabel({ workspace: '@scratch' }), /local report only/);
+});
 
 test('unreadable API responses do not expose proxy content or parser diagnostics', async () => {
   await assert.rejects(readApiResponse(new Response('{"agents":[')), /unreadable response/i);

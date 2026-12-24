@@ -220,7 +220,7 @@ export const AssignTaskModal: React.FC<AssignTaskModalProps> = ({ agent: initial
             </div>
           </div>
 
-          <WorkspacePicker runtime={selectedRuntime} />
+          <WorkspacePicker runtime={selectedRuntime} grants={agent.allowedTools} />
           {!canAssignTask(selectedRuntime) && (
             <div className="banner banner-warning" role="status">
               Choose an available runner or check this runner in Execution Environments.

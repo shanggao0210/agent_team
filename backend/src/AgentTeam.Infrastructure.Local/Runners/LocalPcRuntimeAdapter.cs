@@ -690,7 +690,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         string line,
         StringBuilder finalAssistantMessage,
         CancellationToken ct,
-        bool brokerTurn = false)
+        bool brokerTurn = false, PipedAnswer? piped = null)
     {
         if (!line.TrimStart().StartsWith('{'))
         {
@@ -715,6 +715,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
             if (brokerTurn && (GetStr(root, "agentId") != null || hasData && GetStr(data, "parentToolCallId") != null))
                 return null;
+            if (piped?.Observe(rawType, root, data) is { } answer) return answer;
 
             switch (rawType)
             {

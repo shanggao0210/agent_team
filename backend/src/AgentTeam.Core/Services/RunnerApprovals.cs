@@ -21,8 +21,9 @@ public sealed partial class TaskOrchestratorService
                 run.RuntimeId != id || dispatch.AttemptId != request.Attempt.AttemptId ||
                 run.State is not ("running" or "waiting")) return null;
             var rt = await _dataStore.GetRuntimeAsync(id, ct);
-            if (rt?.Device is not { Status: "active", Profile: { } profile } ||
-                profile.Actions?.Contains(request.Tool) != true) return null;
+            if (rt?.Device is not { Status: "active", Profile: { } profile }) return null;
+            var mcp = RunnerActions.IsMcpApproval(request.Tool);
+            if ((mcp ? profile.ManagedTools : profile.Actions)?.Contains(request.Tool) != true) return null;
             var previous = dispatch.Approval;
             if (run.State == "waiting")
             {
@@ -35,9 +36,10 @@ public sealed partial class TaskOrchestratorService
             }
             if (request.Number != (previous?.Request.Number ?? 0) + 1 || previous?.Approved == false) return null;
             var selected = profile.Repositories == null ? null : (await _dataStore.GetTaskAsync(run.TaskId, ct))?.Repositories;
-            if (!rt.Device.AllowsRepositories(selected) ||
+            if (dispatch.LocalReportOnly && !mcp ||
+                !dispatch.LocalReportOnly && !rt.Device.AllowsRepositories(selected) ||
                 request.Number > RunnerActions.TurnsPerRepository * (selected?.Length ?? 1) ||
-                (selected == null ? request.Repository != null :
+                (mcp || selected == null ? request.Repository != null :
                     request.Repository == null || !selected.Contains(request.Repository) ||
                     !profile.Repositories!.Any(r => r.Alias == request.Repository && r.Actions.Contains(request.Tool)))) return null;
             var agent = await _dataStore.GetAgentAsync(run.AgentId, ct);

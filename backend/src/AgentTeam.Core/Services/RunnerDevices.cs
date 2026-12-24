@@ -48,11 +48,17 @@ public sealed partial class TaskOrchestratorService
 
     private async Task ValidateBindingAsync(string type, string id, List<string> tools, CancellationToken ct)
     {
-        if (!Hosted) return;
+        if (!Hosted)
+        {
+            if (tools.Any(RunnerActions.IsManaged)) throw new ArgumentException("Managed tools require a paired runner.");
+            return;
+        }
         var rt = await _dataStore.GetRuntimeAsync(id, ct);
         if (rt is null || rt.Type != type || (rt.Device is null && rt.Type != "hosted_simulator"))
             throw new ArgumentException("Choose an instance matching the agent's pinned runtime type.");
         if (rt.Device != null && CheckDevice(rt, tools) is { } error) throw new ArgumentException(error);
+        if (rt.Device == null && tools.Any(RunnerActions.IsManaged))
+            throw new ArgumentException("Managed tools require a paired runner.");
     }
 
     public async Task<PairInvitation> InviteDeviceAsync(PairRequest request, CancellationToken ct)
@@ -84,6 +90,11 @@ public sealed partial class TaskOrchestratorService
         profile.AgencyVersion is { Length: > 0 and <= 64 } && profile.Workspaces is { Length: > 0 and <= 16 } &&
         profile.Workspaces.All(RunnerActions.ValidAlias) &&
         profile.Workspaces.Distinct(StringComparer.OrdinalIgnoreCase).Count() == profile.Workspaces.Length &&
+        profile.ScratchReportDays is >= 1 and <= 365 &&
+        (profile.ManagedTools == null || profile.ManagedTools is { Length: <= 128 } managed &&
+            (managed.Length == 0 || profile.Type == "local_pc") &&
+            managed.All(RunnerActions.IsManaged) && managed.Distinct().Count() == managed.Length &&
+            managed.Sum(t => t.Length) <= 20000) &&
         RunnerActions.HasPrerequisites(profile.Tools()) &&
         (profile.ExecutionProfile is null ? profile.Actions is null :
             profile.AllowRead && Regex.IsMatch(profile.ExecutionProfile, @"\A[a-zA-Z0-9_-]{1,40}\z") &&
@@ -156,7 +167,7 @@ public sealed partial class TaskOrchestratorService
         {
             Device = invitation with { Status = "pending", Profile = profile, Fingerprint = fingerprint },
             Revision = Revision(), AvailabilityLabel = "Awaiting owner approval",
-            Capabilities = profile.Tools()
+            Capabilities = [.. profile.Tools(), .. profile.ManagedTools ?? []]
         };
         if (!await _dataStore.TryUpdateDeviceAsync(paired, rt.Revision!, ct)) return null;
         await AuditAsync("device.paired", "runtime", rt.Id, "Device awaiting approval", ct);
@@ -248,12 +259,15 @@ public sealed partial class TaskOrchestratorService
         if (!profile.ShareReports) return "Report sharing is required. Update and restart this runner without re-pairing.";
         if (!ValidProfile(profile)) return "Incompatible runner profile. Update the runner and pair again.";
         return !profile.Allows(tools)
-            ? "Use only approved tools. All grants require read. Publishing requires edit, then commit, push and PR in order."
+            ? "Review unavailable or changed tools. Native grants require filesystem read; publishing requires edit, commit, push and PR in order."
             : null;
     }
 
-    private static string? CheckWorkspace(RuntimeInstance rt, string? workspace, string[]? repositories)
+    private static string? CheckWorkspace(RuntimeInstance rt, string? workspace, string[]? repositories, List<string> tools)
     {
+        if (workspace == RunnerProfile.Scratch)
+            return rt.Device?.Profile?.AllowsScratch(tools, repositories) == true ? null :
+                "Scratch sessions require a V2 runner, no repositories and no native tool grants.";
         if (workspace == null || rt.Device?.Profile is not { } profile || !profile.Workspaces.Contains(workspace))
             return "Choose a workspace approved on the selected runner.";
         return rt.Device.AllowsRepositories(repositories) ? null : "Select one or more distinct repositories approved for this workspace.";

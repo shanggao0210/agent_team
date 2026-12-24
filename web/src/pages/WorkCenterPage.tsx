@@ -1459,7 +1459,8 @@ export const WorkCenterPage: React.FC = () => {
               </div>
 
               {scheduleRuntime && <div className="muted">Runner: {scheduleRuntime.name} · {scheduleRuntime.connectivity}</div>}
-              <WorkspacePicker runtime={scheduleRuntime} schedule={editing} />
+              <WorkspacePicker key={schedAgentId} runtime={scheduleRuntime} grants={scheduleAgent?.allowedTools ?? []}
+                schedule={editing?.agentId === schedAgentId ? editing : undefined} />
               {!scheduleRuntime && <div role="alert">Select an agent with an available runtime.</div>}
               {feedback?.type === 'danger' && <div role="alert">{feedback.text}</div>}
               <div className="row-between">

@@ -17,7 +17,7 @@ internal sealed class IsolatedWorkspace : IAsyncDisposable
     private readonly Dictionary<string, IsolatedCheckout> _checkouts = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Source, string Path)> _created = [];
     // Share the delay budget across checkouts and their parent, not per repository.
-    private int _remainingDeleteDelayMs = 15_000;
+    private readonly TemporaryDirectoryCleanup _cleanup = new();
     internal string Root { get; }
     internal RunCommand Run { get; }
 
@@ -114,34 +114,7 @@ internal sealed class IsolatedWorkspace : IAsyncDisposable
                 throw;
             Console.WriteLine($"Git unregistered {path}. Retrying empty directory cleanup.");
         }
-        if (Directory.Exists(path)) await DeleteEmptyDirectoryAsync(path);
-    }
-
-    private async Task DeleteEmptyDirectoryAsync(string path)
-    {
-        const int sharingViolation = unchecked((int)0x80070020);
-        const int lockViolation = unchecked((int)0x80070021);
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                if (File.GetAttributes(Root).HasFlag(FileAttributes.ReparsePoint) ||
-                    File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
-                    throw new ActionDeniedException("Refusing to remove a linked temporary directory.");
-                Directory.Delete(path, recursive: false);
-                return;
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Windows can hold a directory open well after Git has removed the last file.
-                if (attempt >= 6 && ex.HResult is not (sharingViolation or lockViolation)) throw;
-                var delay = Math.Min(_remainingDeleteDelayMs, attempt < 6 ? 50 << attempt : 500);
-                if (delay == 0) throw;
-                _remainingDeleteDelayMs -= delay;
-                await Task.Delay(delay);
-            }
-        }
+        if (Directory.Exists(path)) await _cleanup.DeleteAsync(Root, path);
     }
 
     public async ValueTask DisposeAsync()
@@ -163,6 +136,6 @@ internal sealed class IsolatedWorkspace : IAsyncDisposable
             }
         }
         if (failed) throw new ActionDeniedException("Could not remove an isolated checkout. Check the runner console.");
-        await DeleteEmptyDirectoryAsync(Root);
+        await _cleanup.DeleteAsync(Root, Root);
     }
 }

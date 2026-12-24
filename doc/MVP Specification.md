@@ -34,6 +34,7 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 **As a user**, I describe an ADO Manager agent in one sentence.
 - If no runner is registered, setup comes before the description. **Runner setup** keeps the draft in memory while I visit Execution Environments. **Resume onboarding** restores it in the same tab and workspace. Closing the wizard, reloading or switching workspaces discards unsaved changes.
 - Review keeps my original request separate from editable instructions. I can edit name and role, choose a runner, expand appearance settings and explicitly grant real tools.
+- A paired V2 Local PC advertises trusted local skill instructions and individual MCP operations. Grants are versioned per agent, denied by default and independent of filesystem read. Changes to a tool identity require review. The safe test does not query an external service.
 - I can save a draft, run a safe test, and activate after a successful check. Pending actions show progress and prevent duplicate submission. Browser demo and hosted simulation identify simulated checks.
 - Hosted users choose **Run on my device** for real Copilot or **Try hosted simulation** for sample data without repository access. Pairing covers device permissions, prerequisites, the local command, fingerprint approval and first healthy heartbeat. **Reconnect runner** explains how to restart the process on the device and monitors connectivity; the web app cannot launch it.
 
@@ -41,6 +42,8 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 **As a user**, I ask an agent to summarize a local repository.
 - Task has unique ID, explicit runtime (matching the agent's configured runtime type), start/end timestamps, and terminal state.
 - Logs and artifacts are linked to the run; UI reconnect does not lose state.
+- Paired V2 agents without native grants can use a fresh **Scratch** folder for immediate and scheduled tasks, even on a repository-discovery runner. The folder is cleaned after execution. Reports stay on the device; Work Center shows the local location. Objectives, inputs, status and approval metadata remain hosted. Registered workspace tasks still require shared reports and applicable checkout trust.
+- Selected MCP reads need no additional approval. Every enabled write needs one approval in Work Center for the exact operation reviewed on the device. See [managed runner setup](../backend/README.md#local-pc-skills-and-mcp-servers).
 - Unsupported tools or offline runner produce actionable errors without automatically switching to a different runtime type.
 
 ### US-03 Monitor team

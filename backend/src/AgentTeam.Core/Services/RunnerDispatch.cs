@@ -21,7 +21,8 @@ public sealed partial class TaskOrchestratorService
             var rt = await _dataStore.GetRuntimeAsync(task.RuntimeId, ct);
             if (rt?.Device?.Status != "active")
                 return new() { Ok = false, Error = "Runner is no longer active." };
-            if (CheckWorkspace(rt, task.Workspace, task.Repositories) != null ||
+            if (CheckDevice(rt, agent.AllowedTools) != null ||
+                CheckWorkspace(rt, task.Workspace, task.Repositories, agent.AllowedTools) != null ||
                 task.RepositoryBinding != rt.Device.Profile!.Binding(task.Repositories))
                 return new() { Ok = false, Error = "Workspace or checkout trust changed. Refresh and retry." };
             var open = await _dataStore.GetOpenDispatchesAsync(ct);
@@ -53,6 +54,7 @@ public sealed partial class TaskOrchestratorService
                 registered.Type != pulse.Profile.Type || registered.AllowRead != pulse.Profile.AllowRead ||
                 registered.AllowWrite != pulse.Profile.AllowWrite || registered.ExecutionProfile != pulse.Profile.ExecutionProfile ||
                 registered.DiscoverRepositories != pulse.Profile.DiscoverRepositories ||
+                registered.ManagedTools != null && pulse.Profile.ManagedTools == null ||
                 (!registered.DiscoverRepositories && !registered.SameRepositories(pulse.Profile)) ||
                 !(registered.Actions ?? []).SequenceEqual(pulse.Profile.Actions ?? []) ||
                 !(registered.Dependencies ?? []).Select(d => d.Name).SequenceEqual((pulse.Profile.Dependencies ?? []).Select(d => d.Name)) ||
@@ -78,15 +80,20 @@ public sealed partial class TaskOrchestratorService
                         pulse.Profile.Repositories!.Any(r.SameCheckout)).Select(r => r.Identity!).ToArray()
                 };
             }
+            var managedChanged = registered.ScratchReportDays != pulse.Profile.ScratchReportDays ||
+                (registered.ManagedTools == null) != (pulse.Profile.ManagedTools == null) ||
+                !(registered.ManagedTools ?? []).SequenceEqual(pulse.Profile.ManagedTools ?? []);
+            if (managedChanged && pulse.Active.Length > 0) return null;
             var heartbeat = rt with
             {
                 Connectivity = pulse.Profile.Ready ? "online" : "unknown",
                 AvailabilityLabel = pulse.Profile.Ready ? "Online" : "Degraded",
                 LastHeartbeatAt = now.ToString("O"), Revision = Revision(),
-                Device = device with { Profile = pulse.Profile }
+                Device = device with { Profile = pulse.Profile },
+                Capabilities = [.. pulse.Profile.Tools(), .. pulse.Profile.ManagedTools ?? []]
             };
             if (!await _dataStore.TryUpdateDeviceAsync(heartbeat, rt.Revision!, ct)) return null;
-            if (!registered.ShareReports || inventoryChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
+            if (!registered.ShareReports || inventoryChanged || managedChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
                 !(registered.Dependencies ?? []).SequenceEqual(pulse.Profile.Dependencies ?? []) ||
                 !DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var previous) || previous.Minute != now.Minute)
                 await NotifyAsync("state_changed", id, ct);
@@ -124,7 +131,8 @@ public sealed partial class TaskOrchestratorService
         var version = agent?.Versions.SingleOrDefault(v => v.Version == run.AgentVersion);
         if (task is null || agent?.Lifecycle != "active" || version is null ||
             agent.RuntimeType != rt.Type || version.RuntimeType != rt.Type || task.RuntimeId != rt.Id || run.RuntimeType != rt.Type ||
-            CheckDevice(rt, version.AllowedTools) != null || CheckWorkspace(rt, task.Workspace, task.Repositories) != null ||
+            CheckDevice(rt, version.AllowedTools) != null || CheckWorkspace(rt, task.Workspace, task.Repositories, version.AllowedTools) != null ||
+            run.Dispatch!.LocalReportOnly != (task.Workspace == RunnerProfile.Scratch) ||
             task.RepositoryBinding != rt.Device!.Profile!.Binding(task.Repositories))
         {
             await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
@@ -172,7 +180,8 @@ public sealed partial class TaskOrchestratorService
                     i != batch.Notes.Length - 1) return null;
                 if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
                 if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
-                if (note.Kind == "completed" || note.Report != null)
+                if (dispatch.LocalReportOnly && note.Report != null) return null;
+                if (!dispatch.LocalReportOnly && (note.Kind == "completed" || note.Report != null))
                 {
                     if (note.Kind is not ("completed" or "failed") || updated.Dispatch!.Sequence == 0 ||
                         !profile.ShareReports || string.IsNullOrWhiteSpace(note.Report) ||

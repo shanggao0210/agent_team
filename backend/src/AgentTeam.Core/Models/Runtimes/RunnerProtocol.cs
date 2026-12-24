@@ -15,8 +15,12 @@ public sealed record RepositoryDecision(string Alias, string Identity, bool Trus
 public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowRead, bool ShareReports,
     string Platform, string AgencyVersion, bool Ready, bool AllowWrite = false,
     string? ExecutionProfile = null, string[]? Actions = null, RunnerDependency[]? Dependencies = null,
-    RunnerRepository[]? Repositories = null, bool DiscoverRepositories = false)
+    RunnerRepository[]? Repositories = null, bool DiscoverRepositories = false,
+    string[]? ManagedTools = null, int ScratchReportDays = 30)
 {
+    // Null means a pre-V2 worker. An empty inventory still supports scratch sessions.
+    public const string Scratch = "@scratch";
+
     public List<string> Tools()
     {
         var tools = new List<string>();
@@ -26,8 +30,17 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
         return tools;
     }
 
-    public bool Allows(IEnumerable<string> requested) =>
-        RunnerActions.HasPrerequisites(requested) && !requested.Except(Tools()).Any();
+    public bool Allows(IEnumerable<string> requested)
+    {
+        var native = Tools();
+        var grants = requested.ToArray();
+        return grants.Distinct().Count() == grants.Length &&
+            RunnerActions.HasPrerequisites(grants.Where(native.Contains)) &&
+            !grants.Except(native).Except(ManagedTools ?? []).Any();
+    }
+
+    public bool AllowsScratch(IEnumerable<string> tools, string[]? repositories) =>
+        ManagedTools != null && repositories == null && !tools.Except(ManagedTools).Any();
 
     public bool AllowsRepositories(string[]? selected) => Repositories == null ? selected == null :
         selected is { Length: > 0 } && selected.Length <= Repositories.Length &&
@@ -88,7 +101,12 @@ public static class RunnerActions
 
     public static bool IsCheck(string? name) => name is "build_project" or "run_tests" or "run_lint";
     public static bool IsGit(string? name) => name is "git_read" or "git_commit" or "git_push" or "create_pr" or "deploy";
-    public static bool NeedsApproval(string? name) => IsScript(name) || (IsGit(name) && name != "git_read");
+    public static bool IsManaged(string? name) => name != null &&
+        System.Text.RegularExpressions.Regex.IsMatch(name,
+            @"\A(?:skill:[A-Za-z0-9_-]{1,64}|mcp:[A-Za-z0-9_-]{1,40}:[A-Za-z0-9_.-]{1,100}:(?:read|approve)):[A-F0-9]{64}\z");
+    public static bool IsMcpApproval(string? name) => IsManaged(name) && name!.StartsWith("mcp:", StringComparison.Ordinal) &&
+        name.Split(':')[3] == "approve";
+    public static bool NeedsApproval(string? name) => IsMcpApproval(name) || IsScript(name) || (IsGit(name) && name != "git_read");
 }
 
 // The fingerprint is a verifier, not a bearer credential. Never put pairing codes or device tokens in snapshots.
@@ -101,7 +119,7 @@ public sealed record RunnerDevice(string Status, DateTimeOffset PairUntil, strin
 }
 
 public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = null,
-    DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null);
+    DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null, bool LocalReportOnly = false);
 public sealed record Attempt(string RunId, string AttemptId);
 public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
     string? Repository = null)

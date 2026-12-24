@@ -38,7 +38,7 @@ internal sealed record Registration(Uri Api, string Type, Dictionary<string, str
             exe != null && Workspaces.Values.All(Directory.Exists) &&
             (dependencies == null || dependencies.All(d => d.Status == "found" || Discovery != null && d.Name != "git")),
             AllowWrite, Discovery == null ? Policy?.Name : "workspace", actions, dependencies,
-            Discovery == null ? Policy?.Grants() : [], Discovery != null);
+            Discovery == null ? Policy?.Grants() : [], Discovery != null, ManagedTools: []);
     }
 }
 
@@ -48,7 +48,7 @@ internal static class Program
         agentteam-runner check DIRECTORY [PROFILE_FILE]
         agentteam-runner check DIRECTORY --git [--checks] [--publish] [--overrides=FILE]
         agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--read] [--write] [--checks | --profile=FILE] [--slots=N] [--timeout=N]
-        Every completed run uploads a redacted Markdown report to the paired API and keeps the full report locally.
+        Workspace runs share redacted reports with the API. Scratch reports stay on this device.
         For automatic child checkout discovery add --git instead of --profile. --write enables approved commits.
         Add --publish with --git --write for approved pushes and PRs. Optional --overrides=FILE stays outside the workspace.
         agentteam-runner overrides set FILE
@@ -56,9 +56,11 @@ internal static class Program
         Writes and actions require --read, one slot and a dedicated checkout or workspace. Trust discovered checkouts after pairing.
         --checks detects .NET and npm checks. Commands run directly as the signed-in user.
         agentteam-runner workspace add ALIAS DIRECTORY | workspace remove ALIAS
-        agentteam-runner status | run [--restricted] | forget
-        Local PC runs enable local Copilot skills and automatically approve MCP tools, including writes.
-        Use run --restricted to disable these tools. Dev Box runs are always restricted.
+        agentteam-runner inspect FILE
+        Start trusted stdio servers to list available tools and inspect local skill roots. No tools are called.
+        agentteam-runner status | run [--capabilities=FILE | --restricted] | forget
+        Local PC: only explicitly configured and agent-granted skills and MCPs. Writes require approval.
+        Without a file, with --restricted or on Dev Box, no skills or MCP tools are enabled.
         """;
 
     public static Task<int> Main(string[] args) => RunAsync(args,
@@ -120,7 +122,7 @@ internal static class Program
                 string? profileFile = null;
                 foreach (var flag in options)
                 {
-                    // Older pairing commands include --share-reports. Sharing is now unconditional.
+                    // Older pairing commands include --share-reports. Workspace sharing is unconditional.
                     if (flag is "--read" or "--write" or "--share-reports" or "--checks" or "--git" or "--publish" ||
                         flag.StartsWith("--overrides=", StringComparison.Ordinal)) continue;
                     if (flag.StartsWith("--profile=", StringComparison.Ordinal) && flag.Length > 10 && profileFile == null)
@@ -155,7 +157,7 @@ internal static class Program
                 if (!RunnerActions.HasPrerequisites(pairingProfile.Tools()))
                     throw new ArgumentException("Publishing requires --write and grants in order: git_commit, git_push, create_pr.");
                 client.BaseAddress = registration.Api;
-                Console.WriteLine($"Pair with {registration.Api} as {type}. Final report uploads are required. Use only an approved API.");
+                Console.WriteLine($"Pair with {registration.Api} as {type}. Workspace reports are shared; scratch reports stay local. Use only an approved API.");
                 ShowPolicy(registration, pairingProfile);
                 if (pairingProfile.Dependencies?.Any(d => d.Status == "missing" && (discovery == null || d.Name == "git")) == true)
                     throw new ArgumentException("Install the missing profile tools on this device and reopen PowerShell before pairing.");
@@ -180,6 +182,13 @@ internal static class Program
                 Console.WriteLine($"Compare this fingerprint before approving in Execution Environments:\n{grant.Fingerprint}\nThen start agentteam-runner run.");
                 return 0;
             }
+            if (args is ["inspect", var manifest])
+            {
+                var roots = File.Exists(config) ? Read<Registration>(config).Workspaces.Values.AsEnumerable() : [];
+                var preview = await ManagedCatalog.LoadAsync(Path.GetFullPath(manifest), roots, true, stop.Token);
+                Console.WriteLine($"{preview.Grants.Length} available grants. Scratch reports: {preview.ScratchReportDays} days.");
+                return 0;
+            }
             if (!File.Exists(config)) throw new InvalidOperationException("Not paired.\n" + Usage);
             if (args is ["forget"])
             {
@@ -199,7 +208,7 @@ internal static class Program
                 case ["status"]:
                     var profile = device.Profile();
                     Console.WriteLine($"{device.Api} {device.Type} | Agency: {profile.AgencyVersion} | Local prerequisites ready: {profile.Ready}");
-                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nRead: {device.AllowRead} | Share reports: required | Slots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
+                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nRead: {device.AllowRead} | Workspace reports: shared | Scratch reports: local | Slots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
                     ShowPolicy(device, profile);
                     foreach (var item in device.Workspaces) Console.WriteLine($"{item.Key}: {item.Value}");
                     if (device.Discovery != null && profile.Ready)
@@ -229,18 +238,20 @@ internal static class Program
                     break;
                 case ["run"]:
                 case ["run", "--restricted"]:
+                case ["run", var flag] when flag.StartsWith("--capabilities=", StringComparison.Ordinal) && flag.Length > 15:
+                    var catalog = new ManagedCatalog();
+                    if (args.Length == 2 && args[1] != "--restricted")
+                    {
+                        if (device.Type != "local_pc") throw new ArgumentException("Managed capabilities require a Local PC runner.");
+                        catalog = await ManagedCatalog.LoadAsync(Path.GetFullPath(args[1][15..]), device.Workspaces.Values, false, stop.Token);
+                    }
                     client.BaseAddress = new Uri(device.Api, $"runner/{device.Grant.RuntimeId}/");
                     client.DefaultRequestHeaders.Authorization = new("Runner", device.Grant.Token);
                     var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions()),
-                        Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance)
-                    {
-                        RestrictPairedTools = device.Type != "local_pc" || args is ["run", "--restricted"]
-                    };
-                    Console.WriteLine(adapter.RestrictPairedTools
-                        ? "Restricted mode: Copilot skill and MCP tools are unavailable."
-                        : "Local Copilot skills enabled. MCP tools, including writes, are auto-approved for all agents under your identity, outside broker approvals. Use run --restricted to disable.");
-                    Console.WriteLine($"Connecting to {device.Api}. Completed runs upload redacted reports to this API. Press Ctrl+C to stop.");
-                    await new Worker(device, client, runnerData, device.Profile, adapter.ExecutePairedAsync).RunAsync(stop.Token);
+                        Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance);
+                    Console.WriteLine($"{catalog.Grants.Length} managed capabilities; explicit agent grants required. Ambient tools disabled.");
+                    Console.WriteLine($"Connecting to {device.Api}. Workspace reports shared; scratch reports local for {catalog.ScratchReportDays} days. Press Ctrl+C to stop.");
+                    await new Worker(device, client, runnerData, device.Profile, adapter.ExecutePairedAsync, catalog).RunAsync(stop.Token);
                     break;
                 default: throw new ArgumentException(Usage);
             }
@@ -252,7 +263,8 @@ internal static class Program
             Console.Error.WriteLine($"Request failed ({ex.StatusCode}). Verify the HTTPS endpoint, pairing code, approval and device status.");
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or
-            UnauthorizedAccessException or CryptographicException or JsonException or OperationCanceledException or System.ComponentModel.Win32Exception)
+            UnauthorizedAccessException or CryptographicException or JsonException or OperationCanceledException or
+            ModelContextProtocol.McpException or System.ComponentModel.Win32Exception)
         {
             Console.Error.WriteLine(ex.Message);
         }

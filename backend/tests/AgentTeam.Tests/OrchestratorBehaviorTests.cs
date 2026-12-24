@@ -860,6 +860,122 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    public async Task Scratch_Dispatch_Enforces_Managed_Grants_Approval_And_Local_Reporting_On_Discovery_Runners()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var legacy = Profile with
+        {
+            Type = "local_pc", DiscoverRepositories = true, ExecutionProfile = "workspace", Repositories = [],
+            Actions = ["git_read"], Dependencies = [new("git", "found")]
+        };
+        var (device, request) = await EnrollAsync(orch, legacy);
+        var id = device.RuntimeId;
+        var scratch = request with { Workspace = RunnerProfile.Scratch };
+        Assert.False((await orch.StartTaskAsync(scratch)).Ok);
+        var read = "mcp:boards:lookup:read:" + new string('A', 64);
+        var write = "mcp:boards:update:approve:" + new string('B', 64);
+        var skill = "skill:coordinator:" + new string('C', 64);
+        var profile = legacy with { ManagedTools = [read, write, skill] };
+        Assert.Null(await orch.PulseAsync(id, new(profile with { ManagedTools = ["fs_read"] }, [], false), default));
+        Assert.NotNull(await orch.PulseAsync(id, new(profile, [], false), default));
+        Assert.Null(await orch.PulseAsync(id, new(legacy, [], false), default));
+        Task Configure(params string[] tools) => orch.UpdateAgentAsync(request.AgentId, new()
+        {
+            Name = "Alex", Role = "PM", Instructions = "Review", DefaultRuntimeId = id, AllowedTools = [.. tools]
+        });
+        await Assert.ThrowsAsync<ArgumentException>(() => Configure("mcp:unavailable"));
+        await Configure(read, "fs_read");
+        Assert.False((await orch.StartTaskAsync(scratch)).Ok);
+        await Configure(read, skill, write);
+        Assert.False((await orch.StartTaskAsync(request)).Ok);
+        Assert.False((await orch.StartTaskAsync(scratch with { Repositories = ["api"] })).Ok);
+        var schedule = await orch.CreateScheduleAsync(new()
+        {
+            Name = "Review", AgentId = request.AgentId, RuntimeId = id, Objective = "Review",
+            Workspace = RunnerProfile.Scratch, Frequency = "weekly", DayOfWeek = 1, RunAt = "09:00"
+        });
+        var started = await orch.TriggerScheduleNowAsync(schedule.Id);
+        Assert.True(started.Ok, started.Error);
+        var job = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!;
+        Assert.Equal(RunnerProfile.Scratch, job.Workspace);
+        Assert.Null(job.Repositories);
+        Assert.Equal([read, skill, write], job.Tools);
+        var attempt = job.Attempt;
+        await orch.ReportAsync(id, new(attempt, 1, [new("started", "Ready")]), default);
+        var action = new ActionRequest(attempt, 1, write, "Call boards/update. Verify arguments on the runner.", new string('F', 64));
+        Assert.Null(await orch.RequestApprovalAsync(id, action with { Tool = read }, default));
+        Assert.Null(await orch.RequestApprovalAsync(id, action with { Repository = "api" }, default));
+        Assert.Null((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.True(await orch.DecideApprovalAsync(attempt.RunId, new(action, true), default));
+        Assert.Null(await orch.RequestApprovalAsync(id, action with { Digest = new string('D', 64) }, default));
+        Assert.True((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.Null(await orch.RequestApprovalAsync(id, action, default));
+        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Not allowed", "private")]), default));
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Local only")]), default));
+        Assert.Empty((await store.GetRunAsync(attempt.RunId))!.Artifacts);
+        var retry = await orch.RetryRunAsync(attempt.RunId);
+        Assert.True(retry.Ok, retry.Error);
+        var changed = profile with { ManagedTools = [read, skill, "mcp:boards:update:approve:" + new string('D', 64)] };
+        Assert.Null((await orch.PulseAsync(id, new(changed, [], true), default))!.Job);
+        Assert.Equal("failed", (await store.GetRunAsync(retry.Run!.Id))!.State);
+        Assert.False((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+    }
+
+    [Fact]
+    public async Task Scratch_Worker_Isolates_Progress_Output_And_Cleanup_From_Engineering()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var profile = Profile with { Type = "local_pc", ManagedTools = [], DiscoverRepositories = true,
+            ExecutionProfile = "workspace", Repositories = [], Actions = ["git_read"], Dependencies = [new("git", "found")] };
+        var (grant, request) = await EnrollAsync(orch, profile);
+        var queued = await orch.StartTaskAsync(request with { Workspace = RunnerProfile.Scratch });
+        Assert.True(queued.Ok, queued.Error);
+        var job = (await orch.PulseAsync(grant.RuntimeId, new(profile, [], true), default))!.Job!;
+        var workspace = Directory.CreateDirectory(Path.Combine(_tempDir, "source")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
+        var device = new Registration(new("https://example.invalid/"), profile.Type, new() { ["demo"] = workspace },
+            true, 1, 1, grant, Discovery: new WorkspaceDiscovery(false, false));
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            Assert.DoesNotContain("PRIVATE", await req.Content!.ReadAsStringAsync(ct));
+            var batch = (await req.Content.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            var ack = await orch.ReportAsync(grant.RuntimeId, batch, ct);
+            Assert.NotNull(ack);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(ack) };
+        })) { BaseAddress = device.Api };
+        string? temp = null;
+        var worker = new Worker(device, client, data, () => profile, (cli, path, read, notify, _, _) =>
+        {
+            Assert.False(read);
+            Assert.Empty(cli.Tools);
+            Assert.False(path.StartsWith(workspace, StringComparison.OrdinalIgnoreCase));
+            Assert.Empty(Directory.GetFileSystemEntries(path));
+            temp = path;
+            File.WriteAllText(Path.Combine(path, "temporary.txt"), "PRIVATE");
+            notify(new("message", "PRIVATE"));
+            return Task.FromResult("PRIVATE report");
+        });
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
+        await worker.ExecuteAsync(active, job, profile);
+        Assert.NotNull(temp);
+        Assert.False(Directory.Exists(temp));
+        var run = (await store.GetRunAsync(job.Attempt.RunId))!;
+        Assert.Equal("completed", run.State);
+        Assert.Empty(run.Artifacts);
+        var local = Path.Combine(data, "ScratchReports", $"{run.Id}.md");
+        Assert.Equal("PRIVATE report", File.ReadAllText(local));
+        var engineering = Path.Combine(data, $"{Guid.NewGuid():D}.md");
+        File.WriteAllText(engineering, "keep");
+        worker.PruneScratchReports(DateTime.UtcNow.AddDays(29));
+        Assert.True(File.Exists(local));
+        worker.PruneScratchReports(DateTime.UtcNow.AddDays(31));
+        Assert.False(File.Exists(local));
+        Assert.True(File.Exists(engineering));
+    }
+
+    [Fact]
     public async Task Hosted_Group_Selection_Survives_Schedule_And_Retry_And_Scopes_Each_Approval()
     {
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
@@ -1520,7 +1636,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Directory.CreateDirectory(_tempDir);
         var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), "local_pc", "demo",
             "Test", "Engineer", 1, "Propose one step", ["fs_read"], "Test", "", 1);
-        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, "Next broker action");
+        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, new("Next broker action")).Info;
         var limit = info.ArgumentList.IndexOf("--max-autopilot-continues");
         Assert.True(limit >= 0);
         Assert.Equal("0", info.ArgumentList[limit + 1]);
@@ -1558,44 +1674,60 @@ public sealed class OrchestratorBehaviorTests : IDisposable
             Write-Output '{"type":"session.task_complete","data":{"summary":"No action proposed."}}'
             """;
         await Assert.ThrowsAsync<System.Text.Json.JsonException>(ReadTurn);
+
+        info.ArgumentList[^1] = """
+            $inputText = [Console]::In.ReadToEnd()
+            if ($inputText -ne 'private managed context') { exit 1 }
+            Write-Output '{"type":"assistant.turn_start","data":{"turnId":"t1"}}'
+            Write-Output '{"type":"assistant.message","data":{"turnId":"t1","toolRequests":[],"content":"{\"action\":\"finish\",\"report\":\"ok\"}"}}'
+            Write-Output '{"type":"assistant.turn_end","data":{"turnId":"t1"}}'
+            Write-Output '{"type":"result","exitCode":0}'
+            """;
+        Task<string> Piped() => adapter.RunPairedProcessAsync(info, job.Attempt.RunId, _ => { }, timeout.Token,
+            brokerTurn: true, standardInput: "private managed context");
+        Assert.Equal("""{"action":"finish","report":"ok"}""", await Piped());
+        info.ArgumentList[^1] = info.ArgumentList[^1].Replace("turn_end\",\"data\":{\"turnId\":\"t1", "turn_end\",\"data\":{\"turnId\":\"t2");
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(Piped);
     }
 
     [Theory]
     [InlineData(false, null)]
     [InlineData(true, "Return one JSON action.")]
-    public void Paired_Cli_Local_Default_Approves_Mcp_Without_Expanding_Native_Tools(bool read, string? actionPrompt)
+    public void Paired_Cli_Denies_Ambient_Skills_And_Mcp_Without_Expanding_Native_Tools(bool read, string? actionPrompt)
     {
         Directory.CreateDirectory(_tempDir);
         var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), "local_pc", "demo",
             "Test", "Analyst", 1, "Summarize", read ? ["fs_read"] : [], "Test", "--restricted --allow-all", 1);
-        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, actionPrompt);
+        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, actionPrompt == null ? null : new(actionPrompt)).Info;
         var args = info.ArgumentList;
         var visible = args.Skip(args.IndexOf("--available-tools") + 1).TakeWhile(arg => !arg.StartsWith("--"));
-        Assert.Equal(read ? ["task_complete", "skill", "mcp:*", "view", "glob", "grep"]
-                          : new[] { "task_complete", "skill", "mcp:*" }, visible);
-        Assert.Contains("--allow-all-tools", args);
-        Assert.Contains("--enable-all-github-mcp-tools", args);
-        Assert.DoesNotContain(args, arg => arg is "--no-default-mcps" or "--disable-builtin-mcps" or "--no-config-plugins"
-            or "--no-aec" or "--allow-all" or "--allow-all-paths" or "--allow-all-urls" or "--trust-folder" or "--restricted");
+        Assert.Equal(read ? ["task_complete", "view", "glob", "grep"] : new[] { "task_complete" }, visible);
+        Assert.DoesNotContain(args, arg => arg is "--allow-all-tools" or "--enable-all-github-mcp-tools"
+            or "--allow-all" or "--allow-all-paths" or "--allow-all-urls" or "--trust-folder" or "--restricted");
         var denied = args.Where((_, i) => i > 0 && args[i - 1] == "--deny-tool").ToArray();
         foreach (var rule in new[] { "shell", "write", "memory", "url" }) Assert.Contains(rule, denied);
         Assert.Equal(!read, denied.Contains("read"));
         Assert.False(info.Environment.ContainsKey("COPILOT_ALLOW_ALL"));
         Assert.False(info.Environment.ContainsKey("COPILOT_ASSISTED_APPROVAL"));
         Assert.Contains(job.Inputs, args[^1]);
-        Assert.Contains("skills and MCP tools", args[^1]);
+        Assert.DoesNotContain("skills and MCP tools", args[^1]);
         Assert.Contains(actionPrompt ?? "standalone Markdown report", args[^1]);
+        var managed = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, new("Next step", "Private MCP result"));
+        Assert.DoesNotContain("-p", managed.Info.ArgumentList);
+        Assert.DoesNotContain(managed.Info.ArgumentList, arg => arg.Contains("Private MCP result"));
+        Assert.Contains("Next step", managed.Input);
+        Assert.Contains("Private MCP result", managed.Input);
     }
 
     [Theory]
-    [InlineData("local_pc", true)]
-    [InlineData("devbox", false)]
-    public void Paired_Cli_Restricted_And_Dev_Box_Ignore_Prompt_Requests_To_Enable_Tools(string type, bool restricted)
+    [InlineData("local_pc")]
+    [InlineData("devbox")]
+    public void Paired_Cli_Ignores_Prompt_Requests_To_Enable_Tools(string type)
     {
         Directory.CreateDirectory(_tempDir);
         var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), type, "demo",
             "Test", "Analyst", 1, "Summarize", ["fs_read"], "Use MCP", "--allow-all-tools --available-tools skill mcp:*", 1);
-        var args = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true, restricted: restricted).ArgumentList;
+        var args = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true).Info.ArgumentList;
         Assert.Contains("--no-aec", args);
         Assert.Contains("--no-config-plugins", args);
         Assert.Contains("--no-default-mcps", args);
@@ -1614,12 +1746,12 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Directory.CreateDirectory(_tempDir);
         var job = new RunnerJob(new(Guid.NewGuid().ToString(), "attempt"), "local_pc", "demo",
             "Test", "Analyst", 1, "Return a report", [], "Test", @"C:\not-the-workspace", 1);
-        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true);
+        var info = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, true).Info;
         Assert.Equal(_tempDir, info.WorkingDirectory);
         Assert.DoesNotContain("view", info.ArgumentList);
         Assert.DoesNotContain("--allow-all-paths", info.ArgumentList);
         Assert.DoesNotContain("--max-autopilot-continues", info.ArgumentList);
-        var readOnly = LocalPcRuntimeAdapter.PairedStartInfo(job with { Tools = ["fs_read"] }, _tempDir, true);
+        var readOnly = LocalPcRuntimeAdapter.PairedStartInfo(job with { Tools = ["fs_read"] }, _tempDir, true).Info;
         Assert.Contains("view", readOnly.ArgumentList);
         Assert.DoesNotContain("--allow-tool", readOnly.ArgumentList);
 

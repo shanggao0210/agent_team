@@ -42,6 +42,8 @@ export interface RunnerDevice {
     allowWrite?: boolean;
     executionProfile?: string;
     actions?: string[];
+    managedTools?: string[] | null;
+    scratchReportDays?: number;
     dependencies?: { name: 'dotnet' | 'node' | 'npm' | 'pwsh' | 'powershell' | 'gh' | 'git' | 'az'; status: 'found' | 'missing' }[];
     discoverRepositories?: boolean;
     repositories?: {
@@ -84,7 +86,7 @@ export type EventType =
 export interface ToolOption {
   id: string;
   name: string;
-  category: 'filesystem' | 'git' | 'shell' | 'ado' | 'web';
+  category: 'filesystem' | 'git' | 'shell' | 'ado' | 'web' | 'skill' | 'mcp';
   description: string;
   supportedInMvp: boolean;
 }
