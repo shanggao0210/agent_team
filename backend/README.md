@@ -65,11 +65,23 @@ $env:Resources__Storage = "Azure"
 $env:AzureResources__BlobStorage__ServiceUri = "https://<account>.blob.core.windows.net"
 ```
 
+## V2.1: Memory and Ask Agent
+
+- **Agent Roster → View details → Memory** lists this agent's recorded experiences and saved preferences, project knowledge and lessons. Search or filter, add a memory, correct it, inspect its previous versions, pin it or forget it. Run links open Work Center. Run details show which memory IDs were selected, not copies of their text.
+- **Agent Roster → Ask** starts or resumes a conversation. Ask about a project, objective, failure, or run ID. The first response shows matching historical evidence, even with the runner offline. Follow-ups can refer to those records. Start a new conversation from the selector to change topics. **Save as memory** opens a draft for review; questions and answers do not become instructions automatically.
+- **Synthesize with Copilot** is optional. It sends the selected evidence and up to three related questions to the active agent's online, approved default V2.1 runner. That runner must be idle and still authorized for the source workspaces. It uses an isolated temporary directory, no repository, MCP, Skill, shell or file access, and no task or approval workflow. The answer is stored with the conversation. A timeout or failed answer leaves the evidence available. This is not a live query or a way to execute work.
+
+**Storage and privacy.** The API creates `agent_notebooks` and an agent history index on startup in SQLite or PostgreSQL. Notebook reads and updates use `GET` and `POST /api/agents/{id}/notebook` (owner only on hosted deployments). Browser Demo uses browser storage and shows evidence without calling Copilot. Existing terminal runs become experiences on demand, without copying whole reports. Summaries use objectives, outcomes, feedback and bounded text excerpts, not task inputs, raw logs or diagnostic transcripts. Scratch experiences show only the objective and outcome, never the local report. Questions, saved memories, corrections and answers are workspace data: do not paste sensitive device-only material.
+
+**Recall.** Each new task, schedule occurrence or retry selects up to five records by word overlap, project, pinning, preferences and recency. Run-derived context requires the same agent, runner, workspace, repository selection and checkout binding. Local CLI runs also bind to the resolved working directory. Unscoped manager preferences are agent-wide; set a project to narrow them. Memory is reference data, never a permission grant. Paired tasks select memory at claim time. Older runners can still work without recall; [update the runner](#pair-a-windows-pc-or-dev-box) and restart it without re-pairing for V2.1. Simulators show selection but do not run a model.
+
+**Retention.** Memory survives configuration changes and restarts, but is not copied when duplicating an agent. Corrections retain up to ten previous versions. Forgetting removes the entry and revisions, drops affected answers, and excludes a forgotten experience from future backfill without deleting its source run. Separately saved memories and the user's questions remain until explicitly removed. Deleting a conversation does not delete saved memories. Agent deletion and workspace reset remove the notebook. The short-lived synthesis request itself is not replayed on restart.
+
 ## Delete an agent
 
 **Agent Roster → More actions (…) → Delete** shows the affected counts and requires confirmation. Use **Archive** instead to keep the agent and its history for later restoration.
 
-`DELETE /api/agents/{id}` returns `409` while any run is queued, running, waiting for approval or cancelling. Finish or cancel that work first. A missing agent returns `404`. Successful deletion (`204`) removes the agent, versions, coaching notes, tasks, schedules (including paused schedules), runs, logs, timelines and stored artifacts. Related audit entries are replaced by an `agent.deleted` event. Browser Demo applies the same deletion to its own browser cache.
+`DELETE /api/agents/{id}` returns `409` while any run is queued, running, waiting for approval or cancelling. Finish or cancel that work first. A missing agent returns `404`. Successful deletion (`204`) removes the agent, versions, coaching notes, memories, conversations, tasks, schedules (including paused schedules), runs, logs, timelines and stored artifacts. Related audit entries are replaced by an `agent.deleted` event. Browser Demo applies the same deletion to its own browser cache.
 
 Artifact cleanup precedes the database transaction so failed cleanup can be retried. Deletion does not remove paired runners, their separate local report copies, downloaded files or external changes such as commits and pull requests.
 
@@ -327,7 +339,19 @@ Use one workspace alias for a directory containing 1–32 explicitly listed Git 
 
 ## Running Tests
 
+For the full backend suite:
+
 ```powershell
 cd backend
 dotnet test
 ```
+
+For the paired-runner and Work Center regressions, run both commands from the repository root on Windows with .NET 10, Git, Node.js 22.13+ and the frontend dependencies installed. [Copilot must validate the final changes](../.github/copilot-instructions.md) before reporting completion or pushing.
+
+```powershell
+dotnet test .\backend\tests\AgentTeam.Tests -c Release -p:TreatWarningsAsErrors=true `
+  --filter 'FullyQualifiedName~ManagedSessionTests|FullyQualifiedName~DevelopmentBrokerTests|FullyQualifiedName~OrchestratorBehaviorTests|FullyQualifiedName~LocalResourcesTests'
+node --experimental-strip-types --test .\web\tests\agentStatus.test.mjs .\web\tests\workCenter.test.mjs
+```
+
+The managed tests use a temporary Node.js stdio MCP server and scripted Copilot replies, not live Azure DevOps data. They check per-agent context and permissions, approval handling across native and MCP actions, and local-only scratch reports and cleanup. The frontend tests render the workspace picker to check assignment defaults and saved schedule choices.

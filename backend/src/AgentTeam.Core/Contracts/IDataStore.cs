@@ -18,6 +18,9 @@ public interface IDataStore
     Task UpsertAgentAsync(AgentDefinition agent, CancellationToken ct = default);
     Task<bool> TryUpdateAgentAsync(AgentDefinition agent, CancellationToken ct);
     Task DeleteAgentAsync(string id, CancellationToken ct);
+    Task<AgentNotebook?> GetNotebookAsync(string id, CancellationToken ct);
+    Task<bool> TrySaveNotebookAsync(string id, AgentNotebook notebook, string expectedRevision, CancellationToken ct);
+    Task<List<MemorySource>> GetMemorySourcesAsync(string id, CancellationToken ct);
 
     // Runtimes
     Task<List<RuntimeInstance>> GetRuntimesAsync(CancellationToken ct = default);

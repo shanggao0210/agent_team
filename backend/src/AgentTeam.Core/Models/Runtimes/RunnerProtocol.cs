@@ -16,7 +16,7 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
     string Platform, string AgencyVersion, bool Ready, bool AllowWrite = false,
     string? ExecutionProfile = null, string[]? Actions = null, RunnerDependency[]? Dependencies = null,
     RunnerRepository[]? Repositories = null, bool DiscoverRepositories = false,
-    string[]? ManagedTools = null, int ScratchReportDays = 30)
+    string[]? ManagedTools = null, int ScratchReportDays = 30, bool SupportsMemory = false)
 {
     // Null means a pre-V2 worker. An empty inventory still supports scratch sessions.
     public const string Scratch = "@scratch";
@@ -132,8 +132,10 @@ public sealed record ApprovalReply(bool? Approved);
 public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool RequestWork);
 public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
-    string[]? Repositories = null, string? RepositoryBinding = null);
-public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job);
+    string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null);
+public sealed record RunnerQuestion(string Id, string Context);
+public sealed record RunnerAnswer(string Id, string? Text);
+public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job, RunnerQuestion? Question = null);
 public sealed record RunnerNote(string Kind, string Message, string? Report = null)
 {
     public const int MaxMessageLength = 2048;

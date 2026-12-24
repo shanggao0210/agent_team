@@ -7,6 +7,7 @@ import {
   Edit3,
   Ellipsis,
   History,
+  MessageCircle,
   Pause,
   Play,
   RotateCcw,
@@ -70,6 +71,7 @@ export const AgentRosterPage: React.FC = () => {
   // Action modals & drawers
   const [assignTarget, setAssignTarget] = useState<AgentDefinition | null>(null);
   const [reviewAgentId, setReviewAgentId] = useState<string | null>(null);
+  const [askFirst, setAskFirst] = useState(false);
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const [deleteId, setDeleteId] = useState<string>();
   const [deleting, setDeleting] = useState(false);
@@ -398,10 +400,14 @@ export const AgentRosterPage: React.FC = () => {
                       <Send size={12} aria-hidden="true" /> Assign Task
                     </button>
 
+                    <button type="button" className="btn btn-sm" aria-label={`Ask ${agent.name}`}
+                      onClick={() => { setAskFirst(true); setReviewAgentId(agent.id); }}>
+                      <MessageCircle size={13} aria-hidden="true" /> Ask
+                    </button>
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => setReviewAgentId(agent.id)}
+                      onClick={() => { setAskFirst(false); setReviewAgentId(agent.id); }}
                     >
                       <BarChart3 size={12} aria-hidden="true" /> View details
                     </button>
@@ -502,7 +508,7 @@ export const AgentRosterPage: React.FC = () => {
         {deleteTarget ? (
           <>
             <p id="delete-agent-warning">
-              Permanently delete <strong>{deleteTarget.name}</strong>, all configuration versions, coaching notes,
+              Permanently delete <strong>{deleteTarget.name}</strong>, all configuration versions, coaching notes, memories, conversations,
               and the following work from Agent Team? <strong>This cannot be undone.</strong>
             </p>
             <dl className="delete-agent-counts">
@@ -725,6 +731,7 @@ export const AgentRosterPage: React.FC = () => {
       {reviewAgent && (
         <AgentPerformanceDrawer
           agent={reviewAgent}
+          initialTab={askFirst ? 'Ask Agent' : 'Overview'}
           onClose={() => setReviewAgentId(null)}
           onAssignTask={(ag) => setAssignTarget(ag)}
         />

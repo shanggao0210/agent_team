@@ -19,22 +19,26 @@ import type { AgentDefinition, CoachingNote } from '../types/domain';
 import { computeAgentPerformance, formatDuration } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { AgentStatusBadges, RunStateBadge } from './StatusBadge';
+import { AgentNotebookPanel } from './AgentNotebookPanel';
 
 interface AgentPerformanceDrawerProps {
   agent: AgentDefinition;
+  initialTab?: 'Overview' | 'Ask Agent';
   onClose: () => void;
   onAssignTask: (agent: AgentDefinition) => void;
 }
 
 export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   agent,
+  initialTab = 'Overview',
   onClose,
   onAssignTask,
 }) => {
-  const { runs, tasks, runtimes, agentStatuses, rateRun, addCoachingNote, navigate, openRunInWorkCenter } =
+  const { runs, tasks, runtimes, agentStatuses, rateRun, addCoachingNote, navigate, openRunInWorkCenter, appMode, runnerApi } =
     useAppStore();
   const [noteCategory, setNoteCategory] = useState<CoachingNote['category']>('coaching');
   const [noteText, setNoteText] = useState('');
+  const [tab, setTab] = useState<'Overview' | 'Memory' | 'Ask Agent'>(initialTab);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -116,7 +120,14 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
           </button>
         </div>
 
-        <div className="drawer-body">
+        <div className="tabs agent-tabs" role="group" aria-label="Agent details">
+          {(['Overview', 'Memory', 'Ask Agent'] as const).map(name =>
+            <button key={name} type="button" className={`tab-btn${tab === name ? ' active' : ''}`}
+              aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
+        </div>
+        {tab !== 'Overview' ? (
+          <AgentNotebookPanel key={`${appMode}:${runnerApi.baseUrl}:${agent.id}:${tab}`} agent={agent} tab={tab} onClose={onClose} />
+        ) : <div className="drawer-body">
           <section className="agent-configuration">
             <h3 className="card-title">Configuration</h3>
             {agent.tagline && <p>{agent.tagline}</p>}
@@ -401,7 +412,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
               </div>
             )}
           </section>
-        </div>
+        </div>}
 
         {/* Footer */}
         <div className="drawer-footer">

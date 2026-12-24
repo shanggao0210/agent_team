@@ -98,7 +98,8 @@ public sealed partial class LocalPcRuntimeAdapter
             Do not include secrets or credentials.
             """;
         // Agency replaces inherited stdin when -p is present. Pipe the entire managed turn instead.
-        if (prompt?.LocalContext != null) return (info, $"{text}\n{prompt.LocalContext}\n");
+        if (prompt?.LocalContext != null || job.MemoryContext != null)
+            return (info, $"{text}\n{job.MemoryContext}\n{prompt?.LocalContext}\n");
         Add("-p", text);
         return (info, null);
     }

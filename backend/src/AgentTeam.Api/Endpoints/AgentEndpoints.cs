@@ -24,6 +24,11 @@ public static class AgentEndpoints
             return agent is null ? Results.NotFound() : Results.Ok(agent);
         });
 
+        group.MapGet("/{id}/notebook", async (string id, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+            await orchestrator.GetNotebookAsync(id, ct) is { } book ? Results.Ok(book) : Results.NotFound());
+        group.MapPost("/{id}/notebook", async (string id, NotebookRequest request, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+            await orchestrator.ChangeNotebookAsync(id, request, ct) is { } book ? Results.Ok(book) : Results.NotFound());
+
         group.MapPost("/", async (CreateAgentRequest req, TaskOrchestratorService orchestrator, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Name))

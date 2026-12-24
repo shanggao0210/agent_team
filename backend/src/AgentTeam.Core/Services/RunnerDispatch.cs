@@ -9,6 +9,13 @@ public sealed partial class TaskOrchestratorService
 
     private SemaphoreSlim WakeSignal(string id) => _wake.GetOrAdd(id, _ => new SemaphoreSlim(0, 1));
 
+    private void WakeRunner(string id)
+    {
+        var signal = WakeSignal(id);
+        lock (signal)
+            if (signal.CurrentCount == 0) signal.Release();
+    }
+
     public Task WaitForWorkAsync(string id, CancellationToken ct) =>
         WakeSignal(id).WaitAsync(TimeSpan.FromSeconds(20), ct);
 
@@ -32,8 +39,7 @@ public sealed partial class TaskOrchestratorService
             var advanced = schedule is null ? null : AdvanceSchedule(schedule, run.Id);
             if (!await _dataStore.TryQueueAsync(task, run, agent, schedule, advanced, ct))
                 return new() { Ok = false, Error = "Agent or schedule changed before queueing. Refresh and retry." };
-            var signal = WakeSignal(rt.Id);
-            if (signal.CurrentCount == 0) signal.Release();
+            WakeRunner(rt.Id);
             await AuditAsync("task.queued", "run", run.Id, $"Queued for {rt.Name} / {task.Workspace}", ct);
             await NotifyAsync("run_updated", run.Id, ct);
             return new() { Ok = true, Run = run, Task = task };
@@ -80,7 +86,8 @@ public sealed partial class TaskOrchestratorService
                         pulse.Profile.Repositories!.Any(r.SameCheckout)).Select(r => r.Identity!).ToArray()
                 };
             }
-            var managedChanged = registered.ScratchReportDays != pulse.Profile.ScratchReportDays ||
+            var managedChanged = registered.SupportsMemory != pulse.Profile.SupportsMemory ||
+                registered.ScratchReportDays != pulse.Profile.ScratchReportDays ||
                 (registered.ManagedTools == null) != (pulse.Profile.ManagedTools == null) ||
                 !(registered.ManagedTools ?? []).SequenceEqual(pulse.Profile.ManagedTools ?? []);
             if (managedChanged && pulse.Active.Length > 0) return null;
@@ -119,7 +126,10 @@ public sealed partial class TaskOrchestratorService
                     if (job is not null) break;
                 }
             }
-            return new(renewed.ToArray(), cancel.ToArray(), job);
+            var question = job == null && pulse.RequestWork && pulse.Active.Length == 0 && open.Count == 0 &&
+                pulse.Profile is { Ready: true, SupportsMemory: true }
+                ? await ClaimQuestionAsync(heartbeat, ct) : null;
+            return new(renewed.ToArray(), cancel.ToArray(), job, question);
         }
         finally { _dispatchGate.Release(); }
     }
@@ -138,16 +148,17 @@ public sealed partial class TaskOrchestratorService
             await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
             return null;
         }
+        var (usage, memory) = rt.Device!.Profile!.SupportsMemory ? await RecallAsync(task, ct) : (null, null);
         var attempt = new Attempt(run.Id, Revision());
         var leased = run with
         {
-            Revision = Revision(),
+            Revision = Revision(), MemoryUsed = usage,
             Dispatch = run.Dispatch! with { AttemptId = attempt.AttemptId, LeaseUntil = _clock.GetUtcNow().AddSeconds(90) }
         };
         if (!await _dataStore.TryUpdateDispatchAsync(leased, run.Revision!, ct)) return null;
         return new(attempt, rt.Type, task.Workspace!, version.Name, version.Role, version.Version,
             version.Instructions, [.. version.AllowedTools], task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
-            task.Repositories, task.RepositoryBinding);
+            task.Repositories, task.RepositoryBinding, memory);
     }
 
     public async Task<RunnerReceipt?> ReportAsync(string id, RunnerBatch batch, CancellationToken ct)

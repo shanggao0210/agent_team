@@ -1614,6 +1614,24 @@ tbody tr:hover {
   gap: 20px;
 }
 
+.agent-tabs { margin: 14px 24px 0; }
+.notebook { font-size: 13px; gap: 14px; }
+.memory-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-muted);
+  overflow-wrap: anywhere;
+}
+.memory-filters :is(input, select) { flex: 1 1 130px; min-width: 0; }
+.memory-text { white-space: pre-wrap; line-height: 1.55; }
+.memory-evidence { border-left: 3px solid var(--accent); padding-left: 12px; }
+.memory-evidence .row { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
+.memory-usage { font-size: 13px; overflow-wrap: anywhere; }
+.memory-usage summary, .memory-card summary { cursor: pointer; }
+
 .drawer-footer {
   padding: 14px 24px;
   border-top: 1px solid var(--border-subtle);

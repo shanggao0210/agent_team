@@ -28,12 +28,14 @@ import {
 import type {
   AgencyMcpPolicy,
   AgentDefinition,
+  AgentNotebook,
   AgentLifecycle,
   AppMode,
   AuditEvent,
   AvatarStyle,
   CoachingNote,
   NavScreen,
+  NotebookChange,
   RunEvent,
   RunRecord,
   RunnerConnectionMode,
@@ -51,6 +53,7 @@ import type {
 } from '../types/domain';
 import { getTeamStatus, standupActivity, type AgentStatus } from '../utils/performance';
 import { nextOccurrence, scheduleWeekday } from '../utils/schedule';
+import { changeDemoNotebook, demoNotebook, demoRecall } from '../utils/notebook';
 import { useNavigation } from './useNavigation';
 
 const SIMULATE_STORAGE_KEY = 'agent-team-simulate-state-v1';
@@ -225,6 +228,8 @@ interface AppContextValue {
   duplicateAgent: (agentId: string) => Promise<AgentDefinition | null>;
   setAgentLifecycle: (agentId: string, lifecycle: AgentLifecycle) => Promise<void>;
   deleteAgent: (agentId: string) => Promise<void>;
+  getNotebook: (id: string) => Promise<AgentNotebook>;
+  changeNotebook: (id: string, revision: string, change: NotebookChange) => Promise<AgentNotebook>;
   testAgentConfig: (
     runtimeId: string,
     allowedTools: string[],
@@ -828,6 +833,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setState(next);
   };
 
+  const getDemoNotebook = useCallback(async (id: string) => {
+    const agent = state.agents.find(a => a.id === id);
+    if (!agent) throw new Error('Agent not found.');
+    return demoNotebook(agent, state.runs, state.tasks);
+  }, [state.agents, state.runs, state.tasks]);
+
+  const changeNotebook = async (id: string, revision: string, change: NotebookChange) => {
+    if (appMode !== 'simulate') return activeClient.changeNotebook(id, revision, change);
+    const agent = state.agents.find(a => a.id === id);
+    if (!agent) throw new Error('Agent not found.');
+    const view = demoNotebook(agent, state.runs, state.tasks);
+    if (view.revision !== revision) throw new Error('Memory changed. Refresh and try again.');
+    const updated = { ...agent, demoNotebook: changeDemoNotebook(agent, view, change, uid) };
+    const next = { ...state, agents: state.agents.map(a => a.id === id ? updated : a) };
+    localStorage.setItem(SIMULATE_STORAGE_KEY, JSON.stringify(next));
+    setState(next);
+    return demoNotebook(updated, next.runs, next.tasks);
+  };
+
   const testAgentConfig = async (
     runtimeId: string,
     allowedTools: string[],
@@ -1036,6 +1060,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const runId = uid('run');
     const newTask: TaskRecord = {
       id: taskId,
+      workspace: input.workspace,
+      repositories: input.repositories,
       objective: input.objective.trim(),
       inputs: input.inputs.trim(),
       agentId: agent.id,
@@ -1048,6 +1074,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const newRun: RunRecord = {
       id: runId,
+      memoryUsed: demoRecall(agent, state.runs, state.tasks, newTask),
       taskId,
       agentId: agent.id,
       agentVersion: agent.currentVersion,
@@ -1523,6 +1550,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         duplicateAgent,
         setAgentLifecycle,
         deleteAgent,
+        getNotebook: appMode === 'simulate' ? getDemoNotebook : activeClient.getNotebook,
+        changeNotebook,
         testAgentConfig,
         startTask,
         cancelRun,

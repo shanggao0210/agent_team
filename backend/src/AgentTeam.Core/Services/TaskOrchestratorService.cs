@@ -538,6 +538,17 @@ public sealed partial class TaskOrchestratorService
         if (paired)
             return await QueueDeviceTaskAsync(task, run, runningAgent, schedule, ct);
 
+        string? workingDirectory = null;
+        if (_runnerOptions.ExecutionMode == RunnerExecutionMode.AgencyCopilot)
+        {
+            // Pin the directory used for recall and execution, even if the adapter waits for a slot.
+            var directory = Directory.Exists(task.Inputs) ? task.Inputs :
+                Directory.Exists(runtime.DefaultWorkingDir?.Trim()) ? runtime.DefaultWorkingDir.Trim() : Directory.GetCurrentDirectory();
+            workingDirectory = Path.GetFullPath(directory);
+            task = task with { RepositoryBinding = "local:" + Digest(Path.TrimEndingDirectorySeparator(workingDirectory)) };
+        }
+        var (usage, memory) = await RecallAsync(task, ct);
+        run = run with { MemoryUsed = usage };
         await _dataStore.UpsertTaskAsync(task, ct);
         await _dataStore.UpsertRunAsync(run, ct);
         await _dataStore.UpsertAgentAsync(runningAgent, ct);
@@ -545,7 +556,7 @@ public sealed partial class TaskOrchestratorService
         await NotifyAsync("run_updated", runId, ct);
 
         // Execute asynchronously through the runtime adapter
-        var ctx = new RuntimeExecutionContext(run, task, runningAgent, runtime, ApplyRunProgressAsync);
+        var ctx = new RuntimeExecutionContext(run, task, runningAgent, runtime, ApplyRunProgressAsync, workingDirectory, memory);
         _ = Task.Run(async () =>
         {
             try

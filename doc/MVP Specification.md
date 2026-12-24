@@ -22,9 +22,9 @@ Deliver a usable, polished **browser-based personal Agent Team control panel**: 
 | Screen | Key elements | Core interaction |
 |---|---|---|
 | My Agent Team | Agent cards, status chips, quick actions, activity strip | Select agent and assign task |
-| Agent Roster | Status and runner, success rate, runs, rating, current or last task | Assign work, view details, manage agents or onboard in four steps |
+| Agent Roster | Status and runner, success rate, runs, rating, current or last task | Assign work, ask about history, manage memory in agent details, manage agents or onboard in four steps |
 | Work Center | Task list, schedules, state, assignee, runtime, run history | Start, schedule, inspect, cancel |
-| Run Detail | Live event timeline, logs, artifact links | Understand real progress |
+| Run Detail | Live event timeline, logs, artifact links, memory references | Understand real progress and trace prior evidence |
 | Execution Environments | Runner status, heartbeat age, permissions and troubleshooting | Register, pair, inspect or reconnect a runner |
 
 Deliver as a browser-based, desktop-first web application (not a native desktop app) with an accessible modern visual system, responsive layouts, dark/light mode, and distinct empty/error/offline states.
@@ -67,6 +67,11 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 - **Mark as read** hides an individual update from Standup and its counts, not from Work Center or performance history. Local and Remote save this across devices in the workspace; Simulate saves it in this browser.
 - Opening a live trace in Work Center, requesting Stop successfully, or approving or rejecting an action makes the corresponding update eligible. Viewing a pending approval is not a decision. The next progress event, approval request, final result and follow-up appear independently. Live agent and runner warnings cannot be dismissed.
 - A completed run remains inspectable after reload.
+
+### V2.1 — Agent memory and historical questions
+- Existing terminal runs provide private, source-linked experiences. An agent can recall scoped historical evidence and manager-approved memories, not another agent's notebook. Pins do not bypass workspace or repository restrictions.
+- Memory supports filtering, correction, pinning and forgetting. Backfill must not restore a forgotten experience. Clones start with no memory or conversations; permanent deletion removes both.
+- Ask Agent is independent of Assign Task. It supports persistent threads, follow-ups, Work Center citations, explicit saves and an insufficient-evidence state. Historical browsing works offline from the runner; optional Copilot synthesis is read-only and never creates a task. See [data boundaries and rollout](../backend/README.md#v21-memory-and-ask-agent).
 
 ### US-04 Safe cancellation
 **As a user**, I cancel a running task.

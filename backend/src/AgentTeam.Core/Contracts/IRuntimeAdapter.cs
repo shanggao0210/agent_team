@@ -21,7 +21,9 @@ public sealed record RuntimeExecutionContext(
     TaskRecord Task,
     AgentDefinition Agent,
     RuntimeInstance Runtime,
-    Func<RunProgressUpdate, CancellationToken, Task> OnProgressAsync
+    Func<RunProgressUpdate, CancellationToken, Task> OnProgressAsync,
+    string? WorkingDirectory = null,
+    string? MemoryContext = null
 );
 
 /// <summary>

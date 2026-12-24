@@ -43,6 +43,7 @@ export interface RunnerDevice {
     executionProfile?: string;
     actions?: string[];
     managedTools?: string[] | null;
+    supportsMemory?: boolean;
     scratchReportDays?: number;
     dependencies?: { name: 'dotnet' | 'node' | 'npm' | 'pwsh' | 'powershell' | 'gh' | 'git' | 'az'; status: 'found' | 'missing' }[];
     discoverRepositories?: boolean;
@@ -110,6 +111,37 @@ export interface CoachingNote {
   text: string;
 }
 
+export type MemoryKind = 'experience' | 'semantic' | 'procedural' | 'preference';
+export interface MemoryRevision {
+  text: string;
+  kind: MemoryKind;
+  project: string;
+  updatedAt: string;
+}
+export interface AgentMemory extends MemoryRevision {
+  id: string;
+  pinned: boolean;
+  sourceRunIds: string[];
+  revisions: MemoryRevision[];
+}
+export interface ConversationTurn {
+  id: string;
+  question: string;
+  createdAt: string;
+  evidenceIds: string[];
+  answer?: string;
+}
+export interface AgentNotebook {
+  revision: string;
+  entries: AgentMemory[];
+  threads: { id: string; turns: ConversationTurn[] }[];
+}
+export type NotebookChange =
+  | { action: 'save'; id?: string; text: string; kind: MemoryKind; project: string; pinned: boolean; sourceRunIds: string[] }
+  | { action: 'pin'; id: string; pinned: boolean }
+  | { action: 'forget' | 'deleteThread' | 'synthesize'; id: string }
+  | { action: 'ask'; id?: string; text: string };
+
 export interface AgentDefinition {
   id: string;
   name: string;
@@ -131,6 +163,7 @@ export interface AgentDefinition {
   currentVersion: number;
   versions: AgentVersion[];
   coachingNotes?: CoachingNote[];
+  demoNotebook?: AgentNotebook & { forgotten: string[] };
   createdAt: string;
   updatedAt: string;
 }
@@ -241,6 +274,7 @@ export interface RunRecord {
   cancelRequestedAt?: string;
   managerRating?: number; // 1-5 manager quality rating
   managerFeedback?: string;
+  memoryUsed?: Pick<AgentMemory, 'id' | 'kind' | 'sourceRunIds'>[];
 }
 
 export interface TaskRecord {

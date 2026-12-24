@@ -4,10 +4,12 @@ import { readApiResponse } from './response';
 import type {
   ActionRequest,
   AgentDefinition,
+  AgentNotebook,
   AgentLifecycle,
   AuditEvent,
   CoachingNote,
   DeviceAction,
+  NotebookChange,
   PairInvitation,
   PairRequest,
   RunRecord,
@@ -130,6 +132,11 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       }),
     getProviders: () => requestJson<ProviderStatusDto>('/providers'),
     getState: () => requestWorkspace('/state'),
+    getNotebook: (id: string) => requestJson<AgentNotebook>(`/agents/${encodeURIComponent(id)}/notebook`, { cache: 'no-store' }),
+    changeNotebook: (id: string, revision: string, change: NotebookChange) =>
+      requestJson<AgentNotebook>(`/agents/${encodeURIComponent(id)}/notebook`, {
+        method: 'POST', body: JSON.stringify({ ...change, revision }),
+      }),
     resetWorkspace: (seedDemo = false) =>
       requestWorkspace(`/reset?seedDemo=${seedDemo ? 'true' : 'false'}`, {
         method: 'POST',

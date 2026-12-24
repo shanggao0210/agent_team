@@ -26,6 +26,7 @@ public sealed class SqliteDataStore : IDataStore
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = _dbPath,
+            ForeignKeys = true,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Shared
         }.ToString();
@@ -55,6 +56,11 @@ public sealed class SqliteDataStore : IDataStore
                     payload TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS agent_notebooks (
+                    id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                    payload TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS runtimes (
                     id TEXT PRIMARY KEY,
                     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -72,6 +78,8 @@ public sealed class SqliteDataStore : IDataStore
                     started_at TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS runs_by_agent ON runs ((payload ->> 'agentId'), started_at DESC);
 
                 CREATE TABLE IF NOT EXISTS schedules (
                     id TEXT PRIMARY KEY,
@@ -121,6 +129,25 @@ public sealed class SqliteDataStore : IDataStore
 
     public Task<bool> TryUpdateAgentAsync(AgentDefinition agent, CancellationToken ct) =>
         TryUpdateAsync("UPDATE agents SET payload = $payload WHERE id = $id;", agent.Id, agent, null, ct);
+
+    public Task<AgentNotebook?> GetNotebookAsync(string id, CancellationToken ct) =>
+        QuerySingleAsync<AgentNotebook>("SELECT payload FROM agent_notebooks WHERE id = $id;", id, ct);
+
+    public Task<bool> TrySaveNotebookAsync(string id, AgentNotebook notebook, string expectedRevision, CancellationToken ct) =>
+        TryUpdateAsync(expectedRevision == ""
+            ? "INSERT INTO agent_notebooks SELECT id, $payload FROM agents WHERE id = $id ON CONFLICT(id) DO NOTHING;"
+            : "UPDATE agent_notebooks SET payload = $payload WHERE id = $id AND payload ->> 'revision' = $revision;",
+            id, notebook, expectedRevision == "" ? null : expectedRevision, ct);
+
+    public Task<List<MemorySource>> GetMemorySourcesAsync(string id, CancellationToken ct) =>
+        QueryListAsync<MemorySource>("""
+            SELECT json_object('task', json_set(t.payload, '$.inputs', ''),
+                'run', json_set(r.payload, '$.logs', json('[]'), '$.events', json('[]')))
+            FROM runs r JOIN tasks t ON t.id = r.payload ->> 'taskId'
+            WHERE r.payload ->> 'agentId' = $id AND t.payload ->> 'agentId' = $id
+                AND r.payload ->> 'state' IN ('completed', 'failed', 'cancelled', 'interrupted')
+            ORDER BY r.started_at DESC;
+            """, ct, id);
 
     public async Task DeleteAgentAsync(string id, CancellationToken ct)
     {
@@ -409,12 +436,13 @@ public sealed class SqliteDataStore : IDataStore
 
     // ---------- Internal SQL helpers ----------
 
-    private async Task<List<T>> QueryListAsync<T>(string sql, CancellationToken ct)
+    private async Task<List<T>> QueryListAsync<T>(string sql, CancellationToken ct, string? id = null)
     {
         var results = new List<T>();
         await using var conn = await OpenConnectionAsync(ct);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
+        if (id != null) cmd.Parameters.AddWithValue("$id", id);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {

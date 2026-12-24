@@ -49,4 +49,5 @@ public sealed record RunRecord
     public string? CancelRequestedAt { get; init; }
     public int? ManagerRating { get; init; }
     public string? ManagerFeedback { get; init; }
+    public MemoryUse[]? MemoryUsed { get; init; }
 }

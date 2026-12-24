@@ -446,7 +446,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
     {
         var runId = ctx.Run.Id;
         var rtId = ctx.Runtime.Id;
-        var workingDir = ResolveWorkingDirectory(ctx.Runtime.DefaultWorkingDir, ctx.Task.Inputs);
+        var workingDir = ctx.WorkingDirectory ?? throw new InvalidOperationException("Local working directory not resolved.");
         var stagingDir = Path.Combine(_localOptions.GetArtifactsDirectory(), "_staging", runId);
         Directory.CreateDirectory(stagingDir);
 
@@ -458,6 +458,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         {
             FileName = fileName,
             WorkingDirectory = workingDir,
+            RedirectStandardInput = ctx.MemoryContext != null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -467,8 +468,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         foreach (var arg in baseArgs) psi.ArgumentList.Add(arg);
 
         var prompt = BuildAgentPrompt(ctx.Agent, ctx.Task, stagingDir);
-        psi.ArgumentList.Add("-p");
-        psi.ArgumentList.Add(prompt);
+        if (!psi.RedirectStandardInput)
+        {
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add(prompt);
+        }
         psi.ArgumentList.Add("--output-format");
         psi.ArgumentList.Add("json");
         psi.ArgumentList.Add("--stream");
@@ -575,6 +579,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
         try
         {
+            if (psi.RedirectStandardInput)
+            {
+                await using var stdin = process.StandardInput;
+                await stdin.BaseStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes($"{prompt}\n{ctx.MemoryContext}\n"), ct);
+            }
             await process.WaitForExitAsync(ct);
             await Task.WhenAll(stdoutTask, stderrTask);
         }
@@ -979,15 +988,6 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         var parts = cmd.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return ("agency", ["copilot"]);
         return (parts[0], parts.Skip(1).ToArray());
-    }
-
-    private static string ResolveWorkingDirectory(string? configuredDir, string? inputs)
-    {
-        if (!string.IsNullOrWhiteSpace(inputs) && Directory.Exists(inputs.Trim()))
-            return inputs.Trim();
-        if (!string.IsNullOrWhiteSpace(configuredDir) && Directory.Exists(configuredDir.Trim()))
-            return configuredDir.Trim();
-        return Directory.GetCurrentDirectory();
     }
 
     private static RunEvent NewEvent(

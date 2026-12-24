@@ -1,12 +1,54 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
 import { readApiResponse } from '../src/api/response.ts';
 import { parseNavigation, runLink } from '../src/store/useNavigation.ts';
 import { nextOccurrence, scheduleWeekday } from '../src/utils/schedule.ts';
 import { getToolLabel, missingPrerequisite, toggleTool, toolOptions } from '../src/data/seed.ts';
 import { workspaceLabel } from '../src/utils/workspace.ts';
+import { changeDemoNotebook, demoNotebook, demoRecall } from '../src/utils/notebook.ts';
 
-test('managed grants survive removing native access and do not expose stale identities', () => {
+test('asking about a failed run keeps follow-ups cited, and forgetting survives Browser Demo reload', () => {
+  const agent = { id: 'alex' };
+  const task = { id: 't', agentId: agent.id, runtimeId: 'pc', objective: 'Review Juniper', inputs: '' };
+  const run = { ...task, taskId: task.id, id: 'r', startedAt: '2026-05-04T10:00:00Z', state: 'failed',
+    errorMessage: 'Queue exceeded quota.', artifacts: [] };
+  const view = () => demoNotebook(agent, [run, { ...run, id: 'borrowed', agentId: 'sam' }], [task]);
+  let n = 0;
+  function apply(change) {
+    agent.demoNotebook = JSON.parse(JSON.stringify(changeDemoNotebook(agent, view(), change, prefix => `${prefix}-${++n}`)));
+  }
+  apply({ action: 'ask', text: 'Why did Juniper fail?' });
+  const thread = view().threads[0].id;
+  apply({ action: 'ask', id: thread, text: 'What happened then?' });
+  assert.deepEqual(view().threads[0].turns.map(t => t.evidenceIds), [['run:r'], ['run:r']]);
+  assert.match(view().entries[0].text, /exceeded quota/);
+  apply({ action: 'forget', id: 'run:r' });
+  assert.deepEqual(view().entries, []);
+  assert.deepEqual(view().threads[0].turns[1].evidenceIds, []);
+  apply({ action: 'ask', text: 'Why did Juniper fail?' });
+  assert.deepEqual(view().threads[0].turns[0].evidenceIds, []);
+  assert.equal(run.state, 'failed');
+});
+
+test('Browser Demo keeps scratch reports private and scopes even pinned experience to the same runner', () => {
+  const agent = { id: 'alex' };
+  const task = { id: 't', agentId: agent.id, runtimeId: 'pc', workspace: '@scratch', objective: 'Review Juniper', inputs: '' };
+  const run = { ...task, taskId: task.id, id: 'r', startedAt: '2026-05-04T10:00:00Z', state: 'completed',
+    output: 'PRIVATE output', artifacts: [{ runId: 'r', mimeType: 'text/markdown', content: 'PRIVATE report' }] };
+  const view = demoNotebook(agent, [run], [task]);
+  assert.doesNotMatch(view.entries[0].text, /PRIVATE/);
+  agent.demoNotebook = changeDemoNotebook(agent, view, { action: 'pin', id: 'run:r', pinned: true }, () => 'rev');
+  const recall = overrides => demoRecall(agent, [run], [task], { ...task, ...overrides });
+  assert.deepEqual(recall({}).map(m => m.id), ['run:r']);
+  assert.deepEqual(recall({ runtimeId: 'box' }), []);
+  assert.deepEqual(recall({ workspace: 'engineering' }), []);
+});
+
+test('managed grants survive removing native access and display their access levels', () => {
   const read = `mcp:boards:lookup:read:${'A'.repeat(64)}`;
   const write = `mcp:boards:update:approve:${'B'.repeat(64)}`;
   const skill = `skill:coordinator:${'C'.repeat(64)}`;
@@ -19,6 +61,47 @@ test('managed grants survive removing native access and do not expose stale iden
   assert.ok(managedTools.every(id => !missingPrerequisite(id, [])));
   assert.deepEqual(toggleTool([...managedTools, 'fs_read', 'fs_write', 'git_commit'], 'fs_read', true), managedTools);
   assert.match(workspaceLabel({ workspace: '@scratch' }), /local report only/);
+});
+
+test('assignments default to scratch without native grants and schedule edits preserve the sharing choice', async t => {
+  const vite = await createServer({
+    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => vite.close());
+  const { WorkspacePicker } = await vite.ssrLoadModule('/src/components/WorkspacePicker.tsx');
+  const read = `mcp:boards:lookup:read:${'A'.repeat(64)}`;
+  const runtime = managedTools => ({
+    id: 'pc', name: 'PC', connectivity: 'online',
+    device: {
+      trustedRepositories: ['trusted'],
+      profile: {
+        workspaces: ['engineering'], managedTools, allowRead: true, shareReports: true,
+        discoverRepositories: true, repositories: [
+          { alias: 'api', identity: 'trusted', provider: 'github' },
+          { alias: 'unreviewed', identity: 'other', provider: 'github' },
+        ],
+      },
+    },
+  });
+  const render = (grants, schedule, managedTools = [read]) =>
+    renderToStaticMarkup(createElement(WorkspacePicker, { runtime: runtime(managedTools), grants, schedule }));
+  assert.match(render([], undefined, []), /name="workspace" value="@scratch"/);
+  assert.doesNotMatch(render([], undefined, null), /@scratch/);
+  const scratch = render([read]);
+  assert.match(scratch, /name="workspace" value="@scratch"/);
+  assert.doesNotMatch(scratch, /name="repositories"/);
+  const native = render([read, 'fs_read']);
+  assert.match(native, /name="workspace" value="engineering"/);
+  assert.match(native, /name="repositories"[^>]*required/);
+  assert.doesNotMatch(native, /@scratch|unreviewed/);
+
+  const saved = { id: 'weekly', runtimeId: 'pc', workspace: 'engineering', repositories: ['api'] };
+  assert.match(render([read], saved), /value="api" selected/);
+  const incompatible = render(['fs_read'], { id: 'weekly', runtimeId: 'pc', workspace: '@scratch' });
+  assert.match(incompatible, /role="alert"/);
+  assert.match(incompatible, /name="workspace" value="@scratch"/);
+  assert.doesNotMatch(incompatible, /name="repositories"/);
 });
 
 test('unreadable API responses do not expose proxy content or parser diagnostics', async () => {

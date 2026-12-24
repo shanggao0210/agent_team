@@ -611,6 +611,200 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    public async Task Notebook_Corrections_Followups_And_Forget_Survive_Restarts_Without_Sharing_With_Copies()
+    {
+        var (orch, store) = await CreateOrchestratorAsync();
+        var failed = (await store.GetRunsAsync()).First(r => r.State == "failed");
+        var id = failed.AgentId;
+        var initial = (await orch.GetNotebookAsync(id))!;
+        var experience = Assert.Single(initial.Entries, e => e.SourceRunIds.Contains(failed.Id));
+        Assert.Contains("failed", experience.Text);
+        var edited = (await orch.ChangeNotebookAsync(id, new("save", initial.Revision, experience.Id,
+            "Project Juniper: retry succeeded after a clean build.", "experience", "Juniper", true)))!;
+        Assert.Equal(experience.Text, Assert.Single(edited.Entries[0].Revisions).Text);
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.ChangeNotebookAsync(id, new("forget", initial.Revision, experience.Id)));
+        var asked = (await orch.ChangeNotebookAsync(id, new("ask", edited.Revision, Text: "Why did Juniper need a retry?")))!;
+        var thread = Assert.Single(asked.Threads);
+        Assert.Equal([experience.Id], Assert.Single(thread.Turns).EvidenceIds);
+        var (again, _) = await CreateOrchestratorAsync();
+        var followed = (await again.ChangeNotebookAsync(id, new("ask", asked.Revision, thread.Id, "What happened then?")))!;
+        Assert.Contains(experience.Id, followed.Threads[0].Turns[1].EvidenceIds);
+        var saved = (await again.ChangeNotebookAsync(id, new("save", followed.Revision,
+            Text: "Check the release branch.", Kind: "procedural", SourceRunIds: [failed.Id])))!;
+        var copy = (await again.DuplicateAgentAsync(id))!;
+        var empty = (await again.GetNotebookAsync(copy.Id))!;
+        Assert.Empty(empty.Entries);
+        Assert.Empty(empty.Threads);
+        await Assert.ThrowsAsync<ArgumentException>(() => again.ChangeNotebookAsync(copy.Id,
+            new("save", "", Text: "Borrowed", Kind: "semantic", SourceRunIds: [failed.Id])));
+        await again.ChangeNotebookAsync(id, new("forget", saved.Revision, experience.Id));
+        var (reopened, _) = await CreateOrchestratorAsync();
+        var retained = (await reopened.GetNotebookAsync(id))!;
+        Assert.DoesNotContain(retained.Entries, m => m.Id == experience.Id);
+        Assert.Empty(retained.Threads[0].Turns[0].EvidenceIds);
+        Assert.NotNull(await store.GetRunAsync(failed.Id));
+        var unknown = await reopened.ChangeNotebookAsync(id, new("ask", retained.Revision, Text: "Zirconium?"));
+        Assert.Empty(unknown!.Threads[0].Turns[0].EvidenceIds);
+        Assert.Equal(DeleteAgentResult.Deleted, await reopened.DeleteAgentAsync(id));
+        Assert.Null(await store.GetNotebookAsync(id, default));
+        Assert.False(await store.TrySaveNotebookAsync(id, new(), "", default));
+    }
+
+    [Fact]
+    public async Task Memory_Recall_At_Claim_Respects_Workspace_Project_And_Forget_Without_Changing_Granted_Tools()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var profile = Profile with { Type = "local_pc", ManagedTools = [], SupportsMemory = true, Workspaces = ["demo", "other"] };
+        var (device, request) = await EnrollAsync(orch, profile);
+        var id = device.RuntimeId;
+        var pulse = new RunnerPulse(profile, [], true);
+        var work = request with { Objective = "Juniper SDK upgrade" };
+        Assert.True((await orch.StartTaskAsync(work)).Ok);
+        var first = (await orch.PulseAsync(id, pulse, default))!.Job!;
+        Assert.Null(first.MemoryContext);
+        await orch.ReportAsync(id, new(first.Attempt, 1, [new("started", "Accepted"),
+            new("completed", "Ready", "Juniper generated three ZIP archives.")]), default);
+        var book = (await orch.ChangeNotebookAsync(request.AgentId, new("save", "", Text: "Keep PRs small.",
+            Kind: "preference", Pinned: true)))!;
+        var pin = book.Entries[0];
+        book = (await orch.ChangeNotebookAsync(request.AgentId, new("save", book.Revision, Text: "Unrelated instruction",
+            Kind: "procedural", Project: "OtherProject", Pinned: true)))!;
+        var retry = await orch.RetryRunAsync(first.Attempt.RunId);
+        Assert.True(retry.Ok, retry.Error);
+        var job = (await orch.PulseAsync(id, pulse, default))!.Job!;
+        Assert.Empty(job.Tools);
+        Assert.Contains("Keep PRs small", job.MemoryContext);
+        Assert.Contains("ZIP archives", job.MemoryContext);
+        Assert.DoesNotContain("Unrelated", job.MemoryContext);
+        Assert.Equal(2, (await store.GetRunAsync(job.Attempt.RunId))!.MemoryUsed!.Length);
+        var (info, input) = LocalPcRuntimeAdapter.PairedStartInfo(job, _tempDir, false);
+        Assert.Contains("ZIP archives", input);
+        Assert.DoesNotContain("-p", info.ArgumentList);
+        await orch.ReportAsync(id, new(job.Attempt, 1, [new("failed", "Stopped")]), default);
+        Assert.True((await orch.StartTaskAsync(work with { Workspace = "other" })).Ok);
+        await orch.ChangeNotebookAsync(request.AgentId, new("forget", book.Revision, pin.Id));
+        Assert.Null((await orch.PulseAsync(id, pulse, default))!.Job!.MemoryContext);
+    }
+
+    [Fact]
+    public async Task Notebook_Backfill_Excludes_Private_Diagnostics_And_Mismatched_Repository_Identities()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var profile = Profile with
+        {
+            Type = "local_pc", ManagedTools = [], SupportsMemory = true, DiscoverRepositories = true,
+            ExecutionProfile = "workspace", Actions = ["git_read"], Dependencies = [new("git", "found")],
+            Repositories = [new("api", "github", ["git_read"], new string('B', 64))]
+        };
+        var (device, request) = await EnrollAsync(orch, profile with { Repositories = [] });
+        var id = device.RuntimeId;
+        Assert.NotNull(await orch.PulseAsync(id, new(profile, [], false), default));
+        Assert.True(await orch.ReviewRepositoryAsync(id, new("api", new string('B', 64), true), default));
+        var work = request with { Objective = "Review Juniper", Repositories = ["api"] };
+        var queued = await orch.StartTaskAsync(work);
+        Assert.True(queued.Ok, queued.Error);
+        var stamp = DateTimeOffset.UtcNow.AddDays(-7).ToString("O");
+        foreach (var key in new[] { "scratch", "previous", "current" })
+        {
+            var task = queued.Task! with
+            {
+                Id = key, LatestRunId = key, Inputs = "PRIVATE input", CreatedAt = stamp,
+                Workspace = key == "scratch" ? RunnerProfile.Scratch : "demo",
+                Repositories = key == "scratch" ? null : ["api"],
+                RepositoryBinding = key switch { "scratch" => null, "previous" => new string('A', 64), _ => new string('B', 64) }
+            };
+            var artifact = new ArtifactRecord
+            {
+                RunId = key, Id = "transcript", Name = "session-transcript.md", MimeType = "text/markdown",
+                CreatedAt = stamp, Content = "PRIVATE transcript", SizeBytes = 18
+            };
+            var run = queued.Run! with
+            {
+                Id = key, TaskId = key, StartedAt = stamp, EndedAt = stamp, State = "completed", Dispatch = null,
+                Output = key == "scratch" ? "PRIVATE scratch" : $"{key} checkout",
+                Logs = ["PRIVATE log"], Artifacts = [artifact]
+            };
+            await store.UpsertTaskAsync(task);
+            await store.UpsertRunAsync(run);
+        }
+        var book = (await orch.ChangeNotebookAsync(request.AgentId, new("ask", "", Text: "Juniper last week")))!;
+        Assert.Equal(3, book.Threads[0].Turns[0].EvidenceIds.Length);
+        Assert.All(book.Entries, m => Assert.DoesNotContain("PRIVATE", m.Text));
+        var today = await orch.ChangeNotebookAsync(request.AgentId, new("ask", book.Revision, Text: "Juniper today"));
+        Assert.Empty(today!.Threads[0].Turns[0].EvidenceIds);
+        var job = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!;
+        Assert.Contains("current checkout", job.MemoryContext);
+        Assert.DoesNotContain("previous checkout", job.MemoryContext);
+        Assert.DoesNotContain("Local-only", job.MemoryContext);
+        Assert.DoesNotContain("PRIVATE", job.MemoryContext);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Ask_Agent_Uses_A_Separate_Read_Only_Channel_And_Never_Creates_Work(bool proposesAction)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var profile = Profile with { Type = "local_pc", ManagedTools = [], SupportsMemory = true };
+        var (grant, request) = await EnrollAsync(orch, profile);
+        var id = grant.RuntimeId;
+        var agent = request.AgentId;
+        var saved = await orch.ChangeNotebookAsync(agent, new("save", "", Text: "Juniper uses unit tests.", Kind: "semantic"));
+        var asked = (await orch.ChangeNotebookAsync(agent, new("ask", saved!.Revision, Text: "What tests for Juniper?")))!;
+        var turn = asked.Threads[0].Turns[0];
+        var summarize = new NotebookRequest("synthesize", asked.Revision, turn.Id);
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.ChangeNotebookAsync(agent, summarize));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var pulse = new RunnerPulse(profile, [], true);
+        await orch.PulseAsync(id, pulse, default);
+        var response = orch.ChangeNotebookAsync(agent, summarize, timeout.Token);
+        await orch.WaitForWorkAsync(id, timeout.Token);
+        var reply = (await orch.PulseAsync(id, pulse, default))!;
+        Assert.Null(reply.Job);
+        Assert.NotNull(reply.Question);
+        Assert.Null((await orch.PulseAsync(id, pulse, default))!.Question);
+        Assert.False(orch.AcceptAnswer("other", new(reply.Question.Id, "Wrong runner")));
+        Assert.False(orch.AcceptAnswer(id, new("different", "Wrong request")));
+        var device = new Registration(new("https://example.invalid/"), profile.Type,
+            new() { ["demo"] = _tempDir }, true, 1, 1, grant);
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            Assert.Equal("/answer", req.RequestUri!.AbsolutePath);
+            Assert.True(orch.AcceptAnswer(id, (await req.Content!.ReadFromJsonAsync<RunnerAnswer>(ct))!));
+            return new(HttpStatusCode.OK);
+        })) { BaseAddress = device.Api };
+        string? scratch = null;
+        var worker = new Worker(device, client, _tempDir, () => profile, (job, path, read, _, prompt, _) =>
+        {
+            scratch = path;
+            Assert.Empty(job.Tools);
+            Assert.False(read);
+            Assert.NotEqual(_tempDir, path);
+            Assert.Contains("Juniper uses unit tests", prompt!.LocalContext);
+            Assert.DoesNotContain("-p", LocalPcRuntimeAdapter.PairedStartInfo(job, path, read, prompt).Info.ArgumentList);
+            return Task.FromResult(proposesAction
+                ? """{"action":"mcp","tool":"boards/update","arguments":{"item":7}}"""
+                : """{"action":"answer","report":"Unit tests [1]."}""");
+        });
+        await worker.AnswerAsync(reply.Question, timeout.Token);
+        Assert.NotNull(scratch);
+        Assert.False(Directory.Exists(scratch));
+        if (proposesAction)
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => response);
+            var recorded = (await orch.GetNotebookAsync(agent))!.Threads[0].Turns[0];
+            Assert.Null(recorded.Answer);
+            Assert.Single(recorded.EvidenceIds);
+        }
+        else Assert.Equal("Unit tests [1].", (await response)!.Threads[0].Turns[0].Answer);
+        Assert.False(orch.AcceptAnswer(id, new(reply.Question.Id, "Replay")));
+        Assert.Empty(await store.GetRunsAsync());
+        Assert.Empty(await store.GetTasksAsync());
+    }
+
+    [Fact]
     public async Task Hosted_Migration_Preserves_Ids_And_Only_Changes_Simulator_Bindings()
     {
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
@@ -922,7 +1116,47 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
-    public async Task Scratch_Worker_Isolates_Progress_Output_And_Cleanup_From_Engineering()
+    public async Task Queued_Scratch_Work_Cannot_Inherit_A_New_Write_Grant_But_A_Retry_Can_Request_It()
+    {
+        var (orch, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var write = "mcp:boards:update:approve:" + new string('B', 64);
+        var profile = Profile with { Type = "local_pc", ManagedTools = [write] };
+        var (device, request) = await EnrollAsync(orch, profile);
+        var id = device.RuntimeId;
+        var queued = await orch.StartTaskAsync(request with { Workspace = RunnerProfile.Scratch });
+        Assert.True(queued.Ok, queued.Error);
+        await orch.UpdateAgentAsync(request.AgentId, new()
+        {
+            Name = "Analyst", Role = "Analyst", Instructions = "Review", DefaultRuntimeId = id, AllowedTools = [write]
+        });
+
+        var (restarted, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var pulse = new RunnerPulse(profile, [], true);
+        var first = (await restarted.PulseAsync(id, pulse, default))!.Job!;
+        Assert.Empty(first.Tools);
+        Assert.NotNull(await restarted.ReportAsync(id, new(first.Attempt, 1, [new("started", "Ready")]), default));
+        var action = new ActionRequest(first.Attempt, 1, write, "Call boards/update", new string('F', 64));
+        Assert.Null(await restarted.RequestApprovalAsync(id, action, default));
+        Assert.NotNull(await restarted.ReportAsync(id, new(first.Attempt, 2, [new("failed", "Missing grant")]), default));
+
+        var retry = await restarted.RetryRunAsync(first.Attempt.RunId);
+        Assert.True(retry.Ok, retry.Error);
+        var next = (await restarted.PulseAsync(id, pulse, default))!.Job!;
+        Assert.Equal(RunnerProfile.Scratch, next.Workspace);
+        Assert.Equal([write], next.Tools);
+        Assert.NotNull(await restarted.ReportAsync(id, new(next.Attempt, 1, [new("started", "Ready")]), default));
+        var pending = await restarted.RequestApprovalAsync(id, action with { Attempt = next.Attempt }, default);
+        Assert.NotNull(pending);
+        Assert.Null(pending.Approved);
+    }
+
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("failed")]
+    [InlineData("cancelled")]
+    [InlineData("interrupted")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Scratch_Worker_Isolates_Progress_Output_And_Cleanup_From_Engineering(string outcome)
     {
         if (!OperatingSystem.IsWindows()) return;
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
@@ -944,8 +1178,10 @@ public sealed class OrchestratorBehaviorTests : IDisposable
             Assert.NotNull(ack);
             return new(HttpStatusCode.OK) { Content = JsonContent.Create(ack) };
         })) { BaseAddress = device.Api };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
         string? temp = null;
-        var worker = new Worker(device, client, data, () => profile, (cli, path, read, notify, _, _) =>
+        var worker = new Worker(device, client, data, () => profile, async (cli, path, read, notify, _, ct) =>
         {
             Assert.False(read);
             Assert.Empty(cli.Tools);
@@ -954,18 +1190,31 @@ public sealed class OrchestratorBehaviorTests : IDisposable
             temp = path;
             File.WriteAllText(Path.Combine(path, "temporary.txt"), "PRIVATE");
             notify(new("message", "PRIVATE"));
-            return Task.FromResult("PRIVATE report");
+            notify(new("tool_called", "PRIVATE arguments"));
+            if (outcome == "failed") throw new ActionDeniedException("PRIVATE diagnostic");
+            if (outcome == "cancelled")
+            {
+                await orch.CancelRunAsync(job.Attempt.RunId, ct);
+                active.Cancel.Cancel();
+            }
+            if (outcome == "interrupted") active.Lease.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return "PRIVATE report";
         });
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var active = new Worker.Active(stop.Token) { Attempt = job.Attempt };
         await worker.ExecuteAsync(active, job, profile);
         Assert.NotNull(temp);
         Assert.False(Directory.Exists(temp));
         var run = (await store.GetRunAsync(job.Attempt.RunId))!;
-        Assert.Equal("completed", run.State);
+        Assert.Equal(outcome, run.State);
         Assert.Empty(run.Artifacts);
+        Assert.Empty(Directory.EnumerateFiles(data, "*.pending"));
         var local = Path.Combine(data, "ScratchReports", $"{run.Id}.md");
-        Assert.Equal("PRIVATE report", File.ReadAllText(local));
+        if (outcome is "cancelled" or "interrupted")
+        {
+            Assert.False(File.Exists(local));
+            return;
+        }
+        Assert.Contains(outcome == "failed" ? "PRIVATE diagnostic" : "PRIVATE report", File.ReadAllText(local));
         var engineering = Path.Combine(data, $"{Guid.NewGuid():D}.md");
         File.WriteAllText(engineering, "keep");
         worker.PruneScratchReports(DateTime.UtcNow.AddDays(29));
@@ -1188,11 +1437,13 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         builder.Configuration["Entra:WebOrigin"] = "https://example.invalid";
         builder.Services.AddHostedAccess(builder.Configuration);
         builder.Services.AddSingleton(orch);
+        builder.Services.AddSingleton<AgentTeam.Core.Contracts.IDataStore>(store);
         await using var app = builder.Build();
         app.UseAuthentication();
         app.UseAuthorization();
         var api = app.MapGroup("/api");
         api.MapRunnerEndpoints();
+        api.MapAgentEndpoints();
         api.MapGet("/state", () => "owner only");
         await app.StartAsync();
         var baseUri = new Uri(app.Urls.Single() + "/api/");
@@ -1215,6 +1466,9 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, (await runner.PostAsJsonAsync("pulse", pulse)).StatusCode);
         await orch.ManageDeviceAsync(grant.RuntimeId, "approve", grant.Fingerprint, default);
         Assert.Equal(HttpStatusCode.Unauthorized, (await runner.GetAsync(new Uri(baseUri, "state"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await runner.GetAsync(new Uri(baseUri, "agents/other/notebook"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await runner.PostAsJsonAsync(new Uri(baseUri, "agents/other/notebook"),
+            new NotebookRequest("ask", "", Text: "Show previous work"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await runner.PostAsJsonAsync(new Uri(baseUri, "runners/invitations"), new PairRequest("Other", "devbox"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await runner.PostAsJsonAsync(new Uri(baseUri, $"runners/{grant.RuntimeId}/repositories"),
             new RepositoryDecision("api", new string('A', 64), true))).StatusCode);
@@ -1305,6 +1559,105 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
             send(request, ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Mixed_Native_And_Mcp_Work_Requires_Separate_Permits_And_Never_Replays_A_Lost_Write(bool losePermit)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var fixture = new ManagedToolFixture();
+        var catalog = await fixture.LoadAsync(timeout.Token);
+        var write = Assert.Single(catalog.Grants, RunnerActions.IsMcpApproval);
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var policy = new ExecutionPolicy("review", [new("script:verify",
+            ["node", "-e", "require('node:fs').appendFileSync('checked.txt','checked')"])]);
+        var profile = Profile with
+        {
+            Type = "local_pc", ManagedTools = catalog.Grants, ExecutionProfile = policy.Name,
+            Actions = policy.Actions(), Dependencies = [new("node", "found")]
+        };
+        var (grant, task) = await EnrollAsync(orch, profile);
+        var id = grant.RuntimeId;
+        await orch.UpdateAgentAsync(task.AgentId, new()
+        {
+            Name = "Engineer", Role = "Dev", Instructions = "Verify then update", DefaultRuntimeId = id,
+            AllowedTools = ["fs_read", "script:verify", write]
+        });
+        var queued = await orch.StartTaskAsync(task);
+        Assert.True(queued.Ok, queued.Error);
+        var job = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!;
+        var workspace = Directory.CreateDirectory(Path.Combine(_tempDir, "source")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(_tempDir, "runner")).FullName;
+        var checkedFile = Path.Combine(workspace, "checked.txt");
+        var device = new Registration(new("https://example.invalid/"), profile.Type,
+            new() { ["demo"] = workspace }, true, 1, 1, grant, Policy: policy);
+        var approvals = new List<ActionRequest>();
+        using var client = new HttpClient(new RunnerTransport(async (req, ct) =>
+        {
+            Assert.DoesNotContain("PRIVATE", await req.Content!.ReadAsStringAsync(ct));
+            if (req.RequestUri!.AbsolutePath == "/approval")
+            {
+                var action = (await req.Content.ReadFromJsonAsync<ActionRequest>(ct))!;
+                Assert.False(File.Exists(fixture.Calls));
+                var pending = await orch.RequestApprovalAsync(id, action, ct);
+                if (approvals.Count == 2)
+                {
+                    Assert.True(losePermit);
+                    Assert.Equal(approvals[1], action);
+                    Assert.Null(pending);
+                    return new(HttpStatusCode.Conflict);
+                }
+                Assert.NotNull(pending);
+                Assert.Null(pending.Approved);
+                Assert.Equal(approvals.Count != 0, File.Exists(checkedFile));
+                approvals.Add(action);
+                Assert.True(await orch.DecideApprovalAsync(job.Attempt.RunId, new(action, true), ct));
+                var permit = await orch.RequestApprovalAsync(id, action, ct);
+                Assert.True(permit!.Approved);
+                if (losePermit && action.Tool == write) return new(HttpStatusCode.RequestTimeout);
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(permit) };
+            }
+            var batch = (await req.Content.ReadFromJsonAsync<RunnerBatch>(ct))!;
+            var ack = await orch.ReportAsync(id, batch, ct);
+            Assert.NotNull(ack);
+            return new(HttpStatusCode.OK) { Content = JsonContent.Create(ack) };
+        })) { BaseAddress = device.Api };
+        var replies = new Queue<string>([
+            """{"action":"script:verify"}""",
+            """{"action":"mcp","tool":"boards/update","arguments":{"item":7,"note":"PRIVATE"}}""",
+            """{"action":"finish","report":"Verification complete."}"""
+        ]);
+        var worker = new Worker(device, client, data, () => profile, (cli, _, _, _, prompt, _) =>
+        {
+            Assert.Equal(["fs_read"], cli.Tools);
+            Assert.Contains("boards/update", prompt!.LocalContext);
+            Assert.DoesNotContain("boards/query", prompt.LocalContext);
+            if (replies.Count == 1) Assert.Contains("private result", prompt.LocalContext);
+            return Task.FromResult(replies.Dequeue());
+        }, catalog);
+        using var active = new Worker.Active(timeout.Token) { Attempt = job.Attempt };
+        await worker.ExecuteAsync(active, job, profile);
+
+        Assert.Equal([(1, "script:verify"), (2, write)], approvals.Select(a => (a.Number, a.Tool)));
+        Assert.Equal("checked", File.ReadAllText(checkedFile));
+        var run = (await store.GetRunAsync(job.Attempt.RunId))!;
+        Assert.Equal(losePermit ? "failed" : "completed", run.State);
+        var report = Assert.Single(run.Artifacts);
+        if (losePermit)
+        {
+            Assert.False(File.Exists(fixture.Calls));
+            Assert.Single(replies);
+        }
+        else
+        {
+            Assert.Equal(["update:7"], File.ReadAllLines(fixture.Calls));
+            Assert.Contains("Verification complete.", report.Content);
+            Assert.Empty(replies);
+        }
     }
 
     [Theory]

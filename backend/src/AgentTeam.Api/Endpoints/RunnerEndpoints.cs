@@ -73,10 +73,13 @@ public static class RunnerEndpoints
         {
             var reply = await service.PulseAsync(id, pulse, ct);
             if (reply is null) return Results.Conflict();
-            if (pulse.RequestWork && pulse.Active.Length == 0 && reply.Job is null)
+            if (pulse.RequestWork && pulse.Active.Length == 0 && reply.Job is null && reply.Question is null)
                 await service.WaitForWorkAsync(id, ct);
             return Results.Ok(reply);
         }).WithMetadata(new RequestSizeLimitAttribute(65536));
+        devices.MapPost("/answer", (string id, RunnerAnswer answer, TaskOrchestratorService service) =>
+            service.AcceptAnswer(id, answer) ? Results.Ok() : Results.Conflict())
+            .WithMetadata(new RequestSizeLimitAttribute(65536));
         devices.MapPost("/progress", async (string id, RunnerBatch batch, TaskOrchestratorService service, CancellationToken ct) =>
         {
             var receipt = await service.ReportAsync(id, batch, ct);
