@@ -7,7 +7,7 @@ namespace AgentTeam.Runner;
 
 internal sealed record CopilotReview(string Description, string Details, bool Routine = false)
 {
-    private static string? Text(JsonElement obj, string key) =>
+    internal static string? Text(JsonElement obj, string key) =>
         obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var field) &&
         field.ValueKind == JsonValueKind.String ? field.GetString() : null;
 
@@ -93,7 +93,44 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
         call.TryGetProperty("locations", out var locations) && locations.ValueKind == JsonValueKind.Array &&
         locations.GetArrayLength() == 1 && Text(locations[0], "path") == path;
 
-    public static CopilotReview Inspect(AcpPermission permission, bool scratch)
+    private static bool BoardsTool(string? qualified, string tool) =>
+        qualified == $"azure-devops-{tool}" || qualified == $"azureDevOps-{tool}" || qualified == $"ado-{tool}";
+
+    private static bool BoardRead(string? qualified, string? title, JsonElement input)
+    {
+        static bool Positive(JsonElement number) =>
+            number.ValueKind == JsonValueKind.Number && number.TryGetInt32(out var value) && value > 0;
+        bool HasId(string key) => input.TryGetProperty(key, out var id) && Positive(id);
+        bool Only(params string[] keys) => input.EnumerateObject().All(p =>
+            p.Name is "action" or "project" || keys.Contains(p.Name));
+
+        if (string.IsNullOrWhiteSpace(Text(input, "project")) ||
+            input.TryGetProperty("top", out var top) && !Positive(top)) return false;
+        var action = Text(input, "action");
+        if (BoardsTool(qualified, "wit_query") && title is "Get and run work item queries" or "wit_query")
+            return action == "wiql" && Only("wiql", "top") && Text(input, "wiql") is { } query &&
+                Regex.IsMatch(query, @"\A\s*SELECT\s+[^;]+\z", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
+
+        if (!BoardsTool(qualified, "wit_work_item") || title is not ("Get work items" or "wit_work_item")) return false;
+        if (input.TryGetProperty("expand", out _) && Text(input, "expand") is not ("All" or "Fields" or "Links" or "None" or "Relations"))
+            return false;
+        if (input.TryGetProperty("fields", out var fields) &&
+            (input.TryGetProperty("expand", out _) || fields.ValueKind != JsonValueKind.Array || fields.GetArrayLength() == 0 ||
+             !fields.EnumerateArray().All(f => f.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(f.GetString()))))
+            return false;
+        return action switch
+        {
+            "get" => Only("id", "fields", "expand") && HasId("id"),
+            "get_batch" => Only("ids", "fields", "expand") && input.TryGetProperty("ids", out var ids) &&
+                ids.ValueKind == JsonValueKind.Array && ids.GetArrayLength() is > 0 and <= 200 && ids.EnumerateArray().All(Positive),
+            "get_type" => Only("workItemType") && !string.IsNullOrWhiteSpace(Text(input, "workItemType")),
+            "list_comments" or "list_revisions" => Only("workItemId", "top") && HasId("workItemId"),
+            _ => false
+        };
+    }
+
+    public static async Task<CopilotReview> InspectAsync(AcpPermission permission, bool scratch, CancellationToken ct,
+        string? copilotHome = null)
     {
         var call = permission.Frame.GetProperty("params").GetProperty("toolCall");
         var start = permission.ToolStart ?? default;
@@ -144,12 +181,20 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
             }, path == null ? Target(input) : target);
         }
 
-        var identified = matched && SafeLabel(title) && SafeLabel(qualified) &&
-            qualified!.EndsWith("-" + title, StringComparison.Ordinal) &&
-            JsonElement.DeepEquals(start.GetProperty("rawInput"), input);
+        var sameArguments = matched && JsonElement.DeepEquals(start.GetProperty("rawInput"), input);
+        if (sameArguments && kind == "other" && Text(start, "kind") is "other" or "read" && BoardRead(qualified, title, input))
+        {
+            var operation = $"{qualified} ({Text(input, "action")})";
+            if (await CopilotReadEvidence.ConfirmedAsync(permission.Frame.GetProperty("params"), qualified!, copilotHome, ct))
+                return new($"Azure DevOps read: {operation}", Target(input), true);
+            return new($"{operation}: could not confirm read-only permission with local Copilot.", Target(input));
+        }
+
+        var identified = sameArguments && SafeLabel(title) && SafeLabel(qualified) &&
+            qualified!.EndsWith("-" + title, StringComparison.Ordinal);
         var name = identified ? qualified : SafeLabel(title) ? title : "Unidentified tool";
         var read = identified && kind == "other" && Text(start, "kind") == "read" && ManagedCatalog.IsBoardQuery(title!) &&
-            (qualified == $"azure-devops-{title}" || qualified == $"azureDevOps-{title}" || qualified == $"ado-{title}") &&
+            BoardsTool(qualified, title!) &&
             !input.EnumerateObject().Any(p => p.Name is "action" or "operation" or "method" or "body" or "patch" or "script" or "command");
         if (read) return new($"Azure DevOps read: {title}", Target(input), true);
         var impact = identified && Text(start, "kind") is "edit" or "delete" or "move"

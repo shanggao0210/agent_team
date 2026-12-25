@@ -167,46 +167,107 @@ public sealed class ManagedSessionTests
     }
 
     [Fact]
-    public void WorkCenter_Requires_Matching_Read_Evidence_And_Never_Runs_A_Command_Automatically()
+    public async Task WorkCenter_Requires_Matching_Read_Evidence_And_Never_Runs_A_Command_Automatically()
     {
         var read = new { toolCallId = "call", kind = "other", title = "wit_get_work_item", status = "pending", rawInput = new { id = 42 } };
         var start = read with { kind = "read", title = "azure-devops-wit_get_work_item" };
-        static CopilotReview Review(object call, object? update = null) =>
-            CopilotReview.Inspect(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall = call } }),
-                "once", JsonSerializer.SerializeToElement(update), ""), true);
-        Assert.False(Review(read).Routine);
-        Assert.False(Review(read, start with { toolCallId = "another" }).Routine);
-        Assert.False(Review(read, start with { rawInput = new { id = 43 } }).Routine);
-        Assert.False(Review(read, start with { kind = "edit" }).Routine);
-        Assert.False(Review(read, start with { title = "unknown-wit_get_work_item" }).Routine);
-        Assert.False(Review(read with { kind = "delete" }, start).Routine);
+        static Task<CopilotReview> Review(object call, object? update = null) =>
+            CopilotReview.InspectAsync(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall = call } }),
+                "once", JsonSerializer.SerializeToElement(update), ""), true, CancellationToken.None);
+        Assert.False((await Review(read)).Routine);
+        Assert.False((await Review(read, start with { toolCallId = "another" })).Routine);
+        Assert.False((await Review(read, start with { rawInput = new { id = 43 } })).Routine);
+        Assert.False((await Review(read, start with { kind = "edit" })).Routine);
+        Assert.False((await Review(read, start with { title = "unknown-wit_get_work_item" })).Routine);
+        Assert.False((await Review(read with { kind = "delete" }, start)).Routine);
         var shell = new { kind = "execute", title = "PRIVATE", rawInput = new { command = "git push origin topic" } };
-        var preview = Review(shell);
+        var preview = await Review(shell);
         Assert.False(preview.Routine);
         Assert.Contains("git push origin topic", preview.Details);
-        var sensitive = Review(shell with { rawInput = new { command = "example --token PRIVATE" } });
+        var sensitive = await Review(shell with { rawInput = new { command = "example --token PRIVATE" } });
         Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(sensitive));
         Assert.Contains("withheld", sensitive.Details);
     }
 
     [Fact]
-    public void WorkCenter_Matches_Local_Search_Locations_And_Rejects_Path_Traversal()
+    public async Task WorkCenter_Verifies_Action_Based_Boards_Reads_Against_Pending_Copilot_Permissions()
     {
         using var fixture = new ManagedToolFixture();
-        bool Routine(string pattern, string path)
+        var sessionId = Guid.NewGuid().ToString();
+        var directory = Directory.CreateDirectory(Path.Combine(fixture.Root, "session-state", sessionId));
+        var path = Path.Combine(directory.FullName, "events.jsonl");
+        var requests = new List<(AcpPermission Permission, string Event)>();
+        void Add(object args, bool query = false)
         {
-            var toolCall = new { toolCallId = "search", kind = "search", status = "pending", title = "Search files",
-                rawInput = new { path, pattern }, locations = new[] { new { path } } };
-            return CopilotReview.Inspect(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall } }),
-                "only-once", JsonSerializer.SerializeToElement(toolCall), fixture.Root), false).Routine;
+            var title = query ? "Get and run work item queries" : "Get work items";
+            var toolName = query ? "ado-wit_query" : "ado-wit_work_item";
+            var toolCallId = $"call_{requests.Count}";
+            var toolCall = new { toolCallId, kind = "other", status = "pending", title, rawInput = args };
+            var frame = JsonSerializer.SerializeToElement(new { @params = new { sessionId, toolCall } });
+            var start = JsonSerializer.SerializeToElement(toolCall with { title = toolName });
+            var permissionRequest = new { kind = "mcp", toolCallId, serverName = "ado", toolName, toolTitle = title, args, readOnly = true };
+            var data = new { ownerSessionId = sessionId, permissionRequest };
+            requests.Add((new(frame, "once", start, fixture.Root), JsonSerializer.Serialize(new { type = "permission.requested", data })));
         }
-        Assert.True(Routine("*.md", fixture.Root));
-        Assert.False(Routine(@"..\*.md", fixture.Root));
-        Assert.False(Routine("*.md", Path.GetTempPath()));
+        Add(new { project = "Demo", action = "get", id = 42, expand = "Relations" });
+        Add(new { project = "Demo", action = "get_batch", ids = new[] { 1, 2 }, fields = new[] { "System.Id" } });
+        Add(new { project = "Demo", action = "list_comments", workItemId = 1, top = 20 });
+        Add(new { project = "Demo", action = "list_revisions", workItemId = 2, top = 200 });
+        Add(new { project = "Demo", action = "get_type", workItemType = "Task" });
+        Add(new { project = "Demo", action = "wiql", wiql = "SELECT [System.Id] FROM WorkItems WHERE [System.Title] = 'PRIVATE'", top = 1000 }, true);
+        Add(new { project = "Demo", action = "update", id = 42 });
+        Add(new { project = "Demo", action = "get", id = 42, patch = "PRIVATE" });
+        Add(new { project = "Demo", action = "get_batch", ids = new object[] { 42, new { id = 1 } } });
+        Add(new { project = "Demo", action = "wiql", wiql = "SELECT [System.Id] FROM WorkItems; PRIVATE" }, true);
+
+        Task<CopilotReview> Review(AcpPermission permission) =>
+            CopilotReview.InspectAsync(permission, true, CancellationToken.None, fixture.Root);
+        var pending = Review(requests[0].Permission);
+        File.WriteAllLines(path, requests.Select(r => r.Event));
+        Assert.True((await pending).Routine);
+        for (var i = 1; i < requests.Count; i++)
+        {
+            var review = await Review(requests[i].Permission);
+            Assert.Equal(i < 6, review.Routine);
+            Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(review));
+        }
+
+        var (permission, evidence) = requests[0];
+        foreach (var invalid in new[]
+        {
+            evidence.Replace("true", "false"), evidence.Replace(sessionId, Guid.NewGuid().ToString()),
+            evidence.Replace("\"id\":42", "\"id\":43"), evidence.Replace("\"ado\"", "\"unknown\""),
+            evidence.Replace("ado-wit_work_item", "ado-wit_work_item_write"), evidence + "\n" + evidence,
+            evidence + "\n" + """{"type":"permission.completed","data":{"toolCallId":"call_0"}}""",
+            """{"type":"permission.requested","data":""", ""
+        })
+        {
+            File.WriteAllText(path, invalid + "\n");
+            var review = await Review(permission);
+            Assert.False(review.Routine);
+            Assert.Contains("could not confirm", review.Description);
+        }
     }
 
     [Fact]
-    public void WorkCenter_Only_Creates_New_Plain_Scratch_Notes_Without_Review()
+    public async Task WorkCenter_Matches_Local_Search_Locations_And_Rejects_Path_Traversal()
+    {
+        using var fixture = new ManagedToolFixture();
+        async Task<bool> Routine(string pattern, string path)
+        {
+            var toolCall = new { toolCallId = "search", kind = "search", status = "pending", title = "Search files",
+                rawInput = new { path, pattern }, locations = new[] { new { path } } };
+            var review = await CopilotReview.InspectAsync(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall } }),
+                "only-once", JsonSerializer.SerializeToElement(toolCall), fixture.Root), false, CancellationToken.None);
+            return review.Routine;
+        }
+        Assert.True(await Routine("*.md", fixture.Root));
+        Assert.False(await Routine(@"..\*.md", fixture.Root));
+        Assert.False(await Routine("*.md", Path.GetTempPath()));
+    }
+
+    [Fact]
+    public async Task WorkCenter_Only_Creates_New_Plain_Scratch_Notes_Without_Review()
     {
         using var fixture = new ManagedToolFixture();
         var path = Path.Combine(fixture.Root, "note.md");
@@ -217,14 +278,15 @@ public sealed class ManagedSessionTests
             rawInput = new { path, file_text = "PRIVATE" }, locations };
         var permission = new AcpPermission(JsonSerializer.SerializeToElement(new { @params = new { toolCall = call } }),
             "once", JsonSerializer.SerializeToElement(start), fixture.Root);
-        Assert.True(CopilotReview.Inspect(permission, true).Routine);
-        var registered = CopilotReview.Inspect(permission, false);
+        Assert.True((await CopilotReview.InspectAsync(permission, true, CancellationToken.None)).Routine);
+        var registered = await CopilotReview.InspectAsync(permission, false, CancellationToken.None);
         Assert.False(registered.Routine);
         Assert.Contains("note.md", registered.Details);
         Assert.DoesNotContain("PRIVATE", registered.Details);
-        Assert.False(CopilotReview.Inspect(permission with { Directory = Path.Combine(fixture.Root, "elsewhere") }, true).Routine);
+        var outside = permission with { Directory = Path.Combine(fixture.Root, "elsewhere") };
+        Assert.False((await CopilotReview.InspectAsync(outside, true, CancellationToken.None)).Routine);
         File.WriteAllText(path, "existing");
-        Assert.False(CopilotReview.Inspect(permission, true).Routine);
+        Assert.False((await CopilotReview.InspectAsync(permission, true, CancellationToken.None)).Routine);
     }
 
     [Fact]

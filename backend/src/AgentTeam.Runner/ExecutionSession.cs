@@ -24,7 +24,9 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
         if (!job.Delegated) throw new ActionDeniedException("Local Copilot permission not permitted in managed mode.");
         ct.ThrowIfCancellationRequested();
         var (frame, optionId, start, _) = permission;
-        var review = job.WorkCenter ? CopilotReview.Inspect(permission, job.Workspace == RunnerProfile.Scratch) : null;
+        var review = job.WorkCenter
+            ? await CopilotReview.InspectAsync(permission, job.Workspace == RunnerProfile.Scratch, ct)
+            : null;
         if (review is { Routine: true })
         {
             publish(new("message", $"Automatically allowed once: {review.Description}."));
