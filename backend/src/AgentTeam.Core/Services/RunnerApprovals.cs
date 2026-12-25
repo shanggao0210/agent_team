@@ -23,7 +23,9 @@ public sealed partial class TaskOrchestratorService
             var rt = await _dataStore.GetRuntimeAsync(id, ct);
             if (rt?.Device is not { Status: "active", Profile: { } profile }) return null;
             var mcp = RunnerActions.IsMcpApproval(request.Tool);
-            if ((mcp ? profile.ManagedTools : profile.Actions)?.Contains(request.Tool) != true) return null;
+            var delegated = request.Tool == RunnerActions.CopilotPermission;
+            if (delegated != dispatch.Delegated || delegated != profile.Delegated ||
+                !delegated && (mcp ? profile.ManagedTools : profile.Actions)?.Contains(request.Tool) != true) return null;
             var previous = dispatch.Approval;
             if (run.State == "waiting")
             {
@@ -36,15 +38,15 @@ public sealed partial class TaskOrchestratorService
             }
             if (request.Number != (previous?.Request.Number ?? 0) + 1 || previous?.Approved == false) return null;
             var selected = profile.Repositories == null ? null : (await _dataStore.GetTaskAsync(run.TaskId, ct))?.Repositories;
-            if (dispatch.LocalReportOnly && !mcp ||
+            if (dispatch.LocalReportOnly && !mcp && !delegated ||
                 !dispatch.LocalReportOnly && !rt.Device.AllowsRepositories(selected) ||
-                request.Number > RunnerActions.TurnsPerRepository * (selected?.Length ?? 1) ||
+                !delegated && request.Number > RunnerActions.TurnsPerRepository * (selected?.Length ?? 1) ||
                 (mcp || selected == null ? request.Repository != null :
                     request.Repository == null || !selected.Contains(request.Repository) ||
                     !profile.Repositories!.Any(r => r.Alias == request.Repository && r.Actions.Contains(request.Tool)))) return null;
             var agent = await _dataStore.GetAgentAsync(run.AgentId, ct);
             var version = agent?.Versions.SingleOrDefault(v => v.Version == run.AgentVersion);
-            if (version?.AllowedTools.Contains(request.Tool) != true) return null;
+            if (version == null || !delegated && !version.AllowedTools.Contains(request.Tool)) return null;
             var scope = request.Repository == null ? "" : $"[{request.Repository}] ";
             var waiting = AppendEvent(run, "approval_requested",
                 $"Approval #{request.Number}: {scope}{request.Tool} - {request.Description} (SHA-256 {request.Digest})");

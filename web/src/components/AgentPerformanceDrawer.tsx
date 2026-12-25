@@ -51,6 +51,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   }, [onClose]);
 
   const perf = computeAgentPerformance(agent, runs);
+  const runner = runtimes.find(rt => rt.id === agent.defaultRuntimeId);
   const status = agentStatuses[agent.id];
   const agentRuns = runs
     .filter((r) => r.agentId === agent.id)
@@ -134,9 +135,11 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
           <section className="agent-configuration">
             <h3 className="card-title">Configuration</h3>
             {agent.tagline && <p>{agent.tagline}</p>}
-            <p><strong>Default runner:</strong> {runtimes.find(rt => rt.id === agent.defaultRuntimeId)?.name ?? agent.defaultRuntimeId}</p>
+            <p><strong>Default runner:</strong> {runner?.name ?? agent.defaultRuntimeId}</p>
             <p><strong>{agent.runtimeType === 'hosted_simulator' ? 'Simulated tools' : 'Tool permissions'}:</strong>{' '}
-              {agent.allowedTools.map(getToolLabel).join(', ') || 'Prompt-only'}</p>
+              {runner?.device?.profile?.delegated
+                ? `Delegated to local Copilot · ${runner.device.profile.shareReports && agent.allowedTools.includes('share_report') ? 'Redacted workspace reports shared' : 'Local reports only'}`
+                : agent.allowedTools.map(getToolLabel).join(', ') || 'Prompt-only'}</p>
             <details>
               <summary>Working instructions · v{agent.currentVersion}</summary>
               <p className="task-objective">{agent.instructions}</p>

@@ -38,14 +38,14 @@ export function standupActivity(run: RunRecord, watched?: string) {
 export function isRunnerReady(runtime?: RuntimeInstance) {
   if (!runtime?.isMvpSupported || runtime.connectivity !== 'online') return false;
   const { device } = runtime;
-  return !device || (device.status === 'active' && !!device.profile?.ready && device.profile.shareReports);
+  return !device || (device.status === 'active' && !!device.profile?.ready && (device.profile.shareReports || !!device.profile.delegated));
 }
 
 export function canAssignTask(runtime?: RuntimeInstance) {
   // An approved paired device can accept queued work even while disconnected.
   if (!runtime?.isMvpSupported) return false;
   return runtime.device
-    ? runtime.device.status === 'active' && !!runtime.device.profile?.shareReports
+    ? runtime.device.status === 'active' && !!(runtime.device.profile?.shareReports || runtime.device.profile?.delegated)
     : isRunnerReady(runtime);
 }
 

@@ -110,6 +110,7 @@ export interface UpdateAgentInput {
 }
 
 export interface CreateTaskInput {
+  delegatedReport?: 'local' | 'shared';
   workspace?: string;
   repositories?: string[];
   objective: string;
@@ -121,6 +122,7 @@ export interface CreateTaskInput {
 }
 
 export interface CreateScheduleInput {
+  delegatedReport?: 'local' | 'shared';
   workspace?: string;
   repositories?: string[];
   name: string;
@@ -776,7 +778,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       role: source.role,
       tagline: source.tagline,
       instructions: source.instructions,
-      allowedTools: source.allowedTools,
+      allowedTools: source.allowedTools.filter(t => t !== 'share_report'),
       runtimeType: source.runtimeType,
       defaultRuntimeId: source.defaultRuntimeId,
       accentColor: source.accentColor,

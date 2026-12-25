@@ -104,6 +104,7 @@ function ApprovalPanel({ approval }: { approval: RunApproval }) {
       <div className="form-grid" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
         <strong>{request.repository && `${request.repository} · `}{getToolLabel(request.tool)} · Approval #{request.number}</strong>
         <div>{request.description}</div>
+        {request.tool === 'copilot_permission' && <span>Arguments stay on the PC. Reject if you cannot verify them. Approval applies only to this request.</span>}
         <code>SHA-256: {request.digest}</code>
         {approved == null ? <>
           <span>Verify the operation and digest on the device. Expires {new Date(approval.expiresAt).toLocaleString()}.</span>

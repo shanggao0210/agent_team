@@ -100,7 +100,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                         ManagedTools = _catalog.Grants, ScratchReportDays = _catalog.ScratchReportDays, SupportsMemory = true,
                         ExecutionProtocol = execute == null ? "acp" : "jsonl"
                     };
-                    if (device.Discovery is { } discovery)
+                    if (!device.Delegated && device.Discovery is { } discovery)
                     {
                         var workspace = device.Workspaces.Values.Single();
                         try
@@ -252,15 +252,18 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         return new(kind, failure ?? notice, safe[..length] + suffix);
     }
 
+    private static bool LocalOnly(RunnerJob job) => job.Workspace == RunnerProfile.Scratch ||
+        job.Delegated && !job.Tools.Contains(RunnerActions.ShareReport);
+
     internal static RunnerNote TaskReport(RunnerJob job, string report, string? failure, string? blocker)
     {
-        var scratch = job.Workspace == RunnerProfile.Scratch;
-        var note = !scratch ? FinalReport(report, failure) : failure == null
+        var localOnly = LocalOnly(job);
+        var note = !localOnly ? FinalReport(report, failure) : failure == null
             ? new RunnerNote("completed", "Report saved locally on the runner. No report uploaded.")
-            : new RunnerNote("failed", "Scratch execution failed. Review the local report on the runner.");
+            : new RunnerNote("failed", "Execution failed. Review the local report on the runner.");
         if (note.Kind != "completed" || blocker == null) return note;
 
-        var reason = scratch ? "Review the local report on the runner." : blocker;
+        var reason = localOnly ? "Review the local report on the runner." : blocker;
         // Older APIs reject unknown terminal kinds, including the attached report.
         return job.SupportsBlocked
             ? note with { Kind = "blocked", Message = reason }
@@ -289,7 +292,9 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         {
             var scratch = job.Workspace == RunnerProfile.Scratch;
             var path = device.Workspaces.GetValueOrDefault(job.Workspace);
-            if (job.Type != device.Type || !profile.Allows(job.Tools) || job.TimeoutMinutes is < 1 or > 120 ||
+            if (job.Type != device.Type || job.Delegated != device.Delegated || job.Delegated != profile.Delegated ||
+                job.Delegated && (execute != null || device.ShareReports != profile.ShareReports || profile.ExecutionProtocol != "acp") ||
+                !profile.Allows(job.Tools) || job.TimeoutMinutes is < 1 or > 120 ||
                 profile.Binding(job.Repositories) != job.RepositoryBinding ||
                 (scratch ? !profile.AllowsScratch(job.Tools, job.Repositories) :
                     !profile.AllowsRepositories(job.Repositories) || !Directory.Exists(path) ||
@@ -319,19 +324,19 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     var omitted = 0;
                     void Publish(RunnerNote note)
                     {
-                        if (scratch)
+                        if (LocalOnly(job))
                             note = note.Kind == "tool_called" ? new("tool_called", "Runner invoked a permitted tool.") :
                                 new("message", "Copilot session progressed.");
                         if (!events.Writer.TryWrite(note)) omitted++;
                     }
                     var session = new ExecutionSession(job, _catalog, execute, Publish, RequestApprovalAsync);
                     var native = job.Tools.Where(t => !RunnerActions.IsManaged(t)).ToArray();
-                    if (scratch || execute == null)
+                    if (scratch || !job.Delegated && execute == null)
                     {
                         temporary = CreateScratch();
                         WorkspaceFiles.CheckRoot(temporary.FullName, root, null);
                     }
-                    if (!scratch && (device.Discovery != null || device.Policy?.Repositories != null ||
+                    if (!scratch && !job.Delegated && (device.Discovery != null || device.Policy?.Repositories != null ||
                         native.Any(t => t != "fs_read" || execute == null)))
                     {
                         ArgumentNullException.ThrowIfNull(path);
@@ -344,7 +349,14 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                             RequestApprovalAsync, (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask(),
                             isolated, session.NextApproval);
                     }
-                    if (execute == null)
+                    if (job.Delegated)
+                    {
+                        var directory = temporary?.FullName ?? path!;
+                        WorkspaceFiles.CheckRoot(directory, root, null);
+                        report = await LocalPcRuntimeAdapter.ExecuteDelegatedAsync(job, directory, Publish,
+                            session.ApproveCopilotAsync, running.Token);
+                    }
+                    else if (execute == null)
                         (report, failure) = await session.RunAcpAsync(temporary!.FullName, broker, running.Token);
                     else if (broker != null)
                         (report, failure) = await broker.RunAsync(session.AskAsync, running.Token);
@@ -416,10 +428,10 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 }
                 var blocker = execute == null && failure == null ? AgencyAcp.BlockedReason(report) : null;
                 if (cleanupFailed) report = $"> {cleanupWarning}\n\n{report}";
-                var local = Path.Combine(scratch ? ScratchReports : root, $"{job.Attempt.RunId}.md");
+                var local = Path.Combine(LocalOnly(job) ? ScratchReports : root, $"{job.Attempt.RunId}.md");
                 try
                 {
-                    if (scratch && Directory.CreateDirectory(ScratchReports).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    if (LocalOnly(job) && Directory.CreateDirectory(ScratchReports).Attributes.HasFlag(FileAttributes.ReparsePoint))
                         throw new IOException("Scratch report directory cannot be a link.");
                     await File.WriteAllTextAsync(local, report, delivery);
                     Console.WriteLine($"Report saved: {local}");

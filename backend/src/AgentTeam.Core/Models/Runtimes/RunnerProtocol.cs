@@ -21,6 +21,16 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
 {
     // Null means a pre-V2 worker. An empty inventory still supports scratch sessions.
     public const string Scratch = "@scratch";
+    // Reserved outside the managed profile name grammar so older APIs reject it.
+    public const string DelegatedProfile = "copilot:delegated";
+    public bool Delegated => ExecutionProfile == DelegatedProfile;
+
+    public RunnerProfile AsDelegated(bool shareReports) => new(Type, Workspaces, false, shareReports,
+        Platform, AgencyVersion, Ready, ExecutionProfile: DelegatedProfile, ManagedTools: [],
+        SupportsMemory: true, ExecutionProtocol: "acp");
+
+    public string? ReportPolicy(string? workspace, IEnumerable<string> grants) => !Delegated ? null :
+        workspace != Scratch && ShareReports && grants.Contains(RunnerActions.ShareReport) ? "shared" : "local";
 
     public List<string> Tools()
     {
@@ -33,6 +43,7 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
 
     public bool Allows(IEnumerable<string> requested)
     {
+        if (Delegated) return !requested.Any() || ShareReports && requested.SequenceEqual([RunnerActions.ShareReport]);
         var native = Tools();
         var grants = requested.ToArray();
         return grants.Distinct().Count() == grants.Length &&
@@ -53,13 +64,15 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
         Repositories.Zip(other.Repositories).All(pair => pair.First.SameCheckout(pair.Second));
 
     // A queued task or recurring schedule must never follow an alias to a different checkout.
-    public string? Binding(string[]? selected) => DiscoverRepositories && AllowsRepositories(selected)
+    public string? Binding(string[]? selected) => Delegated ? DelegatedProfile : DiscoverRepositories && AllowsRepositories(selected)
         ? string.Join(":", selected!.Select(alias => Repositories!.Single(r => r.Alias == alias).Identity))
         : null;
 }
 
 public static class RunnerActions
 {
+    public const string ShareReport = "share_report";
+    public const string CopilotPermission = "copilot_permission";
     public const int MaxRepositories = 32;
     public const int TurnsPerRepository = 32;
     public static bool ValidAlias(string? value) => value != null &&
@@ -107,7 +120,7 @@ public static class RunnerActions
             @"\A(?:skill:[A-Za-z0-9_-]{1,64}|mcp:[A-Za-z0-9_-]{1,40}:[A-Za-z0-9_.-]{1,100}:(?:read|approve)):[A-F0-9]{64}\z");
     public static bool IsMcpApproval(string? name) => IsManaged(name) && name!.StartsWith("mcp:", StringComparison.Ordinal) &&
         name.Split(':')[3] == "approve";
-    public static bool NeedsApproval(string? name) => IsMcpApproval(name) || IsScript(name) || (IsGit(name) && name != "git_read");
+    public static bool NeedsApproval(string? name) => name == CopilotPermission || IsMcpApproval(name) || IsScript(name) || (IsGit(name) && name != "git_read");
 }
 
 // The fingerprint is a verifier, not a bearer credential. Never put pairing codes or device tokens in snapshots.
@@ -120,7 +133,8 @@ public sealed record RunnerDevice(string Status, DateTimeOffset PairUntil, strin
 }
 
 public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = null,
-    DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null, bool LocalReportOnly = false);
+    DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null, bool LocalReportOnly = false,
+    bool Delegated = false);
 public sealed record Attempt(string RunId, string AttemptId);
 public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
     string? Repository = null)
@@ -134,7 +148,7 @@ public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool R
 public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
     string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null,
-    bool SupportsBlocked = false);
+    bool SupportsBlocked = false, bool Delegated = false);
 public sealed record RunnerQuestion(string Id, string Context);
 public sealed record RunnerAnswer(string Id, string? Text);
 public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job, RunnerQuestion? Question = null);

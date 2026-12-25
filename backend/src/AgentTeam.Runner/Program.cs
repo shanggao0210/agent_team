@@ -20,7 +20,8 @@ namespace AgentTeam.Runner;
 
 internal sealed record Registration(Uri Api, string Type, Dictionary<string, string> Workspaces,
     bool AllowRead, int Slots, int TimeoutMinutes, DeviceGrant Grant,
-    bool AllowWrite = false, ExecutionPolicy? Policy = null, WorkspaceDiscovery? Discovery = null)
+    bool AllowWrite = false, ExecutionPolicy? Policy = null, WorkspaceDiscovery? Discovery = null,
+    bool Delegated = false, bool ShareReports = false)
 {
     public RunnerProfile Profile()
     {
@@ -28,6 +29,10 @@ internal sealed record Registration(Uri Api, string Type, Dictionary<string, str
         if (exe != null && (Policy?.Repositories != null || Discovery != null) && WorkspaceFiles.Within(Workspaces.Values.Single(), exe))
             throw new ArgumentException("Install Agency outside the repository group and check PATH.");
         var version = exe == null ? null : FileVersionInfo.GetVersionInfo(exe).FileVersion;
+        if (Delegated)
+            return new RunnerProfile(Type, [.. Workspaces.Keys], false, ShareReports,
+                $"Windows {RuntimeInformation.OSArchitecture}", version ?? (exe == null ? "missing" : "installed"),
+                exe != null && Workspaces.Values.All(Directory.Exists)).AsDelegated(ShareReports);
         var actions = Discovery == null ? Policy?.Actions() :
             RunnerActions.WorkspaceActions(Discovery.Checks, AllowWrite, Discovery.Publish);
         var dependencies = Discovery == null ? Policy?.CheckTools(Workspaces.Values.Single(), ActionProcess.Find) :
@@ -47,8 +52,11 @@ internal static class Program
     private const string Usage = """
         agentteam-runner check DIRECTORY [PROFILE_FILE]
         agentteam-runner check DIRECTORY --git [--checks] [--publish] [--overrides=FILE]
-        agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--read] [--write] [--checks | --profile=FILE] [--slots=N] [--timeout=N]
-        Workspace runs share redacted reports with the API. Scratch reports stay on this device.
+        agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--mode=delegated|managed] [--slots=N] [--timeout=N]
+        Local PC defaults to delegated ACP: one slot, local Copilot permissions, local reports. Other types default to managed.
+        Use --mode=delegated --share-reports to permit redacted uploads with agent opt-in. Scratch always stays local.
+        agentteam-runner delegate [--share-reports]  (after changing a stopped PC in Execution Environments)
+        Managed only: [--read] [--write] [--checks | --profile=FILE]. Registered workspace reports are shared.
         For automatic child checkout discovery add --git instead of --profile. --write enables approved commits.
         Add --publish with --git --write for approved pushes and PRs. Optional --overrides=FILE stays outside the workspace.
         agentteam-runner overrides set FILE
@@ -60,7 +68,7 @@ internal static class Program
         Start trusted stdio servers to list available tools and inspect local skill roots. No tools are called.
         agentteam-runner status | run [--protocol=acp|jsonl] [--capabilities=FILE | --restricted] | forget
         ACP is the default. Select JSONL explicitly for compatibility; work is never replayed automatically.
-        Local PC: only explicitly configured and agent-granted skills and MCPs. Writes require approval.
+        Managed Local PC: only explicitly configured and agent-granted skills and MCPs. Writes require approval.
         Without a file, with --restricted or on Dev Box, no skills or MCP tools are enabled.
         """;
 
@@ -136,7 +144,7 @@ internal static class Program
                 string? profileFile = null;
                 foreach (var flag in options)
                 {
-                    // Older pairing commands include --share-reports. Workspace sharing is unconditional.
+                    if (flag is "--mode=managed" or "--mode=delegated") continue;
                     if (flag is "--read" or "--write" or "--share-reports" or "--checks" or "--git" or "--publish" ||
                         flag.StartsWith("--overrides=", StringComparison.Ordinal)) continue;
                     if (flag.StartsWith("--profile=", StringComparison.Ordinal) && flag.Length > 10 && profileFile == null)
@@ -149,6 +157,8 @@ internal static class Program
                     throw new ArgumentException(Usage);
                 }
                 var writable = options.Contains("--write");
+                var delegated = DelegatedPairing(type, options, slots);
+                if (delegated) WorkspaceFiles.CheckRoot(Path.GetFullPath(directory), runnerData, null);
                 var detect = options.Contains("--checks");
                 var discovery = options.Contains("--git") ? DiscoveryOptions(options) : null;
                 if (discovery == null && options.Any(o => o == "--publish" || o.StartsWith("--overrides=", StringComparison.Ordinal)) ||
@@ -165,13 +175,13 @@ internal static class Program
                     : profileFile == null ? null : await ExecutionPolicy.LoadAsync(profileFile, Path.GetFullPath(directory), stop.Token);
                 var registration = new Registration(new Uri(api.GetLeftPart(UriPartial.Authority) + "/api/"), type,
                     new(), options.Contains("--read"), slots, timeout, new("", "", ""),
-                    writable, policy, discovery);
+                    writable, policy, discovery, delegated, options.Contains("--share-reports"));
                 AddWorkspace(registration, alias, directory);
                 var pairingProfile = registration.Profile();
                 if (!RunnerActions.HasPrerequisites(pairingProfile.Tools()))
                     throw new ArgumentException("Publishing requires --write and grants in order: git_commit, git_push, create_pr.");
                 client.BaseAddress = registration.Api;
-                Console.WriteLine($"Pair with {registration.Api} as {type}. Workspace reports are shared; scratch reports stay local. Use only an approved API.");
+                Console.WriteLine($"Pair with {registration.Api} as {type}. Use only an approved API.");
                 ShowPolicy(registration, pairingProfile);
                 if (pairingProfile.Dependencies?.Any(d => d.Status == "missing" && (discovery == null || d.Name == "git")) == true)
                     throw new ArgumentException("Install the missing profile tools on this device and reopen PowerShell before pairing.");
@@ -216,16 +226,39 @@ internal static class Program
             {
                 throw new InvalidOperationException("Incompatible registration. Revoke it, run forget, then pair again with the new permissions.", ex);
             }
-            device.Policy?.Validate();
+            if (!device.Delegated) device.Policy?.Validate();
+            if (device.Delegated && args[0] is "workspace" or "overrides")
+                throw new ArgumentException("Delegated starting directories are pinned at pairing. Managed overrides do not apply.");
             switch (args)
             {
+                case ["delegate"]:
+                case ["delegate", "--share-reports"]:
+                    if (device.Type != "local_pc" || device.Slots != 1 || device.Delegated ||
+                        Directory.EnumerateFiles(runnerData, device.Grant.RuntimeId + "-*.pending").Any())
+                        throw new InvalidOperationException("Finish delivery and stop the single-slot managed Local PC runner before upgrading.");
+                    foreach (var workspace in device.Workspaces.Values)
+                        WorkspaceFiles.CheckRoot(workspace, runnerData, device.Discovery?.Overrides);
+                    var upgrade = device with { Delegated = true, ShareReports = args.Length == 2 };
+                    var next = upgrade.Profile();
+                    if (!next.Ready) throw new InvalidOperationException("Check Agency and registered directories before upgrading.");
+                    ShowPolicy(upgrade, next);
+                    client.BaseAddress = new Uri(device.Api, $"runner/{device.Grant.RuntimeId}/");
+                    client.DefaultRequestHeaders.Authorization = new("Runner", device.Grant.Token);
+                    using (var confirmation = await client.PostAsJsonAsync("pulse", new RunnerPulse(next with { Ready = false }, [], false), stop.Token))
+                    {
+                        if (!confirmation.IsSuccessStatusCode)
+                            throw new InvalidOperationException($"Upgrade not confirmed ({confirmation.StatusCode}). Select delegated mode and matching report sharing in Execution Environments first.");
+                    }
+                    Write(config, upgrade);
+                    Console.WriteLine("Registration upgraded in place. Start agentteam-runner run.");
+                    break;
                 case ["status"]:
                     var profile = device.Profile();
                     Console.WriteLine($"{device.Api} {device.Type} | Agency: {profile.AgencyVersion} | Local prerequisites ready: {profile.Ready}");
-                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nRead: {device.AllowRead} | Workspace reports: shared | Scratch reports: local | Slots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
+                    Console.WriteLine($"Fingerprint: {device.Grant.Fingerprint}\nSlots: {device.Slots} | Timeout: {device.TimeoutMinutes} min");
                     ShowPolicy(device, profile);
                     foreach (var item in device.Workspaces) Console.WriteLine($"{item.Key}: {item.Value}");
-                    if (device.Discovery != null && profile.Ready)
+                    if (!device.Delegated && device.Discovery != null && profile.Ready)
                     {
                         var workspace = device.Workspaces.Values.Single();
                         WorkspaceFiles.CheckRoot(workspace, runnerData, device.Discovery.Overrides);
@@ -253,6 +286,8 @@ internal static class Program
                 case ["run"]:
                 case ["run", "--restricted"]:
                 case ["run", var flag] when flag.StartsWith("--capabilities=", StringComparison.Ordinal) && flag.Length > 15:
+                    if (device.Delegated && (!acp || args.Length != 1))
+                        throw new ArgumentException("Delegated mode requires ACP. Use run without managed capability flags.");
                     var catalog = new ManagedCatalog();
                     if (args.Length == 2 && args[1] != "--restricted")
                     {
@@ -263,8 +298,9 @@ internal static class Program
                     client.DefaultRequestHeaders.Authorization = new("Runner", device.Grant.Token);
                     var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions()),
                         Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance);
-                    Console.WriteLine($"{(acp ? "ACP" : "JSONL")}; {catalog.Grants.Length} managed capabilities; explicit agent grants required. Ambient tools disabled.");
-                    Console.WriteLine($"Connecting to {device.Api}. Workspace reports shared; scratch reports local for {catalog.ScratchReportDays} days. Press Ctrl+C to stop.");
+                    if (device.Delegated) ShowPolicy(device, device.Profile());
+                    else Console.WriteLine($"{(acp ? "ACP" : "JSONL")}; {catalog.Grants.Length} managed capabilities; explicit agent grants required. Ambient tools disabled. Workspace reports shared.");
+                    Console.WriteLine($"Connecting to {device.Api}. Private reports local for {catalog.ScratchReportDays} days. Press Ctrl+C to stop.");
                     await new Worker(device, client, runnerData, device.Profile, acp ? null : adapter.ExecutePairedAsync, catalog).RunAsync(stop.Token);
                     break;
                 default: throw new ArgumentException(Usage);
@@ -284,6 +320,22 @@ internal static class Program
         }
         finally { Console.CancelKeyPress -= OnCancel; }
         return 1;
+    }
+
+    internal static bool DelegatedPairing(string type, string[] options, int slots)
+    {
+        var delegated = options.Where(o => o.StartsWith("--mode=", StringComparison.Ordinal)).ToArray() switch
+        {
+            [] => type == "local_pc",
+            ["--mode=delegated"] => true,
+            ["--mode=managed"] => false,
+            _ => throw new ArgumentException("Choose exactly one permission mode.")
+        };
+        if (delegated && (slots != 1 || options.Any(o => o is not ("--mode=delegated" or "--share-reports") &&
+                !o.StartsWith("--slots=", StringComparison.Ordinal) && !o.StartsWith("--timeout=", StringComparison.Ordinal)) ||
+            options.Contains("--share-reports") && !options.Contains("--mode=delegated")))
+            throw new ArgumentException("Delegated pairing requires one slot and no managed flags. Specify --mode=delegated for shared reports, or --mode=managed for explicit grants.");
+        return delegated;
     }
 
     private static async Task<Registration> WithOverridesAsync(Registration device, string runnerData, string file,
@@ -390,6 +442,13 @@ internal static class Program
 
     private static void ShowPolicy(Registration device, RunnerProfile profile)
     {
+        if (profile.Delegated)
+        {
+            Console.WriteLine("Delegated ACP: all agents use local Copilot tools and account access. Starting directories are not sandboxes. Review permission requests in Work Center.");
+            Console.WriteLine(profile.ShareReports ? "Workspace report upload requires agent opt-in. Scratch stays local." : "Reports stay local.");
+            return;
+        }
+        Console.WriteLine($"Managed | Read: {device.AllowRead} | Workspace reports shared | Scratch reports local");
         Console.WriteLine($"Profile: {profile.ExecutionProfile ?? "default"} | Write: {device.AllowWrite}");
         if (device.Discovery != null)
             Console.WriteLine($"Overrides: {device.Discovery.Overrides ?? "(none)"}");

@@ -30,6 +30,7 @@ import {
   getToolLabel,
 } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
+import { DelegatedPermissions } from '../components/DelegatedPermissions';
 import { EmptyTeam } from '../components/EmptyTeam';
 import type { AgentDefinition, AgentLifecycle } from '../types/domain';
 import { computeAgentPerformance, formatRelative } from '../utils/performance';
@@ -142,7 +143,8 @@ export const AgentRosterPage: React.FC = () => {
     setEditName(agent.name);
     setEditRole(agent.role);
     setEditInstructions(agent.instructions);
-    setEditTools([...agent.allowedTools]);
+    const profile = runtimes.find(rt => rt.id === agent.defaultRuntimeId)?.device?.profile;
+    setEditTools(profile?.delegated ? agent.allowedTools.filter(t => t === 'share_report') : [...agent.allowedTools]);
     setEditRuntimeId(agent.defaultRuntimeId);
     setEditSummary('');
   };
@@ -595,7 +597,9 @@ export const AgentRosterPage: React.FC = () => {
                   ))}
                 </select>
               </div>
-              <div className="field">
+              {editingRuntime?.device?.profile?.delegated
+                ? <DelegatedPermissions canShare={editingRuntime.device.profile.shareReports} grants={editTools} onChange={setEditTools} />
+                : <div className="field">
                 <label>{editingAgent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Tool Allowlist'}</label>
                 {editingRuntime?.device?.profile?.allowRead && (
                   <span className="field-hint">Filesystem Read is required for native grants. Edits and native checks run automatically. Checks can execute project code as the Windows user. Scripts, Git writes and deployments require approval. Grant edit, commit, push and PR in order.</span>
@@ -636,7 +640,7 @@ export const AgentRosterPage: React.FC = () => {
                     );
                   })}
                 </div>
-              </div>
+              </div>}
               <div className="field">
                 <label htmlFor="edit-summary">Version Note</label>
                 <input
@@ -715,7 +719,7 @@ export const AgentRosterPage: React.FC = () => {
                   </div>
                   <div className="muted" style={{ marginTop: 4 }}>
                     {new Date(v.createdAt).toLocaleString()} · Tools:{' '}
-                    <span className="mono">{v.allowedTools.join(', ') || 'none'}</span>
+                    <span className="mono">{v.allowedTools.map(getToolLabel).join(', ') || 'none'}</span>
                   </div>
                 </div>
               ))}

@@ -96,6 +96,13 @@ public sealed partial class TaskOrchestratorService
             (managed.Length == 0 || profile.Type == "local_pc") &&
             managed.All(RunnerActions.IsManaged) && managed.Distinct().Count() == managed.Length &&
             managed.Sum(t => t.Length) <= 20000) &&
+        (profile.Delegated
+            ? profile.ExecutionProtocol == "acp" && profile.SupportsMemory && profile.ManagedTools is { Length: 0 } &&
+              !profile.AllowRead && !profile.AllowWrite && profile.Actions == null && profile.Dependencies == null &&
+              !profile.DiscoverRepositories && profile.Repositories == null
+            : ValidManagedProfile(profile));
+
+    private static bool ValidManagedProfile(RunnerProfile profile) =>
         RunnerActions.HasPrerequisites(profile.Tools()) &&
         (profile.ExecutionProfile is null ? profile.Actions is null :
             profile.AllowRead && Regex.IsMatch(profile.ExecutionProfile, @"\A[a-zA-Z0-9_-]{1,40}\z") &&
@@ -155,18 +162,19 @@ public sealed partial class TaskOrchestratorService
 
     public async Task<DeviceGrant?> PairDeviceAsync(string code, RunnerProfile profile, CancellationToken ct)
     {
-        if (!Hosted || code.Length != 32 || profile is not { ShareReports: true } || !ValidProfile(profile) ||
+        if (!Hosted || code.Length != 32 || profile == null || (!profile.ShareReports && !profile.Delegated) || !ValidProfile(profile) ||
             profile.DiscoverRepositories && profile.Repositories!.Length != 0) return null;
         var rt = await _dataStore.GetRuntimeAsync("device-" + Digest(code), ct);
         if (rt?.Device is not { Status: "invited" } invitation ||
             invitation.PairUntil <= _clock.GetUtcNow() || profile.Type != rt.Type ||
-            (profile.AllowWrite || profile.Actions != null) && rt.MaxConcurrentRuns != 1) return null;
+            (profile.Delegated || profile.AllowWrite || profile.Actions != null) && rt.MaxConcurrentRuns != 1) return null;
 
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var fingerprint = Digest(token);
         var paired = rt with
         {
             Device = invitation with { Status = "pending", Profile = profile, Fingerprint = fingerprint },
+            FilesystemScope = profile.Delegated ? "Local Copilot account" : rt.FilesystemScope,
             Revision = Revision(), AvailabilityLabel = "Awaiting owner approval",
             Capabilities = [.. profile.Tools(), .. profile.ManagedTools ?? []]
         };
@@ -219,6 +227,24 @@ public sealed partial class TaskOrchestratorService
         {
             var rt = await _dataStore.GetRuntimeAsync(id, ct);
             if (!Hosted || rt?.Device is not { } device) return null;
+            if (action is "delegate" or "delegate-shared")
+            {
+                if (rt.Type != "local_pc" || device.Status != "active" || device.Fingerprint != fingerprint ||
+                    device.Profile is not { Delegated: false } existing || rt.MaxConcurrentRuns != 1 ||
+                    (await _dataStore.GetOpenDispatchesAsync(ct)).Any(run => run.RuntimeId == id)) return null;
+                var profile = existing.AsDelegated(action == "delegate-shared") with { Ready = false };
+                var delegated = rt with
+                {
+                    Device = device with { Profile = profile }, Revision = Revision(), Connectivity = "offline",
+                    LastHeartbeatAt = null, AvailabilityLabel = "Waiting for delegated runner",
+                    ExecutionProtocol = "acp", Capabilities = [], FilesystemScope = "Local Copilot account"
+                };
+                if (!await _dataStore.TryUpdateDeviceAsync(delegated, rt.Revision!, ct)) return null;
+                await AuditAsync("device.delegated", "runtime", id,
+                    $"All agents inherit local Copilot. Report sharing allowed: {profile.ShareReports}.", ct);
+                await NotifyAsync("state_changed", id, ct);
+                return delegated;
+            }
             if (action is "approve" or "enable" && (device.Profile == null || !ValidProfile(device.Profile))) return null;
             var status = (action, device.Status) switch
             {
@@ -250,15 +276,19 @@ public sealed partial class TaskOrchestratorService
     }
 
     private bool IsOnline(RuntimeInstance rt) =>
-        rt.Device is { Status: "active", Profile: { Ready: true, ShareReports: true } } && rt.Connectivity == "online" &&
+        rt.Device is { Status: "active", Profile: { Ready: true } profile } && (profile.ShareReports || profile.Delegated) && rt.Connectivity == "online" &&
         DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var last) && last.AddSeconds(90) > _clock.GetUtcNow();
 
     private string? CheckDevice(RuntimeInstance rt, List<string> tools)
     {
         if (!Hosted || rt.Device is not { Status: "active", Profile: { } profile })
             return "Runner is not approved or has been disabled.";
-        if (!profile.ShareReports) return "Report sharing is required. Update and restart this runner without re-pairing.";
+        if (!profile.ShareReports && !profile.Delegated) return "Report sharing is required. Update and restart this runner without re-pairing.";
         if (!ValidProfile(profile)) return "Incompatible runner profile. Update the runner and pair again.";
+        // Existing agents keep their managed grants for history. None authorizes a delegated tool call.
+        if (profile.Delegated)
+            return tools.Contains(RunnerActions.ShareReport) && !profile.Allows(tools)
+                ? "Report sharing requires a sharing-enabled delegated runner and no managed grants." : null;
         return !profile.Allows(tools)
             ? "Review unavailable or changed tools. Native grants require filesystem read; publishing requires edit, commit, push and PR in order."
             : null;
@@ -266,6 +296,9 @@ public sealed partial class TaskOrchestratorService
 
     private static string? CheckWorkspace(RuntimeInstance rt, string? workspace, string[]? repositories, List<string> tools)
     {
+        if (rt.Device?.Profile is { Delegated: true } delegated)
+            return repositories == null && (workspace == RunnerProfile.Scratch || delegated.Workspaces.Contains(workspace))
+                ? null : "Choose scratch or a registered starting directory for delegated execution.";
         if (workspace == RunnerProfile.Scratch)
             return rt.Device?.Profile?.AllowsScratch(tools, repositories) == true ? null :
                 "Scratch sessions require a V2 runner, no repositories and no native tool grants.";

@@ -8,21 +8,33 @@ export function WorkspacePicker({ runtime, schedule, grants }: {
 }) {
   if (!runtime?.device?.profile) return null;
   const initial = runtime.id === schedule?.runtimeId ? schedule : undefined;
-  const scratch = !!runtime.device.profile.managedTools && grants.every(isManagedTool);
+  const profile = runtime.device.profile;
+  const scratch = !!profile.delegated || (!!profile.managedTools && grants.every(isManagedTool));
   if (!scratch && initial?.workspace !== SCRATCH) return <RegisteredWorkspace runtime={runtime} initial={initial} />;
-  return <SessionPicker key={`${runtime.id}:${initial?.id ?? ''}`} runtime={runtime} initial={initial} scratch={scratch} />;
+  return <SessionPicker key={`${runtime.id}:${initial?.id ?? ''}:${!!profile.delegated}`} runtime={runtime} initial={initial}
+    scratch={scratch} share={!profile.delegated || (profile.shareReports && grants.includes('share_report'))} />;
 }
 
 interface WorkspaceProps { runtime: RuntimeInstance; initial?: ScheduleRecord }
 
-function SessionPicker({ runtime, initial, scratch }: WorkspaceProps & { scratch: boolean }) {
+function SessionPicker({ runtime, initial, scratch, share }: WorkspaceProps & { scratch: boolean; share: boolean }) {
   const [local, setLocal] = useState(!initial || initial.workspace === SCRATCH);
+  const policy = !local && share ? 'shared' : 'local';
   return <>
+    {runtime.device?.profile?.delegated && <>
+      <input type="hidden" name="delegatedReport" value={policy} />
+      <span className="field-hint">Delegated to local Copilot. The starting folder does not limit account access.
+        Task inputs, status and approval metadata are hosted. {policy === 'shared'
+          ? 'Work Center receives a redacted report. Redaction is best effort.' : 'The report stays on the device.'}</span>
+      {initial && initial.delegatedReport !== policy && <label className="row">
+        <input type="checkbox" required key={policy} /> I reviewed the changed permission mode or report policy for this schedule.
+      </label>}
+    </>}
     <label className="field">
       Execution workspace
       <select className="select" value={local ? SCRATCH : 'registered'} onChange={e => setLocal(e.target.value === SCRATCH)}>
         <option value={SCRATCH} disabled={!scratch}>Scratch · no repository · local report</option>
-        <option value="registered">Registered workspace · shared report</option>
+        <option value="registered">Registered workspace · {share ? 'shared report' : 'local report'}</option>
       </select>
     </label>
     {local ? <>
@@ -81,7 +93,7 @@ function RegisteredWorkspace({ runtime, initial }: WorkspaceProps) {
         {profile?.workspaces.map(alias => <option key={alias} value={alias}>{alias}</option>)}
       </select>
       <span className="field-hint">
-        Real Agency Copilot execution. {profile && reportSharingNotice(profile.shareReports)}
+        Real Agency Copilot execution. {profile && !profile.delegated && reportSharingNotice(profile.shareReports)}
         {runtime.connectivity !== 'online' && ' The runner is unavailable. Work queues for up to 24 hours.'}
       </span>
     </label>

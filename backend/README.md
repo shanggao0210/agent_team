@@ -65,9 +65,36 @@ $env:Resources__Storage = "Azure"
 $env:AzureResources__BlobStorage__ServiceUri = "https://<account>.blob.core.windows.net"
 ```
 
+## V2.3: Delegated paired runners
+
+**New paired Windows PCs default to Delegated.** Dev Boxes default to Managed. Choose either explicitly in **Execution Environments** or use `--mode=delegated` or `--mode=managed` when pairing. Existing registrations stay managed until upgraded. This does not change the direct Local API launcher, simulators or the separate, tool-free Ask Agent synthesis session.
+
+Delegated runs use one slot, one fresh Agency Copilot ACP session per attempt and the signed-in Windows user's local tools, Skills, instructions and MCP configuration. Use `run` without `--restricted`, `--capabilities` or JSONL. Review local configuration and trust first. Real availability depends on the installed CLI, folder trust, enterprise policy and downstream sign-in. A heartbeat is not proof that a particular integration works. No external chat, mailbox, project or tool inventory is required in Agent Team.
+
+**Every agent using the runner shares its underlying account access.** A registered directory or temporary scratch folder is a starting point, not a sandbox. Local tools can modify live files or external systems. Task instructions, legacy managed grants, checkout trust, temporary Git worktrees and the managed gateway do not limit delegated tools. Use Managed mode or a separate restricted account when you need those boundaries.
+
+**Permission requests.** Local policy may already allow or deny an action. For an interactive ACP request, compare the operation on the runner console and the SHA-256 digest in **Work Center → Active** before choosing **Approve once** or **Reject**. The console may contain private arguments; protect it. Only the category, approval number, digest and decision metadata are sent for review. The permit binds the attempt, session, request and exact one-time option. Persistent approval is never selected. Invalid requests, rejection, ten-minute expiry, cancellation or a lost permit cannot authorize execution. The task timeout continues while waiting.
+
+**Reports.** Scratch always stays local. Delegated registered workspaces also default to local reports in `%LOCALAPPDATA%\AgentTeam\Runner\ScratchReports\<run-id>.md` (30 days). To allow uploads, pair with `--mode=delegated --share-reports` and opt in separately in each agent's onboarding or roster settings. Copies start without consent. Only then is a redacted, 128 KiB maximum workspace report sent to Work Center. Redaction is best effort. Local-only reports, blocker details and diagnostics are excluded from hosted history and memory. Objectives, inputs, timing, status and approval metadata remain hosted; Copilot and integrations still process data. Local-only does not mean offline.
+
+**Upgrade an existing single-slot PC without replacing its agents:**
+
+1. Drain queued work and pending deliveries, stop the runner, update the hosted API and UI first, then replace the entire [Windows package](#pair-a-windows-pc-or-dev-box).
+2. In **Execution Environments → Paired runners → Permissions and configuration**, select **Switch to delegated mode**. Confirm the account access and optional sharing setting. On the same PC as the same user, run:
+
+   ```powershell
+   .\agentteam-runner.exe delegate
+   .\agentteam-runner.exe status
+   .\agentteam-runner.exe run
+   ```
+
+   Use `delegate --share-reports` instead of `delegate` only if you enabled sharing in step 2. The command checks the matching hosted profile before saving. A mismatched worker cannot claim tasks. A managed restart alone does not increase access.
+3. Verify the heartbeat. Runner identity, workspace aliases, agent IDs, history and notebooks remain. Prior managed grants are inactive on this runner. Review and resave older schedules and create new tasks rather than retrying across a permission-mode or report-policy change. New task and schedule requests confirm `delegatedReport` as `local` or `shared`; managed requests omit it. The API verifies both consents and freezes the policy at queue time.
+4. For rollback, drain work, stop and revoke the delegated registration, `forget` it locally, pair with `--mode=managed` and rebind agents and schedules to the new runner. Review managed grants before resuming. Do not downgrade the API underneath a delegated runner.
+
 ## V2.2: Agency ACP and continuous learning
 
-**Paired runners.** Drain queued and active work, update the API and UI, then replace the complete Windows runner package and restart it. No change to pairing, trust or grants is needed. The `run` command now defaults to `agency copilot --acp`. The paired runner card shows the protocol reported by the last heartbeat. For example:
+**Managed paired runners.** Drain queued and active work, update the API and UI, then replace the complete Windows runner package and restart it. No change to pairing, trust or grants is needed. The `run` command now defaults to `agency copilot --acp`. The paired runner card shows the protocol reported by the last heartbeat. For example:
 
 ```powershell
 .\agentteam-runner.exe run
@@ -129,20 +156,22 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
    .\agentteam-runner.exe pair https://YOUR-API-HOST/api devbox sample "C:\Work\Sample"
    ```
 
-   Substitute `local_pc` for a PC. The alias `sample`, not the directory path, is advertised. A registered directory is still required for pairing but can be an empty folder. Registered workspace reports, including reports on failed checks, are shared with the paired API. Scratch reports stay local. Only pair to an authorized control plane. Pairing and approval must finish within 10 minutes. Never put the code in shell arguments, URLs or logs. If lost, revoke the invitation and create another.
+   Substitute `local_pc` for a PC and add `--mode=managed` if you want explicit grants rather than [delegation](#v23-delegated-paired-runners). The alias `sample`, not the directory path, is advertised. A registered directory is required but can be empty. Managed registered workspace reports, including reports on failed checks, are shared with the paired API. Scratch reports stay local. Only pair to an authorized control plane. Pairing and approval must finish within 10 minutes. Never put the code in shell arguments, URLs or logs. If lost, revoke the invitation and create another.
 3. Compare the full fingerprint in the console and in the hosted UI. Reject a mismatch. Approve only the intended device, then run:
 
    ```powershell
    .\agentteam-runner.exe status
-   .\agentteam-runner.exe run --restricted
+   .\agentteam-runner.exe run
    ```
 
-   V2 workers deny ambient Skills and MCPs on every start. `run` and `run --restricted` start with no managed integrations. Dev Box does not accept a capability file.
+   Managed workers deny ambient Skills and MCPs on every start. For Managed mode, `run` and `run --restricted` start with no managed integrations. Dev Box does not accept a capability file.
 
    Leave the console open. The wizard refreshes automatically; select **Finish** after a healthy heartbeat arrives. **Reconnect runner** shows how to restart a stopped process on the device and monitors the heartbeat. No inbound ports, fixed workstation IP, cloud data-plane credentials or automatic machine startup are required. Idle runners long-poll over HTTPS. Use **Ctrl+C** to stop.
-4. Onboard a new agent, choose the paired instance, verify its heartbeat and explicitly grant runner tools. In **Assign Task** or **Work Center → Scheduled**, choose **Scratch** for repository-free work or a registered workspace for shared reports. Existing simulator agents remain simulator-only. For a first check, use restricted mode, fictional text and no tools. A real paired run uses the device's Copilot account and may consume credits.
+4. Onboard a new agent, choose the paired instance, verify its heartbeat and review inherited permissions or grant managed tools. In **Assign Task** or **Work Center → Scheduled**, choose **Scratch** for repository-free work or a registered starting folder. Check the displayed reporting policy. Existing simulator agents remain simulator-only. For a first check, use fictional text and no tools. A real paired run uses the device's Copilot account and may consume credits.
 
 ### Local PC skills and MCP servers
+
+The following capability files, development actions and checkout policies apply to **Managed mode only**.
 
 **V2.0 upgrade:** Drain work, stop the worker, upgrade the hosted API/UI first, and replace the complete runner package. Restart without re-pairing. The first V2 heartbeat enables scratch and advertises an explicit inventory, including an empty one. It does not grant any tools to agents. A V2 registration cannot then heartbeat as a legacy worker. Review old agents and schedules: workers predating V2 may allow unmediated MCP writes.
 
@@ -213,14 +242,14 @@ Keep the published runner, its data and any profile outside the checkout. For ex
 
 ```powershell
 .\agentteam-runner.exe check "C:\Work\Demo"
-.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --read --write --checks --slots=1 --timeout=60
+.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --mode=managed --read --write --checks --slots=1 --timeout=60
 
 # Alternative: read and edit only.
-.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --read --write
+.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --mode=managed --read --write
 
 # Alternative: use a custom profile. Use devbox instead of local_pc on a Dev Box.
 .\agentteam-runner.exe check "C:\Work\Demo" "C:\Policies\development.json"
-.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --read --write "--profile=C:\Policies\development.json" --slots=1 --timeout=60
+.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc demo "C:\Work\Demo" --mode=managed --read --write "--profile=C:\Policies\development.json" --slots=1 --timeout=60
 ```
 
 `--checks` needs no JSON file. It looks for a .NET solution (or a single project) in the root, then `backend`, and for npm `build`, `test` and `lint` scripts in the root, then `web`. If both stacks provide a check, the runner executes .NET first and then npm, stopping at the first failure. For example, pairing this repository offers `dotnet build` and `npm --prefix web run build` together, `dotnet test` for the backend and `npm --prefix web run lint` for the frontend. Install dependencies on the device first.
@@ -289,7 +318,7 @@ Git operations require trusted Git for Windows and a dedicated clone with truste
 
 ```powershell
 .\agentteam-runner.exe check "C:\Work" --checks --git --publish
-.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc engineering "C:\Work" --read --write --checks --git --publish --slots=1 --timeout=120
+.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc engineering "C:\Work" --mode=managed --read --write --checks --git --publish --slots=1 --timeout=120
 ```
 
 1. `--git` enables discovery and Git inspection. `--write` also enables owner-approved commits, `--publish` adds approved pushes and PRs, and `--checks` offers native checks. Omit any permissions you do not need. Never use `--profile` with `--git`. Pairing is initially empty; existing registrations never switch to discovery on upgrade.
@@ -343,7 +372,7 @@ Use one workspace alias for a directory containing 1–32 explicitly listed Git 
 
 ```powershell
 .\agentteam-runner.exe check "C:\Work" "C:\Policies\engineering.json"
-.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc engineering "C:\Work" --read --write "--profile=C:\Policies\engineering.json" --slots=1 --timeout=60
+.\agentteam-runner.exe pair https://YOUR-API-HOST/api local_pc engineering "C:\Work" --mode=managed --read --write "--profile=C:\Policies\engineering.json" --slots=1 --timeout=60
 ```
 
 - Each key is an immediate child folder, not a path or wildcard. Links and linked worktrees are rejected. Each clone needs exactly one HTTPS push origin on GitHub.com, dev.azure.com or the legacy Azure DevOps DefaultCollection host. Review the normalized destinations, base branches and commands printed before entering a code. Pairing pins them locally; changing the JSON or a remote requires re-pairing.
@@ -354,10 +383,10 @@ Use one workspace alias for a directory containing 1–32 explicitly listed Git 
 
 ### Local controls and recovery
 
-- Pairing defaults to no native tool grants, one slot and a 30-minute execution limit. [Local PC skills and MCP servers](#local-pc-skills-and-mcp-servers) are controlled separately at startup. The pairing flags `--slots=1` through `--slots=4` and `--timeout=1` through `--timeout=120` set local ceilings; the stricter of local and hosted limits wins.
+- Managed pairing defaults to no native tool grants, one slot and a 30-minute execution limit. [Local PC skills and MCP servers](#local-pc-skills-and-mcp-servers) are controlled separately at startup. The pairing flags `--slots=1` through `--slots=4` and `--timeout=1` through `--timeout=120` set local ceilings; the stricter of local and hosted limits wins.
 - `--read` permits `fs_read` for agents granted that tool. ACP uses scoped, paged directory listings and UTF-8 file reads up to 2 MiB through the gateway. JSONL uses Copilot view/search tools with the approved checkout as `-C`. CLI permissions are **not** an OS filesystem sandbox. Review local Copilot settings, plugins, hooks and linked files. Do not use confidential inputs or credentials. File content and action diagnostics can be processed by Copilot.
-- **Report sharing is mandatory for registered workspace runs.** Open **Work Center → History**, select the run and open **Outputs & Artifacts**. The API requires a nonempty Markdown report before marking these runs complete. If a final report is produced with unresolved checks or scripts, the run stays **failed**, publication stays blocked and the report includes the failed actions. If execution fails after acceptance without a final report, the runner generates a diagnostic with the failure reason and recorded actions, not the rejected proposal. Rejected assignments, cancellations and lease interruptions do not generate these reports.
-- For registered workspaces the runner saves the full result in `%LOCALAPPDATA%\AgentTeam\Runner\<run-id>.md`, applies best-effort redaction before upload and marks shared copies truncated to the 128 KiB UTF-8 limit. CLI stdout, stderr and transcripts are not uploaded as progress. Reports can still contain sensitive data. `--share-reports` remains accepted for compatibility. See [scratch reporting](#scratch-reports-and-data-boundaries) for the local-only alternative.
+- **Report sharing is mandatory for managed registered workspace runs.** Open **Work Center → History**, select the run and open **Outputs & Artifacts**. The API requires a nonempty Markdown report before marking these runs complete. If a final report is produced with unresolved checks or scripts, the run stays **failed**, publication stays blocked and the report includes the failed actions. If execution fails after acceptance without a final report, the runner generates a diagnostic with the failure reason and recorded actions, not the rejected proposal. Rejected assignments, cancellations and lease interruptions do not generate these reports.
+- For shared reports the runner saves the full result in `%LOCALAPPDATA%\AgentTeam\Runner\<run-id>.md`, applies best-effort redaction before upload and marks shared copies truncated to the 128 KiB UTF-8 limit. CLI stdout, stderr and transcripts are not uploaded as progress. Reports can still contain sensitive data. `--share-reports` remains accepted for managed compatibility. See [scratch reporting](#scratch-reports-and-data-boundaries) for the local-only alternative.
 - For prompt-only or read-only registrations **without native actions or discovery**, stop the runner before changing its local mapping. Run `.\agentteam-runner.exe workspace add docs "C:\Work\Docs"` or `.\agentteam-runner.exe workspace remove docs`, then `run`. Keep at least one alias. Do not reuse an alias for a different directory while jobs or schedules reference it. Removed aliases cannot be claimed. To change permissions, revoke and pair anew.
 - Registration and pending progress are protected with Windows CurrentUser DPAPI. One registration is supported per Windows user on each machine. **Disable** blocks access until re-enabled; **Revoke** is permanent. Stop the runner and use `.\agentteam-runner.exe forget` to remove the local registration. Forgetting does not revoke the remote device or remove reports.
 - In **Execution Environments → Paired runners**, **Remove** deletes an expired invitation or revoked registration from the hosted workspace. Wait for open work to finish, reassign or archive dependent agents, and move or delete schedules pinned to that runner first. Removal keeps run history, audit events and files on the device. A new pairing gets a new ID.

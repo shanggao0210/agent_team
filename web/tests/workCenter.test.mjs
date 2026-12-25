@@ -108,6 +108,8 @@ test('Browser Demo keeps scratch reports private and scopes even pinned experien
     output: 'PRIVATE output', artifacts: [{ runId: 'r', mimeType: 'text/markdown', content: 'PRIVATE report' }] };
   const view = demoNotebook(agent, [run], [task]);
   assert.doesNotMatch(view.entries[0].text, /PRIVATE/);
+  const registered = demoNotebook(agent, [{ ...run, dispatch: { localReportOnly: true } }], [{ ...task, workspace: 'demo' }]);
+  assert.doesNotMatch(registered.entries[0].text, /PRIVATE/);
   agent.demoNotebook = changeDemoNotebook(agent, view, { action: 'pin', id: 'run:r', pinned: true }, () => 'rev');
   const recall = overrides => demoRecall(agent, [run], [task], { ...task, ...overrides });
   assert.deepEqual(recall({}).map(m => m.id), ['run:r']);
@@ -170,6 +172,32 @@ test('Work Center shows a blocked outcome and retains it as non-successful histo
   assert.doesNotMatch(markup, /Failed|Completed/);
   assert.match(demoNotebook({ id: 'a' }, [run], [task]).entries[0].text, /blocked: Prepare release\nMissing access/);
   assert.equal(learningMetrics([run], [task]).first, '0% (0/1)');
+});
+
+test('delegated workspaces ignore old grants and disclose report sharing before scheduling', async t => {
+  const vite = await componentServer(t);
+  const { WorkspacePicker } = await vite.ssrLoadModule('/src/components/WorkspacePicker.tsx');
+  const { DelegatedPermissions } = await vite.ssrLoadModule('/src/components/DelegatedPermissions.tsx');
+  const render = (shareReports, grants, schedule) => renderToStaticMarkup(createElement(WorkspacePicker, {
+    runtime: { id: 'pc', name: 'PC', connectivity: 'online', device: {
+      profile: { workspaces: ['team'], delegated: true, shareReports, managedTools: [] },
+    } }, grants, schedule,
+  }));
+  const saved = { id: 'daily', runtimeId: 'pc', workspace: 'team', delegatedReport: 'local' };
+  assert.match(render(false, ['fs_read', 'git_read']), /name="workspace" value="@scratch"/);
+  assert.match(render(true, ['share_report']), /name="delegatedReport" value="local"/);
+  assert.match(render(false, ['share_report'], saved), /name="delegatedReport" value="local"/);
+  assert.match(render(true, [], saved), /name="delegatedReport" value="local"/);
+  const shared = render(true, ['share_report'], saved);
+  assert.match(shared, /name="delegatedReport" value="shared"/);
+  assert.match(shared, /type="checkbox" required/);
+  assert.doesNotMatch(shared, /repositories|Update and restart/);
+  for (const canShare of [false, true]) {
+    const panel = renderToStaticMarkup(createElement(DelegatedPermissions, { canShare, grants: [], onChange() {} }));
+    assert.match(panel, /Delegated to local Copilot/);
+    assert.equal(panel.includes('type="checkbox"'), canShare);
+    assert.doesNotMatch(panel, /checked|Prompt-only/);
+  }
 });
 
 test('assignments default to scratch without native grants and schedule edits preserve the sharing choice', async t => {

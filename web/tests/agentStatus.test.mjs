@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { agentIndicators } from '../src/components/agentIndicators.ts';
-import { canAssignTask, computeAgentPerformance, formatRelative, getTeamStatus, standupActivity } from '../src/utils/performance.ts';
+import { canAssignTask, computeAgentPerformance, formatRelative, getTeamStatus, isRunnerReady, standupActivity } from '../src/utils/performance.ts';
 
 const agent = { id: 'a', lifecycle: 'active', executionState: 'idle', runtimeType: 'local_pc', defaultRuntimeId: 'pc' };
 const runner = { id: 'pc', type: 'local_pc', connectivity: 'online', isMvpSupported: true };
@@ -95,6 +95,17 @@ test('the latest finished run supersedes stale failure state regardless of snaps
   const team = getTeamStatus([stale], [runner], [completed, { ...failed, startedAt: '2026-04-01T08:50:00Z' }]);
   assert.equal(team.agentStatuses.a.lastFinished, completed);
   assert.deepEqual(agentIndicators(team.agentStatuses.a, true), ['available']);
+});
+
+test('private delegated runners are ready without weakening managed readiness checks', () => {
+  for (const delegated of [false, true]) {
+    const pc = { ...runner, device: { status: 'active', profile: { ready: true, shareReports: false, delegated } } };
+    assert.equal(canAssignTask(pc), delegated);
+    assert.equal(isRunnerReady(pc), delegated);
+    pc.device.status = 'disabled';
+    assert.equal(canAssignTask(pc), false);
+    assert.equal(isRunnerReady(pc), false);
+  }
 });
 
 test('queued work on an offline paired runner is not running or available', () => {

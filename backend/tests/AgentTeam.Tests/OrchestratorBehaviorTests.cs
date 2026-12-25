@@ -613,6 +613,98 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    public async Task Delegated_Upgrade_Preserves_Agent_And_Requires_Owner_And_Device_Agreement()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var managed = Profile with { Type = "local_pc", ManagedTools = [], ExecutionProtocol = "acp" };
+        var (grant, request) = await EnrollAsync(orch, managed);
+        var id = grant.RuntimeId;
+        var agent = await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Alex", Role = "PM", Instructions = "Review",
+            DefaultRuntimeId = id, AllowedTools = ["fs_read"] });
+        var schedule = await orch.CreateScheduleAsync(new()
+        {
+            Name = "Review", AgentId = request.AgentId, RuntimeId = id, Objective = "Review",
+            Workspace = request.Workspace, Frequency = "daily", RunAt = "09:00"
+        });
+        var delegated = managed.AsDelegated(false);
+        Assert.Null(await orch.PulseAsync(id, new(delegated, [], true), default));
+        var queued = await orch.StartTaskAsync(request);
+        Assert.True(queued.Ok, queued.Error);
+        Assert.Null(await orch.ManageDeviceAsync(id, "delegate", grant.Fingerprint, default));
+        await orch.CancelRunAsync(queued.Run!.Id);
+        Assert.Null(await orch.ManageDeviceAsync(id, "delegate", "wrong", default));
+        Assert.NotNull(await orch.ManageDeviceAsync(id, "delegate", grant.Fingerprint, default));
+        Assert.Null(await orch.PulseAsync(id, new(managed, [], true), default));
+        Assert.Null(await orch.PulseAsync(id, new(delegated with { ShareReports = true }, [], true), default));
+        Assert.Null(await orch.PulseAsync(id, new(delegated with { ExecutionProtocol = "jsonl" }, [], true), default));
+        Assert.NotNull(await orch.PulseAsync(id, new(delegated, [], false), default));
+        Assert.False((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+        Assert.False((await orch.RetryRunAsync(queued.Run.Id)).Ok);
+        Assert.False((await orch.StartTaskAsync(request with { DelegatedReport = "shared" })).Ok);
+        var started = await orch.StartTaskAsync(request with { DelegatedReport = "local" });
+        Assert.True(started.Ok, started.Error);
+        Assert.True(started.Run!.Dispatch!.LocalReportOnly);
+        var job = (await orch.PulseAsync(id, new(delegated, [], true), default))!.Job!;
+        Assert.True(job.Delegated);
+        Assert.Equal(agent!.CurrentVersion, job.Version);
+        Assert.Empty(job.Tools);
+        var attempt = job.Attempt;
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 1, [new("started", "Ready")]), default));
+        var action = new ActionRequest(attempt, 1, RunnerActions.CopilotPermission, "Verify on device", new string('F', 64));
+        Assert.Null(await orch.RequestApprovalAsync(id, action with { Tool = "git_commit" }, default));
+        Assert.Null((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.True(await orch.DecideApprovalAsync(attempt.RunId, new(action, true), default));
+        Assert.Null(await orch.RequestApprovalAsync(id, action with { Digest = new string('A', 64) }, default));
+        Assert.True((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.Null(await orch.RequestApprovalAsync(id, action, default));
+        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Done", "private")]), default));
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 2, [new("blocked", "Review locally")]), default));
+        Assert.Empty((await store.GetRunAsync(attempt.RunId))!.Artifacts);
+        var book = await orch.GetNotebookAsync(request.AgentId);
+        Assert.Contains(book!.Entries, e => e.SourceRunIds.Contains(attempt.RunId) && e.Text.Contains("Local-only"));
+    }
+
+    [Fact]
+    public async Task Delegated_Sharing_Requires_Both_Opt_Ins_And_Never_Upgrades_Private_Work()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var profile = (Profile with { Type = "local_pc" }).AsDelegated(true);
+        var (grant, request) = await EnrollAsync(orch, profile);
+        var id = grant.RuntimeId;
+        var shared = request with { DelegatedReport = "shared" };
+        Assert.False((await orch.StartTaskAsync(shared)).Ok);
+        var schedule = await orch.CreateScheduleAsync(new()
+        {
+            Name = "Review", AgentId = request.AgentId, RuntimeId = id, Objective = "Review",
+            Workspace = "demo", DelegatedReport = "local", Frequency = "daily", RunAt = "09:00"
+        });
+        Assert.True((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+        await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Alex", Role = "PM", Instructions = "Review",
+            DefaultRuntimeId = id, AllowedTools = [RunnerActions.ShareReport] });
+        var copy = await orch.DuplicateAgentAsync(request.AgentId);
+        Assert.Empty(copy!.AllowedTools);
+        var job = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!;
+        Assert.Empty(job.Tools);
+        Assert.NotNull(await orch.ReportAsync(id, new(job.Attempt, 1, [new("started", "Ready"), new("completed", "Local")]), default));
+        Assert.False((await orch.RetryRunAsync(job.Attempt.RunId)).Ok);
+        Assert.False((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+        Assert.False((await orch.StartTaskAsync(shared with { Workspace = RunnerProfile.Scratch })).Ok);
+        var started = await orch.StartTaskAsync(shared);
+        Assert.True(started.Ok, started.Error);
+        var approved = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!;
+        Assert.Equal([RunnerActions.ShareReport], approved.Tools);
+        Assert.NotNull(await orch.ReportAsync(id, new(approved.Attempt, 1,
+            [new("started", "Ready"), new("completed", "Done", "Redacted report")]), default));
+        Assert.Equal("Redacted report", Assert.Single((await store.GetRunAsync(approved.Attempt.RunId))!.Artifacts).Content);
+        var waiting = await orch.StartTaskAsync(shared);
+        Assert.True(waiting.Ok, waiting.Error);
+        await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Alex", Role = "PM", Instructions = "Review",
+            DefaultRuntimeId = id, AllowedTools = [] });
+        Assert.Null((await orch.PulseAsync(id, new(profile, [], true), default))!.Job);
+        Assert.Equal("failed", (await store.GetRunAsync(waiting.Run!.Id))!.State);
+    }
+
+    [Fact]
     public async Task Notebook_Corrections_Followups_And_Forget_Survive_Restarts_Without_Sharing_With_Copies()
     {
         var (orch, store) = await CreateOrchestratorAsync();
@@ -1604,22 +1696,25 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Theory]
-    [InlineData("expire")]
-    [InlineData("cancel")]
-    [InlineData("revoke")]
-    public async Task Hosted_Waiting_Action_Cannot_Outlive_Approval_Or_Run(string end)
+    [InlineData("expire", false)]
+    [InlineData("cancel", false)]
+    [InlineData("revoke", false)]
+    [InlineData("expire", true)]
+    [InlineData("cancel", true)]
+    public async Task Hosted_Waiting_Action_Cannot_Outlive_Approval_Or_Run(string end, bool delegated)
     {
         var clock = new Clock();
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
-        var profile = Profile with { ExecutionProfile = "release", Actions = ["deploy"] };
+        var profile = delegated ? Profile.AsDelegated(false) : Profile with { ExecutionProfile = "release", Actions = ["deploy"] };
         var (box, request) = await EnrollAsync(orch, profile);
         var id = box.RuntimeId;
-        await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Release", Role = "Ops", Instructions = "Release",
+        if (delegated) request = request with { DelegatedReport = "local" };
+        else await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Release", Role = "Ops", Instructions = "Release",
             DefaultRuntimeId = id, AllowedTools = ["fs_read", "deploy"] });
         await orch.StartTaskAsync(request);
         var attempt = (await orch.PulseAsync(id, new(profile, [], true), default))!.Job!.Attempt;
         await orch.ReportAsync(id, new(attempt, 1, [new("started", "Ready")]), default);
-        var action = new ActionRequest(attempt, 1, "deploy", "Base commit", new string('F', 64));
+        var action = new ActionRequest(attempt, 1, delegated ? RunnerActions.CopilotPermission : "deploy", "Verify operation", new string('F', 64));
         Assert.Null((await orch.RequestApprovalAsync(id, action, default))!.Approved);
         if (end == "expire")
         {

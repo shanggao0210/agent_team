@@ -94,6 +94,7 @@ export const AVAILABLE_TOOLS: ToolOption[] = [
 ];
 
 const pairedLabels: Record<string, string> = {
+  copilot_permission: 'Local Copilot permission', share_report: 'Share redacted workspace reports',
   build_project: 'Build project', run_tests: 'Run tests', run_lint: 'Run lint',
   git_commit: 'Commit edits', git_push: 'Publish branch', create_pr: 'Open pull request',
   deploy: 'Request GitHub deployment',

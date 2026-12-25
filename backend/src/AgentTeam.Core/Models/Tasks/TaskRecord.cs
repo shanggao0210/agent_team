@@ -6,6 +6,7 @@ public sealed record TaskRecord
     public required string Objective { get; init; }
     public required string Inputs { get; init; }
     public string? Workspace { get; init; }
+    public string? DelegatedReport { get; init; }
     public string[]? Repositories { get; init; }
     public string? RepositoryBinding { get; init; }
     public required string AgentId { get; init; }

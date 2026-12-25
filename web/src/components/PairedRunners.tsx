@@ -4,7 +4,7 @@ import type { DeleteRuntimeApiResult } from '../api/client';
 import { getToolLabel, RUNTIME_TYPE_LABELS, toolOptions } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { DeviceAction, PairInvitation, PairRequest, RunnerDevice, RuntimeInstance, RuntimeType } from '../types/domain';
-import { reportSharingNotice } from '../utils/workspace';
+import { delegatedAccess, reportSharingNotice } from '../utils/workspace';
 import { formatRelative, isRunnerReady } from '../utils/performance';
 
 type PairedRuntime = RuntimeInstance & { device: RunnerDevice };
@@ -55,7 +55,7 @@ export function PairedRunnerHeader({ runtime, busyCount, busy, onRemove }: {
   const removable = device.status === 'expired' || device.status === 'revoked';
   const identity = `${runtime.name} (${RUNTIME_TYPE_LABELS[runtime.type]})`;
   const label = device.status !== 'active' ? device.status[0].toUpperCase() + device.status.slice(1)
-    : !device.profile?.shareReports ? 'Update required'
+    : !device.profile?.shareReports && !device.profile?.delegated ? 'Update required'
     : runtime.connectivity !== 'online' ? runtime.availabilityLabel : !online ? 'Not ready' : busyCount ? 'Busy' : 'Online';
 
   async function remove() {
@@ -121,7 +121,7 @@ const dependencyLabels = {
 
 function ProfileDependencies({ runtime }: { runtime: RuntimeInstance }) {
   const profile = runtime.device?.profile;
-  if (!profile?.executionProfile) return null;
+  if (!profile?.executionProfile || profile.delegated) return null;
   if (!profile.dependencies?.length || profile.dependencies.some(d => !Object.hasOwn(dependencyLabels, d.name))) {
     return <p className="muted">Update the runner and pair again to confirm native tools and permissions.</p>;
   }
@@ -159,16 +159,19 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   const [invitation, setInvitation] = useState<PairInvitation>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [delegated, setDelegated] = useState(true);
+  const [shareReports, setShareReports] = useState(false);
   const [access, setAccess] = useState('prompt');
   const [actions, setActions] = useState('none');
   const [publish, setPublish] = useState(false);
   const discover = actions === 'workspace';
-  const dedicated = access === 'edit' || actions !== 'none';
+  const dedicated = delegated || access === 'edit' || actions !== 'none';
   const profilePath = 'C:\\Policies\\development.json';
   const directory = discover ? 'C:\\Work' : 'C:\\Work\\Sample';
   const actionFlags = discover ? ` --checks --git${access === 'edit' && publish ? ' --publish' : ''}` :
     actions === 'checks' ? ' --checks' : actions === 'profile' ? ` "--profile=${profilePath}"` : '';
   const slots = dedicated ? 1 : request.maxConcurrentRuns;
+  const modeFlags = delegated ? `--mode=delegated${shareReports ? ' --share-reports' : ''}` : '--mode=managed --share-reports';
   const devices = runtimes.filter((r): r is PairedRuntime => !!r.device);
   const selected = devices.find(r => r.id === (invitation?.runtimeId ?? trackingId));
   const status = selected?.device?.status;
@@ -180,16 +183,21 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   const pairApi = apiUrl?.protocol === 'https:' && apiUrl.pathname === '/api' &&
     !apiUrl.username && !apiUrl.password && !apiUrl.search && !apiUrl.hash ? apiUrl.href : null;
 
+  const changeMode = useCallback((value: boolean) => {
+    setDelegated(value);
+    setShareReports(false);
+    setAccess('prompt');
+    setActions('none');
+    setPublish(false);
+  }, []);
   const close = useCallback(() => {
     onClose();
     setReview(false);
     setTrackingId(undefined);
     setInvitation(undefined);
-    setAccess('prompt');
-    setActions('none');
-    setPublish(false);
+    changeMode(request.type === 'local_pc');
     setError('');
-  }, [onClose]);
+  }, [onClose, changeMode, request.type]);
   useEffect(() => {
     if (!visible || busy) return;
     const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
@@ -224,10 +232,13 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   };
 
   function manage(rt: RuntimeInstance, action: DeviceAction) {
+    const upgrading = action === 'delegate' || action === 'delegate-shared';
+    if (upgrading && !window.confirm(`Switch ${rt.name} and every agent using it to delegated ACP? ${delegatedAccess} ${reportSharingNotice(action === 'delegate-shared', true)} Old schedules must be reviewed before they can run. Returning to managed mode requires re-pairing.`)) return;
     if ((action === 'revoke' || action === 'disable') &&
         !window.confirm(`${action === 'revoke' ? 'Permanently revoke' : 'Disable'} ${rt.name}? Queued runs will fail. Active work may continue until the device detects the change.`)) return;
     void submit(async () => {
-      await runnerApi.manageDevice(rt.id, action, action === 'approve' ? rt.device?.fingerprint : undefined);
+      await runnerApi.manageDevice(rt.id, action, action === 'approve' || upgrading ? rt.device?.fingerprint : undefined);
+      if (upgrading) setTrackingId(rt.id);
       if (visible && action === 'revoke') close();
     });
   }
@@ -236,10 +247,11 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
     return (
       <div className="form-grid">
         <p>Compare the full fingerprint with the one printed on <strong>{rt.name} ({runtimeTypeLabels[rt.type]})</strong>. Only approve an exact match.</p>
-        <p>Confirm actual permissions: {toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · {reportSharingNotice(!!rt.device?.profile?.shareReports)}</p>
+        <p>Confirm actual permissions: {rt.device?.profile?.delegated ? `Delegated. ${delegatedAccess}` :
+          toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · {reportSharingNotice(!!rt.device?.profile?.shareReports, rt.device?.profile?.delegated)}</p>
         {rt.device?.profile?.discoverRepositories
           ? <p>This pairs the workspace only. Start the runner, then trust individual checkouts here before assigning work.</p>
-          : rt.device?.profile?.executionProfile && <p>Review the commands printed on the device. Granted checks run automatically with the runner user’s Windows permissions.</p>}
+          : !rt.device?.profile?.delegated && rt.device?.profile?.executionProfile && <p>Review the commands printed on the device. Granted checks run automatically with the runner user’s Windows permissions.</p>}
         <ProfileDependencies runtime={rt} />
         <code style={{ overflowWrap: 'anywhere' }}>{rt.device?.fingerprint}</code>
         <div className="row">
@@ -304,11 +316,16 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
               <PairedRunnerHeader runtime={rt} busyCount={busyCount} busy={busy} onRemove={deleteRuntime} />
               {profile && (
                 <>
-                  {device.status === 'active' && !profile.shareReports && <p className="banner banner-warning">{reportSharingNotice(false)}</p>}
+                  <p>{profile.delegated ? 'Delegated to local Copilot' : 'Managed permissions'} · {reportSharingNotice(profile.shareReports, profile.delegated)}</p>
                   {device.status === 'active' && profile.discoverRepositories && inventory(rt, busyCount > 0)}
                   <details>
                     <summary>Permissions and configuration</summary>
                     <p>{profile.platform} · Agency {profile.agencyVersion} · {(profile.executionProtocol ?? 'jsonl').toUpperCase()} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
+                    {profile.delegated ? <>
+                      <p>Starting folders: <strong>{profile.workspaces.join(', ')}</strong> or temporary scratch</p>
+                      <p>{delegatedAccess}</p>
+                      <p>Private reports are kept locally for {profile.scratchReportDays ?? 30} days.</p>
+                    </> : <>
                     <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'No file access'}</p>
                     {profile.managedTools ? <>
                       <p>Scratch available · no repository · reports kept locally for {profile.scratchReportDays ?? 30} days</p>
@@ -319,9 +336,18 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                         </ul> : <p className="field-hint">Use <code>run --capabilities=FILE</code> with a trusted local configuration to enable tools.</p>}
                       </>}
                     </> : <p>Legacy runner. Upgrade for scratch workspaces and per-agent skill and MCP permissions.</p>}
-                    <p className="field-hint">{reportSharingNotice(profile.shareReports)}</p>
                     {profile.executionProfile && <p>Native actions: <strong>{profile.executionProfile}</strong> · {profile.actions?.join(', ')}</p>}
                     <ProfileDependencies runtime={rt} />
+                    {device.status === 'active' && rt.type === 'local_pc' && rt.maxConcurrentRuns === 1 &&
+                      <form className="form-grid" onSubmit={e => {
+                        e.preventDefault();
+                        manage(rt, new FormData(e.currentTarget).has('share') ? 'delegate-shared' : 'delegate');
+                      }}>
+                        <p>To upgrade existing agents in place, finish queued and active work, stop the runner and install V2.3. {delegatedAccess}</p>
+                        <label className="row"><input type="checkbox" name="share" /> Allow redacted workspace uploads with agent opt-in</label>
+                        <button className="btn btn-sm" disabled={busy || active.length > 0 || !device.fingerprint}>Switch to delegated mode</button>
+                      </form>}
+                    </>}
                   </details>
                 </>
               )}
@@ -345,7 +371,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
           <summary>Troubleshooting and workspace changes</summary>
           <p>Check Agency sign-in, outbound HTTPS and your local runner status. Do not start another process if one is running.</p>
           <RunnerCommand command=".\\agentteam-runner.exe status" />
-          <p className="field-hint">Without edits or native actions, stop and use <code>workspace add ALIAS DIRECTORY</code> or <code>workspace remove ALIAS</code>. Discovery scans one workspace automatically. Re-pair to change permissions.</p>
+          <p className="field-hint">For managed runners without edits or native actions, stop and use <code>workspace add ALIAS DIRECTORY</code> or <code>workspace remove ALIAS</code>. Delegated starting folders are fixed at pairing.</p>
         </details>
       </section>
       {visible && (
@@ -374,10 +400,25 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 </label>
                 <label className="field">Device type
                   <select className="select" value={request.type}
-                    onChange={e => setRequest({ ...request, type: e.target.value === 'devbox' ? 'devbox' : 'local_pc' })}>
+                    onChange={e => {
+                      changeMode(e.target.value === 'local_pc');
+                      setRequest({ ...request, type: e.target.value === 'devbox' ? 'devbox' : 'local_pc' });
+                    }}>
                     <option value="local_pc">Local PC</option><option value="devbox">Dev Box</option>
                   </select>
                 </label>
+                <label className="field">Permission mode
+                  <select className="select" value={delegated ? 'delegated' : 'managed'} onChange={e => changeMode(e.target.value === 'delegated')}>
+                    <option value="delegated">Delegated · local Copilot account</option>
+                    <option value="managed">Managed · explicit agent grants</option>
+                  </select>
+                </label>
+                {delegated ? <>
+                  <p className="field-hint">{delegatedAccess}</p>
+                  <label className="row"><input type="checkbox" checked={shareReports} onChange={e => setShareReports(e.target.checked)} />
+                    Allow redacted workspace uploads with agent opt-in
+                  </label>
+                </> : <>
                 <label className="field">Workspace access
                   <select className="select" value={access} onChange={e => {
                     setAccess(e.target.value);
@@ -402,6 +443,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   Allow approved branch pushes and pull requests
                 </label>}
                 {dedicated && <p className="field-hint">Use one trusted workspace and one slot. Keep the runner and any local configuration outside it. Grant tools separately per agent.</p>}
+                </>}
                 <details>
                   <summary>Advanced settings · {slots} concurrent · {request.runTimeoutMinutes} min timeout</summary>
                   <div className="grid-two">
@@ -424,16 +466,18 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
               }}>
                 <div className="desk-bubble">
                   <strong>{request.name} · {request.type === 'devbox' ? 'Dev Box' : 'Windows PC'}</strong>
-                  <span>Access: {access === 'prompt' ? 'Prompt-only' : access === 'read' ? 'Read files' : 'Read and edit files'}</span>
+                  {delegated ? <span>Delegated · {delegatedAccess}</span> : <>
+                  <span>Managed access: {access === 'prompt' ? 'Prompt-only' : access === 'read' ? 'Read files' : 'Read and edit files'}</span>
                   <span>Actions: {discover ? `Git discovery and checks${access === 'edit' ? ', approved commits' : ''}${publish ? ', approved pushes and PRs' : ''}`
                     : actions === 'profile' ? 'As defined in the local profile' : actions === 'checks' ? '.NET and npm checks' : 'None'}</span>
-                  <span>{slots} concurrent · {request.runTimeoutMinutes} min timeout · Final reports shared</span>
+                  </>}
+                  <span>{slots} concurrent · {request.runTimeoutMinutes} min timeout · {reportSharingNotice(!delegated || shareReports, delegated)}</span>
                 </div>
                 <div className="field-hint">
                   <strong>Requirements on this {request.type === 'devbox' ? 'Dev Box' : 'PC'}</strong>
                   <p>Install Agency, sign in to Copilot and open PowerShell in the published Windows runner folder. Use your regular Windows account and allow outbound HTTPS.</p>
-                  <p>Registered workspace reports are shared in Work Center. Redaction is best effort. V2 scratch reports stay on the device. Task descriptions and inputs are always hosted.</p>
-                  {request.type === 'local_pc' && <p>V2 runs deny ambient tools. Use <code>inspect FILE</code> to review a trusted capability file before starting with <code>run --capabilities=FILE</code>.</p>}
+                  <p>Redaction is best effort. Scratch reports stay on the device. Task descriptions, inputs, status and approval metadata are always hosted.</p>
+                  {!delegated && request.type === 'local_pc' && <p>Managed runs deny ambient tools. Use <code>inspect FILE</code> to review a trusted capability file before starting with <code>run --capabilities=FILE</code>.</p>}
                   {actions !== 'none' && <>
                     <p>Granted checks run automatically in the checkout. Project code can access files and services with your Windows permissions, even without an edit grant.</p>
                     {discover ? <>
@@ -460,10 +504,19 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   <Heartbeat runtime={selected} />
                   {!ready && <>
                     <p>On this device, check that Agency is signed in and the workspace is available. If the runner is stopped, start it from the published folder:</p>
+                    {selected.device.profile?.delegated ? <>
+                      {!selected.lastHeartbeatAt && selected.type === 'local_pc' && <>
+                        <p>Only when upgrading a managed registration, run this once first. Skip for new pairings:</p>
+                        <RunnerCommand command={`.\\agentteam-runner.exe delegate${selected.device.profile.shareReports ? ' --share-reports' : ''}`} />
+                      </>}
+                      <p>Start delegated ACP:</p>
+                      <RunnerCommand command={'.\\agentteam-runner.exe run'} />
+                    </> : <>
                     <RunnerCommand command={selected.type === 'local_pc' ? '.\\agentteam-runner.exe run --restricted' : '.\\agentteam-runner.exe run'} />
                     <p className="field-hint">V2.2 uses ACP by default. Add <code>--protocol=jsonl</code> at startup for compatibility.</p>
                     {selected.type === 'local_pc' && <p className="field-hint">Restricted mode disables all skills and MCPs. On V2 use <code>run --capabilities=FILE</code> instead to advertise reviewed tools.</p>}
                     {!selected.device?.profile?.shareReports && <p role="alert">{reportSharingNotice(false)}</p>}
+                    </>}
                   </>}
                   {selected.device?.profile?.discoverRepositories && <p>Review and trust individual checkouts in Paired runners before assigning repository work. Scratch tasks need no checkout.</p>}
                   <button className="btn btn-primary" disabled={!ready || busy} onClick={() => {
@@ -474,9 +527,9 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
               ) : invitation && (
               <div className="form-grid">
                 <p>On {request.name}, open PowerShell in the published runner folder. Check the API address and replace the example with a trusted directory.</p>
-                <RunnerCommand command={`.\\agentteam-runner.exe pair ${pairApi} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" --share-reports --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`} />
+                <RunnerCommand command={`.\\agentteam-runner.exe pair ${pairApi} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" ${modeFlags} --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`} />
                 {discover && <p>Use a parent directory, not a single clone. After device approval start the runner, then review and trust individual checkouts.</p>}
-                <p>The pairing command sets workspace permissions. Registered workspace reports are shared in Work Center → History → Outputs &amp; Artifacts. Scratch reports stay local.</p>
+                <p>{delegated ? delegatedAccess : 'The pairing command sets workspace permissions. Scratch reports stay local.'} {reportSharingNotice(!delegated || shareReports, delegated)}</p>
                 {actions === 'checks' && <p>Review the detected native commands before entering the code. Grant checks to agents only for trusted repositories.</p>}
                 {actions === 'profile' && <p>Replace the example profile with a trusted local JSON file. Review the commands before entering the code. Scripts, publishing and deployment require approval in Work Center.</p>}
                 <p>Enter this code only at the hidden prompt, never in the command. It expires at {new Date(invitation.expiresAt).toLocaleTimeString()}.</p>

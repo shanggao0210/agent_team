@@ -66,7 +66,8 @@ public sealed class ManagedSessionTests
     private readonly RunnerJob _job = new(new(Guid.NewGuid().ToString(), Guid.NewGuid().ToString("N")),
         "local_pc", RunnerProfile.Scratch, "Alex", "Coordinator", 1, "Review", [], "Review", "", 1);
 
-    private AgencyAcp ScriptedAcp(ManagedToolFixture fixture, Action<RunnerNote> observe)
+    private AgencyAcp ScriptedAcp(ManagedToolFixture fixture, Action<RunnerNote> observe,
+        Func<JsonElement, string, CancellationToken, Task>? approval = null)
     {
         var (info, input) = LocalPcRuntimeAdapter.PairedStartInfo(_job with { MemoryContext = "private context" },
             fixture.Root, false, acp: true, gateway: true);
@@ -80,18 +81,32 @@ public sealed class ManagedSessionTests
         var file = Path.Combine(fixture.Root, "acp.cjs");
         File.WriteAllText(file, """
             const emit = m => console.log(JSON.stringify({jsonrpc:'2.0', ...m}));
-            let opened = false, turns = 0;
+            let opened = false, turns = 0, pending;
             require('node:readline').createInterface({input:process.stdin}).on('line', line => {
               const {id,method,params,result} = JSON.parse(line);
               if (method === 'initialize') return emit({id,result:{protocolVersion:1}});
               if (method === 'session/new' && !opened) { opened=true; return emit({id,result:{sessionId:'isolated'}}); }
               if (method === 'session/cancel') return process.exit(0);
               if (!method && result?.outcome?.outcome === 'cancelled') return;
+              if (!method && pending && id === 'ask-1') {
+                if (result?.outcome?.outcome !== 'selected' || result.outcome.optionId !== 'only-this-call') process.exit(3);
+                emit({method:'session/update',params:{sessionId:'isolated',update:{sessionUpdate:'agent_message_chunk',
+                  content:{type:'text',text:'executed once'}}}});
+                return emit({id:pending,result:{stopReason:'end_turn'}});
+              }
               if (method !== 'session/prompt' || params.sessionId !== 'isolated') process.exit(2);
               const question = params.prompt[0].text;
               const update = (sessionUpdate, text, sessionId='isolated') => emit({method:'session/update',
                 params:{sessionId,update:{sessionUpdate,content:{type:'text',text}}}});
               if (question === 'permission') return emit({id:43,method:'session/request_permission',params:{sessionId:'isolated'}});
+              if (question.startsWith('ask')) {
+                pending = id;
+                const options = [{kind:'allow_always',optionId:'persistent'}, {kind:'reject_once',optionId:'deny'}];
+                if (question !== 'ask-always') options.push({kind:'allow_once',optionId:question==='ask-duplicate'?'persistent':'only-this-call'});
+                return emit({id:'ask-1',method:'session/request_permission',params:{
+                  sessionId:question==='ask-foreign'?'other':'isolated',options,
+                  toolCall:{toolCallId:'call-1',kind:'other',title:'PRIVATE title',rawInput:{message:'PRIVATE'}}}});
+              }
               if (question === 'foreign') return update('agent_message_chunk','other answer','other');
               if (question === 'linger') setTimeout(() => process.exit(3), 20000);
               if (question === 'bad-exit') process.exitCode = 7;
@@ -111,7 +126,87 @@ public sealed class ManagedSessionTests
         info.FileName = ActionProcess.Find("node", fixture.Root) ?? throw new InvalidOperationException("Node is required.");
         info.ArgumentList.Clear();
         info.ArgumentList.Add(file);
-        return new AgencyAcp(info, note => { observe(note); return Task.CompletedTask; });
+        return new AgencyAcp(info, note => { observe(note); return Task.CompletedTask; }, approval);
+    }
+
+    [Fact]
+    public async Task Delegated_Acp_Binds_One_Permit_To_The_Exact_Call_And_Keeps_Arguments_Local()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var job = _job with { Delegated = true };
+        var requests = new List<ActionRequest>();
+        var session = new ExecutionSession(job, new(), null, _ => { },
+            (request, _) => { requests.Add(request); return Task.CompletedTask; });
+        await using var client = ScriptedAcp(fixture, note => Assert.DoesNotContain("PRIVATE", note.Message),
+            session.ApproveCopilotAsync);
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        Assert.Equal("executed once", await client.PromptAsync("ask", timeout.Token));
+        await Assert.ThrowsAsync<AgencyAcpException>(() => client.PromptAsync("ask", timeout.Token));
+        var action = Assert.Single(requests);
+        Assert.Equal(job.Attempt, action.Attempt);
+        Assert.Equal(RunnerActions.CopilotPermission, action.Tool);
+        Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(action));
+    }
+
+    [Theory]
+    [InlineData("ask-always")]
+    [InlineData("ask-duplicate")]
+    [InlineData("ask-foreign")]
+    [InlineData("permission")]
+    [InlineData("ask-denied")]
+    [InlineData("ask-cancel")]
+    public async Task Delegated_Acp_Cannot_Proceed_Without_A_Valid_Owner_Decision(string scenario)
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var asked = false;
+        await using var client = ScriptedAcp(fixture, _ => { }, (_, _, _) =>
+        {
+            asked = true;
+            if (scenario == "ask-cancel") timeout.Cancel();
+            if (scenario == "ask-denied") throw new ActionDeniedException("Rejected.");
+            return Task.CompletedTask;
+        });
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        Task<string> Ask() => client.PromptAsync(scenario, timeout.Token);
+        if (scenario == "ask-denied") await Assert.ThrowsAsync<ActionDeniedException>(Ask);
+        else if (scenario == "ask-cancel") await Assert.ThrowsAnyAsync<OperationCanceledException>(Ask);
+        else await Assert.ThrowsAsync<AgencyAcpException>(Ask);
+        Assert.Equal(scenario is "ask-denied" or "ask-cancel", asked);
+    }
+
+    [Fact]
+    public void Delegated_Pairing_Does_Not_Reinterpret_Legacy_Flags_Or_Grant_Blanket_Approval()
+    {
+        Assert.True(AgentTeam.Runner.Program.DelegatedPairing("local_pc", [], 1));
+        Assert.False(AgentTeam.Runner.Program.DelegatedPairing("devbox", [], 1));
+        Assert.False(AgentTeam.Runner.Program.DelegatedPairing("local_pc", ["--mode=managed", "--read"], 1));
+        Assert.Throws<ArgumentException>(() => AgentTeam.Runner.Program.DelegatedPairing("local_pc", ["--share-reports"], 1));
+        Assert.Throws<ArgumentException>(() => AgentTeam.Runner.Program.DelegatedPairing("local_pc", ["--git", "--read"], 1));
+        var info = LocalPcRuntimeAdapter.DelegatedStartInfo(Path.GetTempPath());
+        Assert.Contains("--acp", info.ArgumentList);
+        Assert.DoesNotContain(info.ArgumentList, a => a.StartsWith("--allow") || a.StartsWith("--deny") ||
+            a is "--no-default-mcps" or "--no-config-plugins" or "--available-tools" or "--no-custom-instructions");
+        Assert.False(info.Environment.ContainsKey("COPILOT_ALLOW_ALL"));
+    }
+
+    [Fact]
+    public void Delegated_Workspace_Results_Stay_Private_Except_For_Explicit_Redacted_Uploads()
+    {
+        var job = _job with { Workspace = "demo", Delegated = true, SupportsBlocked = true };
+        const string report = "PRIVATE\npassword=synthetic";
+        foreach (var result in new[] { Worker.TaskReport(job, report, null, null),
+            Worker.TaskReport(job, report, "PRIVATE", null), Worker.TaskReport(job, report, null, "PRIVATE") })
+        {
+            Assert.Null(result.Report);
+            Assert.DoesNotContain("PRIVATE", result.Message);
+        }
+        var shared = job with { Tools = [RunnerActions.ShareReport] };
+        var output = Worker.TaskReport(shared, report, null, null);
+        Assert.Contains("PRIVATE", output.Report);
+        Assert.DoesNotContain("synthetic", output.Report);
+        Assert.Null(Worker.TaskReport(shared with { Workspace = RunnerProfile.Scratch }, report, null, null).Report);
     }
 
     [Fact]

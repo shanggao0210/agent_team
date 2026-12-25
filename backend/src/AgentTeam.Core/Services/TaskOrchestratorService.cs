@@ -268,7 +268,7 @@ public sealed partial class TaskOrchestratorService
             TeamGroup = source.TeamGroup,
             Tagline = source.Tagline,
             Instructions = source.Instructions,
-            AllowedTools = [.. source.AllowedTools],
+            AllowedTools = [.. source.AllowedTools.Where(t => t != RunnerActions.ShareReport)],
             RuntimeType = source.RuntimeType,
             DefaultRuntimeId = source.DefaultRuntimeId,
             AccentColor = source.AccentColor,
@@ -438,6 +438,8 @@ public sealed partial class TaskOrchestratorService
         }
 
         var paired = runtime.Device is not null;
+        if (req.DelegatedReport != runtime.Device?.Profile?.ReportPolicy(req.Workspace, agent.AllowedTools))
+            return new() { Ok = false, Error = "Permission mode or report sharing changed. Review the runner and create a new task or schedule." };
         if (!paired && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
             return new() { Ok = false, Error = "Scratch tasks and managed tools require a paired runner." };
         if (paired)
@@ -477,6 +479,7 @@ public sealed partial class TaskOrchestratorService
             Objective = req.Objective.Trim(),
             Inputs = req.Inputs.Trim(),
             Workspace = paired ? req.Workspace : null,
+            DelegatedReport = req.DelegatedReport,
             Repositories = paired ? req.Repositories : null,
             RepositoryBinding = runtime.Device?.Profile?.Binding(req.Repositories),
             AgentId = agent.Id,
@@ -499,7 +502,8 @@ public sealed partial class TaskOrchestratorService
             RuntimeType = runtime.Type,
             State = "queued",
             Dispatch = paired ? new Dispatch(_clock.GetUtcNow().AddHours(24),
-                LocalReportOnly: req.Workspace == RunnerProfile.Scratch) : null,
+                LocalReportOnly: req.Workspace == RunnerProfile.Scratch || req.DelegatedReport == "local",
+                Delegated: req.DelegatedReport != null) : null,
             Revision = paired ? Revision() : null,
             StartedAt = ts,
             Logs =
@@ -769,6 +773,7 @@ public sealed partial class TaskOrchestratorService
             Objective = task.Objective,
             Inputs = task.Inputs,
             Workspace = task.Workspace,
+            DelegatedReport = task.DelegatedReport,
             Repositories = task.Repositories,
             AgentId = task.AgentId,
             RuntimeId = task.RuntimeId,
@@ -885,6 +890,8 @@ public sealed partial class TaskOrchestratorService
         var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
         if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
             throw new ArgumentException("Schedule must match the agent's runtime type.");
+        if (req.DelegatedReport != runtime.Device?.Profile?.ReportPolicy(req.Workspace, agent.AllowedTools))
+            throw new ArgumentException("Review the runner's permission mode and report sharing before scheduling.");
         if (runtime.Device == null && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
             throw new ArgumentException("Scratch tasks and managed tools require a paired runner.");
         if (Hosted || runtime.Device is not null)
@@ -894,7 +901,7 @@ public sealed partial class TaskOrchestratorService
             {
                 var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories, agent.AllowedTools);
                 if (error is not null) throw new ArgumentException(error);
-                if (previous?.RepositoryBinding is { } binding && previous.RuntimeId == runtime.Id &&
+                if (previous?.RepositoryBinding is { } binding && previous.RuntimeId == runtime.Id && req.DelegatedReport == null &&
                     runtime.Device.Profile!.Binding(previous.Repositories) != binding)
                     throw new ArgumentException("Repository identity changed. Review and create a new schedule.");
             }
@@ -908,6 +915,7 @@ public sealed partial class TaskOrchestratorService
             Objective = req.Objective.Trim(),
             Inputs = req.Inputs.Trim(),
             Workspace = runtime.Device is not null ? req.Workspace : null,
+            DelegatedReport = req.DelegatedReport,
             Repositories = runtime.Device is not null ? req.Repositories : null,
             RepositoryBinding = runtime.Device?.Profile?.Binding(req.Repositories),
             AgentId = req.AgentId,
@@ -976,6 +984,7 @@ public sealed partial class TaskOrchestratorService
             Objective = sched.Objective,
             Inputs = sched.Inputs,
             Workspace = sched.Workspace,
+            DelegatedReport = sched.DelegatedReport,
             Repositories = sched.Repositories,
             AgentId = sched.AgentId,
             RuntimeId = sched.RuntimeId,

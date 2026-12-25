@@ -79,6 +79,12 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 - The agent selects actions. The worker checks scope and permissions, executes through the capability gateway, and retains owner approvals, validation requirements and local-only scratch reports.
 - Agent details expose learning signals and lesson review. Only repeated consistent successes can automatically inform matching work; other suggestions wait for review. Accepted lessons are traceable, editable, expiring and subject to revalidation. See [V2.2 rollout and learning rules](../backend/README.md#v22-agency-acp-and-continuous-learning).
 
+### V2.3 — Delegated paired runners
+- New paired Local PCs default to Delegated, Dev Boxes to Managed. Existing single-slot PCs can switch in place with owner confirmation and a matching local upgrade after draining work. Agent identity, memory, history and pairing survive. Managed mode and the direct Local API remain available.
+- All agents on a delegated runner inherit its local Copilot tools, Skills, MCP integrations and account access. A scratch or registered starting folder is not an authorization boundary. No external resource inventory or domain-specific broker is required.
+- Each attempt uses one ACP session. Interactive permission requests go to Work Center for an attempt-bound one-time decision. Never grant persistent access, replay a decision, or continue after rejection, expiry or cancellation. Keep raw arguments on the device.
+- Delegated reports stay local unless both runner and agent enable redacted workspace uploads. Scratch is always local. Schedules and retries cannot silently gain authority or report sharing. See [migration and data boundaries](../backend/README.md#v23-delegated-paired-runners).
+
 ### US-04 Safe cancellation
 **As a user**, I cancel a running task.
 - Control plane sends cancellation if runtime supports it and reports acknowledgment or limitation.

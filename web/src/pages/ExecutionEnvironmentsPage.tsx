@@ -95,7 +95,7 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
         <div className="grid-two">
           <section className="card runner-choice">
             <h2 className="card-title"><Cpu size={18} /> Run on my device</h2>
-            <p>Use real Copilot on a paired Windows PC or Dev Box with access to approved repositories.</p>
+            <p>Use Copilot on a paired Windows PC or Dev Box with delegated account access or managed tool grants.</p>
             <button className="btn btn-primary" disabled={!!connectionError} onClick={() => setPairing(true)}>
               <Plus size={15} /> Pair runner
             </button>

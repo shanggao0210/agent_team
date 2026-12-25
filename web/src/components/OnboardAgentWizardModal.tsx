@@ -21,6 +21,7 @@ import { useAppStore } from '../store/AppStore';
 import type { TestAgentResult } from '../store/AppStore';
 import type { AvatarStyle } from '../types/domain';
 import { reportSharingNotice } from '../utils/workspace';
+import { DelegatedPermissions } from './DelegatedPermissions';
 import { getAgentStatus, isRunnerReady } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { ConnectivityBadge, LifecycleBadge } from './StatusBadge';
@@ -139,7 +140,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     setWizardNotice(null);
     try {
       const created = await createAgent({
-        name: draftName, role: draftRole || 'Engineering Teammate', tagline: draftTagline,
+        name: draftName, role: draftRole || (profile?.delegated ? 'Teammate' : 'Engineering Teammate'), tagline: draftTagline,
         instructions: draftInstructions, allowedTools: draftTools,
         runtimeType: selectedRunner.type, defaultRuntimeId: selectedRunner.id,
         accentColor: draftAccent, avatarStyle: draftStyle, lifecycle,
@@ -412,14 +413,15 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {runtimePicker}
                   <span className="field-hint">
                     {demo ? 'This runner and its tools are simulated in the browser.' : profile
-                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.managedTools ? 'Scratch reports stay local.' : ''} ${reportSharingNotice(profile.shareReports)}`
+                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.managedTools && !profile.delegated ? 'Scratch reports stay local.' : ''} ${reportSharingNotice(profile.shareReports, profile.delegated)}`
                       : isHostedSimulation
                       ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
                       : 'Local PC access depends on this runner’s configuration and the tools you grant.'}
                   </span>
                 </div>
 
-                <details className="wizard-section">
+                {profile?.delegated ? <DelegatedPermissions canShare={profile.shareReports} grants={draftTools}
+                  onChange={grants => { setDraftTools(grants); setTestResult(null); }} /> : <details className="wizard-section">
                   <summary>{simulation ? 'Simulated tools' : 'Tool permissions'} ({draftTools.length} selected)</summary>
                   {!simulation && !isHostedBackend && <p className="field-hint">
                     Suggested: {generateAgentDraftFromPrompt(prompt).suggestedTools.map(getToolLabel).join(', ')}. Select tools to grant access.
@@ -482,7 +484,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {profile?.actions?.includes('git_commit') && (
                     <p className="field-hint">Publishing grants build on one another: edit, commit, publish branch, then open a pull request.</p>
                   )}
-                </details>
+                </details>}
 
                 <div className="row-between">
                   <button type="button" className="btn" onClick={() => setStep(1)}>
@@ -570,7 +572,8 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     <strong>{ready ? `${draftName} is ready to join your squad` : 'Runner unavailable'}</strong>
                     <div style={{ marginTop: 4 }}>
                       Runner: <strong>{selectedRunner ? runtimeTypeLabels[selectedRunner.type] : 'Unavailable'} · {selectedRunner?.name}</strong> · {simulation ? 'Simulated tools' : 'Tool permissions'}:{' '}
-                      <strong>{draftTools.map(getToolLabel).join(', ') || 'Prompt-only'}</strong>
+                      <strong>{profile?.delegated ? `Delegated · ${draftTools.includes('share_report') ? 'Share redacted workspace reports' : 'Local reports'}` :
+                        draftTools.map(getToolLabel).join(', ') || 'Prompt-only'}</strong>
                     </div>
                   </div>
                 </div>
@@ -635,7 +638,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   )}
                 </div>
                 <div className="chip-list">
-                  {draftTools.length > 0 ? (
+                  {profile?.delegated ? <span className="skill-pill">Delegated to local Copilot</span> : draftTools.length > 0 ? (
                     draftTools.map((t) => (
                       <span key={t} className="skill-pill">
                         {getToolLabel(t)}

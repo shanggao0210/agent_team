@@ -10,7 +10,8 @@ namespace AgentTeam.Infrastructure.Local.Runners;
 public sealed class AgencyAcpException(string message, Exception? inner = null) : IOException(message, inner);
 
 // A single, sequential ACP connection. Never reconnect or replay a prompt after losing the agent.
-public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> progress) : IAsyncDisposable
+public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> progress,
+    Func<JsonElement, string, CancellationToken, Task>? approveOnce = null) : IAsyncDisposable
 {
     public const string OutcomeInstruction =
         "Only if a blocker prevents completing the objective, start the report with '## Blocked: <short reason>' on its own line.";
@@ -35,6 +36,7 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
     private string? _session;
     private bool _completed;
     private int _sequence;
+    private readonly HashSet<string> _permissionIds = [];
     private readonly char[] _buffer = new char[8192];
     private int _position;
     private int _length;
@@ -118,6 +120,36 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
         }
     }
 
+    private string? OnceOption(JsonElement frame, JsonElement id)
+    {
+        static string? Field(JsonElement obj, string key) =>
+            obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var field) &&
+            field.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(field.GetString()) ? field.GetString() : null;
+
+        var key = id.ValueKind switch
+        {
+            JsonValueKind.String when !string.IsNullOrWhiteSpace(id.GetString()) => "s:" + id.GetString(),
+            JsonValueKind.Number when id.TryGetInt64(out var number) => "n:" + number,
+            _ => null
+        };
+        if (key is not { Length: <= 258 } || !_permissionIds.Add(key) ||
+            !frame.TryGetProperty("params", out var data) || Field(data, "sessionId") != _session ||
+            !data.TryGetProperty("toolCall", out var call) || Field(call, "toolCallId") == null ||
+            !data.TryGetProperty("options", out var options) || options.ValueKind != JsonValueKind.Array) return null;
+
+        string? once = null;
+        var ids = new HashSet<string>();
+        foreach (var option in options.EnumerateArray())
+        {
+            if (Field(option, "optionId") is not { Length: <= 256 } optionId || !ids.Add(optionId) ||
+                Field(option, "kind") is not { } kind) return null;
+            if (kind != "allow_once") continue;
+            if (once != null) return null;
+            once = optionId;
+        }
+        return once;
+    }
+
     private async Task<JsonElement> RequestAsync(string method, object parameters, StringBuilder? output, CancellationToken ct)
     {
         var request = ++_sequence;
@@ -135,13 +167,22 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
                     throw new IOException($"Agency ACP {method} failed or returned an unexpected response.");
                 return result;
             }
-            if (hasId)
+            if (name.GetString() == "session/request_permission")
             {
-                if (name.GetString() == "session/request_permission")
+                if (!hasId) throw new AgencyAcpException("Missing ACP permission request ID.");
+                if (approveOnce == null || output == null || OnceOption(frame, id) is not { } optionId)
                 {
                     await SendAsync(new { jsonrpc = "2.0", id, result = new { outcome = new { outcome = "cancelled" } } }, ct);
-                    throw new AgencyAcpException("Unapproved ACP permission request. Use the runner gateway.");
+                    throw new AgencyAcpException("Unapproved ACP permission request. No valid one-time approval available.");
                 }
+                output.Clear();
+                await approveOnce(frame, optionId, ct);
+                ct.ThrowIfCancellationRequested();
+                await SendAsync(new { jsonrpc = "2.0", id, result = new { outcome = new { outcome = "selected", optionId } } }, ct);
+                continue;
+            }
+            if (hasId)
+            {
                 await SendAsync(new { jsonrpc = "2.0", id, error = new { code = -32601, message = "Unsupported client method" } }, ct);
                 continue;
             }

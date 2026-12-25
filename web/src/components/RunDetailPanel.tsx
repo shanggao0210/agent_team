@@ -397,10 +397,10 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             <>
               {run.artifacts.length === 0 ? (
                 <div className="empty-state" style={{ padding: 28 }}>
-                  <h3>{task?.workspace === SCRATCH ? 'Local report only' : 'No artifacts produced'}</h3>
+                  <h3>{run.dispatch?.localReportOnly || task?.workspace === SCRATCH ? 'Local report only' : 'No artifacts produced'}</h3>
                   <p style={{ marginBottom: 0 }}>
-                    {task?.workspace === SCRATCH
-                      ? <>Scratch reports are not uploaded. If saved, find this report on the runner at <code style={{ overflowWrap: 'anywhere' }}>{`%LOCALAPPDATA%\\AgentTeam\\Runner\\ScratchReports\\${run.id}.md`}</code> until local cleanup.</>
+                    {run.dispatch?.localReportOnly || task?.workspace === SCRATCH
+                      ? <>Private reports are not uploaded. If saved, find this report on the runner at <code style={{ overflowWrap: 'anywhere' }}>{`%LOCALAPPDATA%\\AgentTeam\\Runner\\ScratchReports\\${run.id}.md`}</code> until local cleanup.</>
                       : 'This run did not export file artifacts. Check Event Timeline or Logs for details.'}
                   </p>
                 </div>

@@ -30,7 +30,7 @@ export interface PairInvitation {
   expiresAt: string;
 }
 
-export type DeviceAction = 'approve' | 'enable' | 'disable' | 'revoke';
+export type DeviceAction = 'approve' | 'enable' | 'disable' | 'revoke' | 'delegate' | 'delegate-shared';
 
 export interface RunnerDevice {
   status: 'invited' | 'pending' | 'active' | 'disabled' | 'revoked' | 'expired';
@@ -42,6 +42,7 @@ export interface RunnerDevice {
     allowRead: boolean;
     allowWrite?: boolean;
     executionProfile?: string;
+    delegated?: boolean;
     actions?: string[];
     managedTools?: string[] | null;
     supportsMemory?: boolean;
@@ -270,7 +271,7 @@ export type StandupReadItem = 'result' | 'follow-up' | { activity: string };
 
 export interface RunRecord {
   id: string;
-  dispatch?: { queueUntil: string; attemptId?: string; leaseUntil?: string; sequence: number; approval?: RunApproval };
+  dispatch?: { queueUntil: string; attemptId?: string; leaseUntil?: string; sequence: number; approval?: RunApproval; localReportOnly?: boolean; delegated?: boolean };
   taskId: string;
   agentId: string;
   agentVersion: number;
@@ -300,6 +301,7 @@ export interface RunRecord {
 export interface TaskRecord {
   id: string;
   repositoryBinding?: string;
+  delegatedReport?: 'local' | 'shared';
   workspace?: string;
   repositories?: string[];
   objective: string;
@@ -317,6 +319,7 @@ export type ScheduleFrequency = 'once' | 'daily' | 'weekly' | 'hourly';
 
 export interface ScheduleRecord {
   id: string;
+  delegatedReport?: 'local' | 'shared';
   workspace?: string;
   repositories?: string[];
   name: string;

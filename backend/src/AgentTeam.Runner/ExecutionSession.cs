@@ -19,6 +19,27 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
 
     public int NextApproval() => ++_approval;
 
+    public async Task ApproveCopilotAsync(JsonElement frame, string optionId, CancellationToken ct)
+    {
+        if (!job.Delegated) throw new ActionDeniedException("Local Copilot permission not permitted in managed mode.");
+        var call = frame.GetProperty("params").GetProperty("toolCall");
+        var kind = call.TryGetProperty("kind", out var field) && field.ValueKind == JsonValueKind.String
+            ? field.GetString() : null;
+        var category = kind is "read" or "edit" or "delete" or "move" or "search" or "execute" or "fetch" ? kind : "tool";
+        var number = NextApproval();
+        var digest = ManagedCatalog.Digest(new { job.Attempt, job.Workspace, number, frame, optionId });
+        Console.WriteLine($"Copilot permission #{number}: {JsonSerializer.Serialize(call)} (SHA-256 {digest})");
+        try
+        {
+            await approve(new(job.Attempt, number, RunnerActions.CopilotPermission,
+                $"Local Copilot {category} request. Verify the operation and digest on the runner before approving once.", digest), ct);
+        }
+        catch (ActionDeniedException ex)
+        {
+            throw new AgencyAcpException("Local Copilot permission was denied or expired.", ex);
+        }
+    }
+
     public async Task<string> AskAsync(string directory, string? nativePrompt, CancellationToken ct)
     {
         if (execute == null) throw new InvalidOperationException("JSONL is not enabled for this session.");

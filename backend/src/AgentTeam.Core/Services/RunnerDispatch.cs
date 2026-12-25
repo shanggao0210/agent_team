@@ -30,6 +30,7 @@ public sealed partial class TaskOrchestratorService
                 return new() { Ok = false, Error = "Runner is no longer active." };
             if (CheckDevice(rt, agent.AllowedTools) != null ||
                 CheckWorkspace(rt, task.Workspace, task.Repositories, agent.AllowedTools) != null ||
+                task.DelegatedReport != rt.Device.Profile!.ReportPolicy(task.Workspace, agent.AllowedTools) ||
                 task.RepositoryBinding != rt.Device.Profile!.Binding(task.Repositories))
                 return new() { Ok = false, Error = "Workspace or checkout trust changed. Refresh and retry." };
             var open = await _dataStore.GetOpenDispatchesAsync(ct);
@@ -50,7 +51,8 @@ public sealed partial class TaskOrchestratorService
     public async Task<RunnerReply?> PulseAsync(string id, RunnerPulse pulse, CancellationToken ct)
     {
         // A legacy pairing can upgrade on heartbeat, but cannot opt out or downgrade.
-        if (!Hosted || pulse.Profile is not { ShareReports: true } || !ValidProfile(pulse.Profile) || pulse.Active is not { Length: <= 4 })
+        if (!Hosted || pulse.Profile == null || (!pulse.Profile.ShareReports && !pulse.Profile.Delegated) ||
+            !ValidProfile(pulse.Profile) || pulse.Active is not { Length: <= 4 })
             return null;
         await _dispatchGate.WaitAsync(ct);
         try
@@ -59,6 +61,8 @@ public sealed partial class TaskOrchestratorService
             if (rt?.Device is not { Status: "active", Profile: { } registered } device ||
                 registered.Type != pulse.Profile.Type || registered.AllowRead != pulse.Profile.AllowRead ||
                 registered.AllowWrite != pulse.Profile.AllowWrite || registered.ExecutionProfile != pulse.Profile.ExecutionProfile ||
+                registered.Delegated && (registered.ShareReports != pulse.Profile.ShareReports ||
+                    !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces)) ||
                 registered.DiscoverRepositories != pulse.Profile.DiscoverRepositories ||
                 registered.ManagedTools != null && pulse.Profile.ManagedTools == null ||
                 (!registered.DiscoverRepositories && !registered.SameRepositories(pulse.Profile)) ||
@@ -102,7 +106,8 @@ public sealed partial class TaskOrchestratorService
                 Capabilities = [.. pulse.Profile.Tools(), .. pulse.Profile.ManagedTools ?? []]
             };
             if (!await _dataStore.TryUpdateDeviceAsync(heartbeat, rt.Revision!, ct)) return null;
-            if (!registered.ShareReports || inventoryChanged || managedChanged || rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
+            if (registered.ShareReports != pulse.Profile.ShareReports || inventoryChanged || managedChanged ||
+                rt.Connectivity != heartbeat.Connectivity || !registered.Workspaces.SequenceEqual(pulse.Profile.Workspaces) ||
                 !(registered.Dependencies ?? []).SequenceEqual(pulse.Profile.Dependencies ?? []) ||
                 !DateTimeOffset.TryParse(rt.LastHeartbeatAt, out var previous) || previous.Minute != now.Minute)
                 await NotifyAsync("state_changed", id, ct);
@@ -144,7 +149,10 @@ public sealed partial class TaskOrchestratorService
         if (task is null || agent?.Lifecycle != "active" || version is null ||
             agent.RuntimeType != rt.Type || version.RuntimeType != rt.Type || task.RuntimeId != rt.Id || run.RuntimeType != rt.Type ||
             CheckDevice(rt, version.AllowedTools) != null || CheckWorkspace(rt, task.Workspace, task.Repositories, version.AllowedTools) != null ||
-            run.Dispatch!.LocalReportOnly != (task.Workspace == RunnerProfile.Scratch) ||
+            task.DelegatedReport != rt.Device!.Profile!.ReportPolicy(task.Workspace, version.AllowedTools) ||
+            task.DelegatedReport == "shared" && !agent.AllowedTools.Contains(RunnerActions.ShareReport) ||
+            run.Dispatch!.Delegated != rt.Device.Profile.Delegated ||
+            run.Dispatch.LocalReportOnly != (task.Workspace == RunnerProfile.Scratch || task.DelegatedReport == "local") ||
             task.RepositoryBinding != rt.Device!.Profile!.Binding(task.Repositories))
         {
             await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
@@ -158,9 +166,15 @@ public sealed partial class TaskOrchestratorService
             Dispatch = run.Dispatch! with { AttemptId = attempt.AttemptId, LeaseUntil = _clock.GetUtcNow().AddSeconds(90) }
         };
         if (!await _dataStore.TryUpdateDispatchAsync(leased, run.Revision!, ct)) return null;
+        string[] tools = task.DelegatedReport switch
+        {
+            "local" => [],
+            "shared" => [RunnerActions.ShareReport],
+            _ => [.. version.AllowedTools]
+        };
         return new(attempt, rt.Type, task.Workspace!, version.Name, version.Role, version.Version,
-            version.Instructions, [.. version.AllowedTools], task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
-            task.Repositories, task.RepositoryBinding, memory, SupportsBlocked: true);
+            version.Instructions, tools, task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
+            task.Repositories, task.RepositoryBinding, memory, SupportsBlocked: true, Delegated: run.Dispatch.Delegated);
     }
 
     public async Task<RunnerReceipt?> ReportAsync(string id, RunnerBatch batch, CancellationToken ct)
@@ -196,7 +210,7 @@ public sealed partial class TaskOrchestratorService
                 if (dispatch.LocalReportOnly && note.Report != null) return null;
                 if (note.PassedChecks is { } checks)
                 {
-                    if (dispatch.LocalReportOnly || note.Kind != "completed" || checks.Length is < 1 or > 3 ||
+                    if (dispatch.Delegated || dispatch.LocalReportOnly || note.Kind != "completed" || checks.Length is < 1 or > 3 ||
                         !checks.All(RunnerActions.IsCheck) || checks.Distinct().Count() != checks.Length ||
                         checks.Except(profile.Tools()).Any()) return null;
                     var owner = await _dataStore.GetAgentAsync(run.AgentId, ct);
