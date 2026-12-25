@@ -113,7 +113,11 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
 
     private readonly List<string> _history = [];
     private Checkout[] _selected = [];
+    private Checkout _current = null!;
     private int _number;
+
+    internal string[] PassedChecks() => _selected.SelectMany(r => r.Passed)
+        .Where(RunnerActions.IsCheck).Distinct().Order(StringComparer.Ordinal).ToArray();
 
     internal string ActionSummary() => "\n\n## Runner actions\n" +
         string.Join("\n", _history.Where(h => !h.StartsWith("fs_write:", StringComparison.Ordinal)).Select(h => $"- {h}")) +
@@ -230,8 +234,7 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
         return LocalPcRuntimeAdapter.RedactReport(output);
     }
 
-    internal async Task<(string Report, string? Failure)> RunAsync(
-        Func<string, string, CancellationToken, Task<string>> ask, CancellationToken ct)
+    internal async Task OpenAsync(CancellationToken ct)
     {
         if (job.Tools.Contains("git_commit") != (isolated != null))
             throw new ActionDeniedException("Commit-enabled tasks require an isolated workspace.");
@@ -250,7 +253,89 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
             if (job.Repositories != null) throw new ActionDeniedException("Unexpected repository selection.");
             _selected = [await OpenAsync(workspace, null, policy, ct)];
         }
-        var current = _selected[0];
+        _current = _selected[0];
+    }
+
+    internal string Describe()
+    {
+        var current = _current;
+        return $"""
+            Current checkout: {current.Alias ?? job.Workspace}. Selected: {string.Join(", ", job.Repositories ?? [job.Workspace])}.
+            Available actions here: {string.Join(", ", current.Tools)}. {current.Context}
+            {current.DescribeTargets()}
+            {(current.Choices.Length == 0 ? "" : $"First select_targets: one or more exact paths per group: {current.DescribeChoices()}")}
+            {(current.Worktree == null ? "" : "Temporary checkout. Only approved commits persist.")}
+            """;
+    }
+
+    private void ValidateCheckout()
+    {
+        if (_current.Alias != null) WorkspaceFiles.RepositoryRoot(workspace, _current.Alias);
+        _current.Worktree?.Validate();
+    }
+
+    internal async Task<string> PerformAsync(string request, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        ValidateCheckout();
+        var step = ParseStep(request);
+        var result = await ApplyAsync(step, ct);
+        if (step.Action is "select_repo" or "select_targets") return Describe();
+        if (step.Action == "git_push" && _current.CommittedChanges != null)
+            result += $"\nCommitted changes (untrusted): {_current.CommittedChanges}";
+        return result;
+    }
+
+    internal Task<string> ReadAsync(string path, int offset, CancellationToken ct)
+    {
+        ValidateCheckout();
+        if (!_current.Tools.Contains("fs_read")) throw new ActionDeniedException("Workspace reads not granted.");
+        return WorkspaceFiles.ReadAsync(_current.Path, path, offset, ct);
+    }
+
+    private async Task<string> ApplyAsync(Step step, CancellationToken ct)
+    {
+        if (step is { Action: "select_targets", Targets: not null })
+        {
+            _current.SelectTargets(step.Targets);
+            var message = $"Selected targets: {string.Join(", ", step.Targets)}.";
+            _history.Add(_current.Prefix + message);
+            return message;
+        }
+        if (step.Action == "clarify" && job.RepositoryBinding != null)
+            throw new ActionDeniedException($"{_current.Prefix}Clarification needed. Specify the intended project in a new task, or verify the local origin/HEAD and check overrides before retrying.");
+        if (step is { Action: "select_repo", Repository: not null })
+        {
+            _current = _selected.SingleOrDefault(r => r.Alias == step.Repository)
+                ?? throw new ActionDeniedException("Repository not selected for this task.");
+            ValidateCheckout();
+            await milestone($"{_current.Prefix}Selected repository.", ct);
+            return "";
+        }
+        ValidateCheckout();
+        var result = await ExecuteAsync(step, _current, ct);
+        return result.Length > 4000 ? result[^4000..] : result;
+    }
+
+    internal string? PendingChecks() => _selected.Any(r => r.NeedsChecks) && !_selected.Any(r => r.Failed.Count > 0)
+        ? "Before finishing edited work run all granted build, test and lint checks on the final source." : null;
+
+    internal (string Report, string? Failure) Finish(string text)
+    {
+        if (PendingChecks() is { } warning) throw new ActionDeniedException(warning);
+        if (_history.Count == 0 && _current.Alias == null) return (text, null);
+        var report = text + ActionSummary();
+        var failed = _selected.SelectMany(r => r.Failed.Select(f => r.Prefix + f)).ToArray();
+        if (failed.Length == 0) return (report, null);
+        var failure = $"Unresolved failures: {string.Join(", ", failed)}.";
+        return ($"## Run failed\n\n{failure}\n\n{report}", failure.Length <= RunnerNote.MaxMessageLength
+            ? failure : $"{failed.Length} unresolved failures. See the run report for details.");
+    }
+
+    internal async Task<(string Report, string? Failure)> RunAsync(
+        Func<string, string, CancellationToken, Task<string>> ask, CancellationToken ct)
+    {
+        await OpenAsync(ct);
         var budget = RunnerActions.TurnsPerRepository * _selected.Length;
         var feedback = "";
         var correcting = false;
@@ -258,8 +343,8 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
         for (var turn = 1; turn <= budget; turn++)
         {
             ct.ThrowIfCancellationRequested();
-            if (current.Alias != null) WorkspaceFiles.RepositoryRoot(workspace, current.Alias);
-            current.Worktree?.Validate();
+            var current = _current;
+            ValidateCheckout();
             var targets = current.Choices.Length == 0 ? "" : $$"""
                 Multiple check targets (groups of exact relative paths): {{current.DescribeChoices()}}
                 Prefer the target named in the task. Before editing or checking, select only necessary targets, at least one
@@ -334,44 +419,14 @@ internal sealed class DevelopmentBroker(RunnerJob job, string workspace, Executi
                 continue;
             }
             correcting = false;
-            if (step is { Action: "select_targets", Targets: not null })
-            {
-                current.SelectTargets(step.Targets);
-                feedback = $"Selected targets: {string.Join(", ", step.Targets)}.";
-                _history.Add(current.Prefix + feedback);
-                continue;
-            }
-            if (step.Action == "clarify" && job.RepositoryBinding != null)
-                throw new ActionDeniedException($"{current.Prefix}Clarification needed. Specify the intended project in a new task, or verify the local origin/HEAD and check overrides before retrying.");
-            if (step is { Action: "select_repo", Repository: not null })
-            {
-                current = _selected.SingleOrDefault(r => r.Alias == step.Repository)
-                    ?? throw new ActionDeniedException("Repository not selected for this task.");
-                handoff = step.Note;
-                feedback = "";
-                await milestone($"{current.Prefix}Selected repository.", ct);
-                continue;
-            }
             if (step is { Action: "finish", Report: not null })
             {
-                var failed = _selected.SelectMany(r => r.Failed.Select(f => r.Prefix + f)).ToArray();
-                if (failed.Length == 0 && _selected.Any(r => r.NeedsChecks))
-                {
-                    feedback = "Before finishing edited work run all granted build, test and lint checks on the final source.";
-                    continue;
-                }
-                if (_history.Count == 0 && current.Alias == null) return (step.Report, null);
-                var report = step.Report + ActionSummary();
-                if (failed.Length == 0) return (report, null);
-
-                var failure = $"Unresolved failures: {string.Join(", ", failed)}.";
-                return ($"## Run failed\n\n{failure}\n\n{report}", failure.Length <= RunnerNote.MaxMessageLength
-                    ? failure : $"{failed.Length} unresolved failures. See the run report for details.");
+                if (PendingChecks() is not { } warning) return Finish(step.Report);
+                feedback = warning;
+                continue;
             }
-            if (current.Alias != null) WorkspaceFiles.RepositoryRoot(workspace, current.Alias);
-            current.Worktree?.Validate();
-            var result = await ExecuteAsync(step, current, ct);
-            feedback = result.Length > 4000 ? result[^4000..] : result;
+            if (step.Action == "select_repo") handoff = step.Note;
+            feedback = await ApplyAsync(step, ct);
         }
         throw new ActionDeniedException("Development action budget exhausted.");
     }

@@ -75,7 +75,7 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
   const filtered = entries.filter(m => (!kind || m.kind === kind) && (!project || m.project === project) &&
     `${m.text} ${m.project} ${m.sourceRunIds.join(' ')}`.toLowerCase().includes(search.trim().toLowerCase()));
   const thread = threadId === undefined ? book?.threads[0] : book?.threads.find(t => t.id === threadId);
-  const sources = (memory: AgentMemory) => memory.sourceRunIds.map((id, index) =>
+  const sources = (memory: Pick<AgentMemory, 'sourceRunIds'>) => memory.sourceRunIds.map((id, index) =>
     <button key={id} type="button" className="btn btn-ghost btn-sm" title={id}
       onClick={() => { onClose(); openRunInWorkCenter(id); }}>
       View run{memory.sourceRunIds.length > 1 ? ` ${index + 1}` : ''} <ArrowUpRight size={13} />
@@ -84,6 +84,9 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
     id: memory.id, text: memory.text, kind: memory.kind, project: memory.project,
     pinned: memory.pinned, sourceRunIds: memory.sourceRunIds,
   });
+  const lessons = book?.lessons ?? [];
+  const ratings = book?.threads.flatMap(t => t.turns).filter(turn => turn.accurate != null) ?? [];
+  const reviewed = entries.filter(m => m.lessonId);
 
   return <div className="drawer-body notebook">
     <div className="row-between">
@@ -104,7 +107,8 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
         e.preventDefault();
         void change({ action: 'save', ...draft, text: draft.text.trim(), project: draft.project.trim() });
       }}>
-        <h3 className="card-title">{draft.id ? 'Edit memory' : 'Add memory'}</h3>
+        <h3 className="card-title">{draft.lessonId ? 'Review lesson' : draft.id ? 'Edit memory' : 'Add memory'}</h3>
+        {draft.lessonId && <span className="field-hint">Check the wording before accepting. This lesson will be reviewed again in 90 days or after a conflicting outcome.</span>}
         <label className="field">Type
           <select className="select" value={draft.kind} disabled={draft.kind === 'experience'}
             onChange={e => setDraft({ ...draft, kind: e.target.value as MemoryKind })}>
@@ -125,13 +129,46 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
           onChange={e => setDraft({ ...draft, pinned: e.target.checked })} /> Prioritize when in scope</label>
         <span className="field-hint">Saved in this workspace. Do not include secrets or local-only report contents.</span>
         <div className="row">
-          <button className="btn btn-primary" disabled={!!pending || !draft.text.trim() || draft.text.length > 1600}>Save memory</button>
+          <button className="btn btn-primary" disabled={!!pending || !draft.text.trim() || draft.text.length > 1600}>
+            {draft.lessonId ? 'Accept lesson' : 'Save memory'}
+          </button>
           <button className="btn" type="button" disabled={!!pending} onClick={() => setDraft(undefined)}>Cancel</button>
         </div>
       </form>
     ) : tab === 'Memory' ? <>
       {runner?.device && !runner.device.profile?.supportsMemory &&
         <div className="field-hint">Update the paired runner to V2.1 to use memory in tasks.</div>}
+      {book.lessons && <section className="memory-card">
+        <div className="row-between"><h3 className="card-title">Learning</h3>
+          <span className="field-hint">{reviewed.length} accepted · {reviewed.filter(m => m.needsReview).length} need review</span>
+        </div>
+        <div className="field-hint">
+          {lessons.filter(l => l.automatic).length} automatic · {lessons.filter(l => !l.automatic).length} suggested ·{' '}
+          {ratings.length ? `${ratings.filter(t => t.accurate).length}/${ratings.length} answers rated accurate` : 'No answers rated'}
+        </div>
+        <div>Only repeated successes are used automatically, for matching tasks. Other suggestions wait for your review.</div>
+        {lessons.length > 0 && <details>
+          <summary>Review lessons ({lessons.length})</summary>
+          {lessons.map(l => <article key={l.id} className="memory-evidence lesson">
+            <div className="row">
+              <span className={`badge ${l.automatic ? 'badge-success' : 'badge-info'}`}>{l.automatic ? 'Automatic' : 'Suggested'}</span>
+              {l.origin} · {new Date(l.updatedAt).toLocaleDateString()} {l.project}
+            </div>
+            <div className="memory-text">{l.text}</div>
+            <div className="row">
+              <button className="btn btn-sm" disabled={!!pending} onClick={() => setDraft({
+                ...blank, kind: l.origin === 'coaching' || l.origin === 'feedback' ? 'preference' : 'procedural',
+                lessonId: l.id, text: l.text, project: l.project, sourceRunIds: l.sourceRunIds,
+              })}>Review &amp; accept</button>
+              <button className="btn btn-ghost btn-sm" disabled={!!pending} onClick={() => {
+                if (window.confirm('Dismiss this lesson permanently? Its source history stays available.'))
+                  void change({ action: 'dismiss', id: l.id });
+              }}>Dismiss</button>
+              {sources(l)}
+            </div>
+          </article>)}
+        </details>}
+      </section>}
       <div className="row memory-filters">
         <input type="search" className="input" aria-label="Search memory" placeholder="Search memories or run IDs"
           value={search} onChange={e => setSearch(e.target.value)} />
@@ -153,8 +190,10 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
         <div className="row">
           <span className="badge badge-info">{m.pinned && <Pin size={12} />} {kinds[m.kind]}</span>
           {m.project && <strong>{m.project}</strong>}
-          <span className="field-hint">{m.kind === 'experience' && !m.revisions.length ? 'Recorded' : 'Manager'} · {new Date(m.updatedAt).toLocaleDateString()}</span>
+          <span className="field-hint">{m.lessonId ? 'Accepted lesson' : m.kind === 'experience' && !m.revisions.length ? 'Recorded' : 'Manager'} · {new Date(m.updatedAt).toLocaleDateString()}</span>
         </div>
+        {m.needsReview ? <span className="badge badge-warning">Paused · expired or conflicting evidence. Review and save to resume.</span> :
+          m.reviewAfter && <span className="field-hint">Review by {new Date(m.reviewAfter).toLocaleDateString()}</span>}
         <div className="memory-text">{m.text}</div>
         {usage.has(m.id) && <details>
           <summary>Selected for {usage.get(m.id)?.length} runs</summary>
@@ -166,7 +205,7 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
           {m.revisions.map((r, i) => <p key={i}>{new Date(r.updatedAt).toLocaleString()} · {r.project} {r.text}</p>)}
         </details>}
         <div className="row">
-          <button className="btn btn-sm" disabled={!!pending} onClick={() => startEdit(m)}>Edit</button>
+          <button className="btn btn-sm" disabled={!!pending} onClick={() => startEdit(m)}>{m.needsReview ? 'Review' : 'Edit'}</button>
           <button className="btn btn-sm" disabled={!!pending}
             onClick={() => change({ action: 'pin', id: m.id, pinned: !m.pinned })}>{m.pinned ? 'Unpin' : 'Pin'}</button>
           <button className="btn btn-ghost btn-sm" disabled={!!pending} onClick={() => {
@@ -211,6 +250,14 @@ export function AgentNotebookPanel({ agent, tab, onClose }: {
           <span className="field-hint">{new Date(turn.createdAt).toLocaleString()}</span>
           <strong className="memory-text">{turn.question}</strong>
           {turn.answer && <div className="memory-text"><strong>Copilot · historical answer</strong>{'\n'}{turn.answer}</div>}
+          {turn.answer && book.lessons && <div className="row">
+            Was the answer accurate?
+            {[true, false].map(accurate => <button key={String(accurate)} className="btn btn-sm"
+              aria-pressed={turn.accurate === accurate} disabled={!!pending || turn.accurate === accurate}
+              onClick={() => change({ action: 'rateAnswer', id: turn.id, accurate })}>
+              {accurate ? 'Yes' : 'No'}
+            </button>)}
+          </div>}
           {!evidence.length ? <div>I don’t have enough recorded evidence to answer this. Try a project name or run ID.</div> :
             <div className="field-hint">Matching records, not live status. They may not establish a cause.</div>}
           {evidence.map((m, i) => <div className="memory-evidence" key={m.id}>

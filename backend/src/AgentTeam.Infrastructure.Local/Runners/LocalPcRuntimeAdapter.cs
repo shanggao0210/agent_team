@@ -17,8 +17,7 @@ namespace AgentTeam.Infrastructure.Local.Runners;
 /// Local PC runtime adapter supporting:
 /// 1. Real PC pre-flight / health probing (`agency --version`, installed Copilot CLI version, working dir &amp; host checks).
 /// 2. Simulated mode: truthful step-by-step execution through real SQLite, artifact files, SSE, and cancellation.
-/// 3. AgencyCopilot mode: spawns real `agency copilot -p ... --output-format json --stream on --no-ask-user
-///    --session-id &lt;runId&gt; -C &lt;cwd&gt; --trust-folder --no-auto-update` with process-tree cancellation and artifact capture.
+/// 3. AgencyCopilot mode: real Agency ACP or JSONL with process-tree cancellation and artifact capture.
 /// </summary>
 public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 {
@@ -59,6 +58,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
         var details = new List<string>();
         var issues = new List<string>();
+        if (request.ExecutionProtocol is not ("acp" or "jsonl")) issues.Add("Select the ACP or JSONL execution protocol.");
+        if (request.ExecutionProtocol == "acp" && request.McpPolicy != "explicit_only")
+            issues.Add("Direct ACP requires the explicit-only policy. Use a paired runner for managed MCPs.");
 
         var launcher = string.IsNullOrWhiteSpace(request.LauncherCommand)
             ? "agency copilot"
@@ -225,6 +227,14 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             };
         }
 
+        if (_runnerOptions.ExecutionMode == RunnerExecutionMode.AgencyCopilot &&
+            runtime.ExecutionProtocol == "acp" && !SupportsDirectAcp(allowedTools))
+            return new TestAgentConfigResult
+            {
+                Ok = false, CheckedAt = checkedAt, RuntimeName = runtime.Name,
+                Summary = "Direct ACP supports filesystem and shell grants only.",
+                Details = ["Use a paired runner for managed operations or choose JSONL for legacy grants."]
+            };
         var probe = await ProbeAsync(new VerifyLocalRunnerRequest
         {
             Name = runtime.Name,
@@ -439,6 +449,9 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
     // ---------- Real `agency copilot` Subprocess Pipeline ----------
 
+    private static bool SupportsDirectAcp(IEnumerable<string> grants) =>
+        grants.All(t => t is "fs_read" or "fs_write" or "shell_exec");
+
     private async Task ExecuteAgencyCopilotAsync(
         RuntimeExecutionContext ctx,
         ActiveExecutionHandle handle,
@@ -458,7 +471,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         {
             FileName = fileName,
             WorkingDirectory = workingDir,
-            RedirectStandardInput = ctx.MemoryContext != null,
+            RedirectStandardInput = ctx.Runtime.ExecutionProtocol == "acp" || ctx.MemoryContext != null,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -468,20 +481,45 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         foreach (var arg in baseArgs) psi.ArgumentList.Add(arg);
 
         var prompt = BuildAgentPrompt(ctx.Agent, ctx.Task, stagingDir);
-        if (!psi.RedirectStandardInput)
+        var acp = ctx.Runtime.ExecutionProtocol == "acp";
+        if (acp)
         {
-            psi.ArgumentList.Add("-p");
-            psi.ArgumentList.Add(prompt);
+            psi.ArgumentList.Add("--acp");
+            psi.Environment.Remove("COPILOT_ALLOW_ALL");
+            psi.Environment.Remove("COPILOT_ASSISTED_APPROVAL");
+            psi.ArgumentList.Add("--sync-session=off");
+            psi.ArgumentList.Add("--available-tools");
+            psi.ArgumentList.Add("task_complete");
+            if (ctx.Agent.AllowedTools.Contains("fs_read"))
+                foreach (var tool in new[] { "view", "glob", "grep" }) psi.ArgumentList.Add(tool);
+            if (ctx.Agent.AllowedTools.Contains("fs_write"))
+                foreach (var tool in new[] { "edit", "create" }) psi.ArgumentList.Add(tool);
+            if (ctx.Agent.AllowedTools.Contains("shell_exec")) psi.ArgumentList.Add("powershell");
+            psi.ArgumentList.Add("--disable-builtin-mcps");
+            psi.ArgumentList.Add("--no-custom-instructions");
+            psi.ArgumentList.Add("--no-config-plugins");
+            psi.ArgumentList.Add("--no-aec");
+            psi.ArgumentList.Add("--no-input-processing");
+            if (!SupportsDirectAcp(ctx.Agent.AllowedTools) || ctx.Runtime.McpPolicy is not (null or "explicit_only"))
+                throw new InvalidOperationException("Direct ACP only supports explicit filesystem and shell grants. Use a paired runner for managed operations.");
         }
-        psi.ArgumentList.Add("--output-format");
-        psi.ArgumentList.Add("json");
-        psi.ArgumentList.Add("--stream");
-        psi.ArgumentList.Add("on");
+        else
+        {
+            if (!psi.RedirectStandardInput)
+            {
+                psi.ArgumentList.Add("-p");
+                psi.ArgumentList.Add(prompt);
+            }
+            psi.ArgumentList.Add("--output-format");
+            psi.ArgumentList.Add("json");
+            psi.ArgumentList.Add("--stream");
+            psi.ArgumentList.Add("on");
+            psi.ArgumentList.Add("--session-id");
+            psi.ArgumentList.Add(runId);
+            psi.ArgumentList.Add("-C");
+            psi.ArgumentList.Add(workingDir);
+        }
         psi.ArgumentList.Add("--no-ask-user");
-        psi.ArgumentList.Add("--session-id");
-        psi.ArgumentList.Add(runId);
-        psi.ArgumentList.Add("-C");
-        psi.ArgumentList.Add(workingDir);
 
         if (ctx.Runtime.DisableAutoUpdate != false) psi.ArgumentList.Add("--no-auto-update");
         if (ctx.Runtime.SandboxShell == true) psi.ArgumentList.Add("--sandbox");
@@ -524,10 +562,13 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             psi.ArgumentList.Add(flag);
         }
 
-        psi.ArgumentList.Add("--share");
-        psi.ArgumentList.Add(sharePath);
-        psi.ArgumentList.Add("--usage-output-file");
-        psi.ArgumentList.Add(usagePath);
+        if (!acp)
+        {
+            psi.ArgumentList.Add("--share");
+            psi.ArgumentList.Add(sharePath);
+            psi.ArgumentList.Add("--usage-output-file");
+            psi.ArgumentList.Add(usagePath);
+        }
 
         psi.Environment["AGENT_TEAM_RUN_ID"] = runId;
         psi.Environment["AGENT_TEAM_ARTIFACT_DIR"] = stagingDir;
@@ -536,12 +577,35 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         {
             NextRunState = "running",
             NextAgentExecutionState = "running",
-            LogLine = $"[{rtId}] Launching {fileName} {string.Join(' ', baseArgs)} --session-id {runId} -C \"{workingDir}\"",
+            LogLine = $"[{rtId}] Launching {fileName} {string.Join(' ', baseArgs)} ({(acp ? "ACP" : "JSONL")}) for {runId}",
             Event = NewEvent(runId, "started", rtId,
                 $"Started agency copilot subprocess for {ctx.Agent.Name} v{ctx.Agent.CurrentVersion}",
-                new() { ["cwd"] = workingDir, ["sessionId"] = runId, ["launcher"] = ctx.Runtime.LauncherCommand ?? "agency copilot" })
+                new() { ["cwd"] = workingDir, ["protocol"] = acp ? "acp" : "jsonl", ["launcher"] = ctx.Runtime.LauncherCommand ?? "agency copilot" })
         }, ct);
 
+        var (standaloneOutput, exitCode, stderrLines) = acp
+            ? await RunAcpAsync()
+            : await RunJsonlAsync(ctx, handle, psi, prompt, ct);
+
+        async Task<(string, int, List<string>)> RunAcpAsync()
+        {
+            await using var client = new AgencyAcp(psi, note => ctx.OnProgressAsync(new RunProgressUpdate
+            {
+                RunId = runId, LogLine = note.Message, Event = NewEvent(runId, note.Kind, rtId, note.Message, [])
+            }, ct));
+            await client.OpenAsync(workingDir, [], ct);
+            var result = await client.PromptAsync($"{prompt}\n{ctx.MemoryContext}", ct);
+            return (result, 0, []);
+        }
+
+        await CaptureOutputAsync(ctx, stagingDir, sharePath, usagePath, standaloneOutput, exitCode, stderrLines, ct);
+    }
+
+    private async Task<(string, int, List<string>)> RunJsonlAsync(RuntimeExecutionContext ctx,
+        ActiveExecutionHandle handle, ProcessStartInfo psi, string prompt, CancellationToken ct)
+    {
+        var runId = ctx.Run.Id;
+        var rtId = ctx.Runtime.Id;
         using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         process.Start();
         handle.AttachProcess(process);
@@ -593,8 +657,14 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         }
 
         // Determine the primary standalone deliverable content (prefer task_complete summary over earlier narration)
-        var standaloneOutput = ChoosePrimaryOutput(taskCompleteSummary, finalAssistantMessage.ToString());
+        return (ChoosePrimaryOutput(taskCompleteSummary, finalAssistantMessage.ToString()), process.ExitCode, stderrLines);
+    }
 
+    private async Task CaptureOutputAsync(RuntimeExecutionContext ctx, string stagingDir, string sharePath,
+        string usagePath, string standaloneOutput, int exitCode, List<string> stderrLines, CancellationToken ct)
+    {
+        var runId = ctx.Run.Id;
+        var rtId = ctx.Runtime.Id;
         // Capture deliverables FIRST (custom files written to stagingDir + standalone output.md),
         // then diagnostic files (transcript.md and usage.json) so primary output is separate and prominent.
         var stagingFiles = Directory.Exists(stagingDir)
@@ -614,7 +684,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
 
         // Always persist a standalone Markdown output artifact when the run succeeded with substantive output
         // and no custom deliverable file was already written into stagingDir
-        if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(standaloneOutput) && customDeliverables.Count == 0)
+        if (exitCode == 0 && !string.IsNullOrWhiteSpace(standaloneOutput) && customDeliverables.Count == 0)
         {
             var outputFileName = InferStandaloneOutputFileName(ctx.Task);
             var outputArtId = $"art-{Guid.NewGuid().ToString("N")[..8]}";
@@ -646,7 +716,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         if (File.Exists(usagePath))
             await EmitArtifactFromFileAsync(ctx, usagePath, isPrimaryDeliverable: false, ct);
 
-        if (process.ExitCode == 0)
+        if (exitCode == 0)
         {
             var outputSummary = !string.IsNullOrWhiteSpace(standaloneOutput)
                 ? BuildConciseSummary(standaloneOutput, 900)
@@ -659,17 +729,18 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 NextAgentExecutionState = "idle",
                 EndedAt = UtcNow(),
                 Output = outputSummary,
-                LogLine = $"[{rtId}] agency copilot exited with code 0",
+                LogLine = ctx.Runtime.ExecutionProtocol == "acp" ? $"[{rtId}] Agency ACP turn completed" :
+                    $"[{rtId}] agency copilot exited with code 0",
                 Event = NewEvent(runId, "completed", rtId,
-                    "Run completed cleanly via agency copilot",
-                    new() { ["exitCode"] = 0 })
+                    "Run completed cleanly via agency copilot", ctx.Runtime.ExecutionProtocol == "acp"
+                        ? new() { ["stopReason"] = "end_turn" } : new() { ["exitCode"] = 0 })
             }, ct);
         }
         else
         {
             var errText = stderrLines.Count > 0
                 ? string.Join(" | ", stderrLines.TakeLast(3))
-                : $"agency copilot exited with code {process.ExitCode}.";
+                : $"agency copilot exited with code {exitCode}.";
 
             await ctx.OnProgressAsync(new RunProgressUpdate
             {
@@ -677,10 +748,10 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 NextAgentExecutionState = "failed",
                 EndedAt = UtcNow(),
                 ErrorMessage = errText,
-                LogLine = $"[{rtId}] agency copilot exited with non-zero code {process.ExitCode}",
+                LogLine = $"[{rtId}] agency copilot exited with non-zero code {exitCode}",
                 Event = NewEvent(runId, "failed", rtId,
-                    $"agency copilot failed (exit code {process.ExitCode})",
-                    new() { ["exitCode"] = process.ExitCode, ["error"] = errText })
+                    $"agency copilot failed (exit code {exitCode})",
+                    new() { ["exitCode"] = exitCode, ["error"] = errText })
             }, ct);
         }
     }

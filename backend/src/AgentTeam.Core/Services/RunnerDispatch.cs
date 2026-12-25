@@ -86,7 +86,8 @@ public sealed partial class TaskOrchestratorService
                         pulse.Profile.Repositories!.Any(r.SameCheckout)).Select(r => r.Identity!).ToArray()
                 };
             }
-            var managedChanged = registered.SupportsMemory != pulse.Profile.SupportsMemory ||
+            var managedChanged = registered.ExecutionProtocol != pulse.Profile.ExecutionProtocol ||
+                registered.SupportsMemory != pulse.Profile.SupportsMemory ||
                 registered.ScratchReportDays != pulse.Profile.ScratchReportDays ||
                 (registered.ManagedTools == null) != (pulse.Profile.ManagedTools == null) ||
                 !(registered.ManagedTools ?? []).SequenceEqual(pulse.Profile.ManagedTools ?? []);
@@ -96,6 +97,7 @@ public sealed partial class TaskOrchestratorService
                 Connectivity = pulse.Profile.Ready ? "online" : "unknown",
                 AvailabilityLabel = pulse.Profile.Ready ? "Online" : "Degraded",
                 LastHeartbeatAt = now.ToString("O"), Revision = Revision(),
+                ExecutionProtocol = pulse.Profile.ExecutionProtocol,
                 Device = device with { Profile = pulse.Profile },
                 Capabilities = [.. pulse.Profile.Tools(), .. pulse.Profile.ManagedTools ?? []]
             };
@@ -148,7 +150,7 @@ public sealed partial class TaskOrchestratorService
             await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
             return null;
         }
-        var (usage, memory) = rt.Device!.Profile!.SupportsMemory ? await RecallAsync(task, ct) : (null, null);
+        var (usage, memory) = rt.Device!.Profile!.SupportsMemory ? await RecallAsync(task, version.Version, ct) : (null, null);
         var attempt = new Attempt(run.Id, Revision());
         var leased = run with
         {
@@ -192,6 +194,16 @@ public sealed partial class TaskOrchestratorService
                 if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
                 if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
                 if (dispatch.LocalReportOnly && note.Report != null) return null;
+                if (note.PassedChecks is { } checks)
+                {
+                    if (dispatch.LocalReportOnly || note.Kind != "completed" || checks.Length is < 1 or > 3 ||
+                        !checks.All(RunnerActions.IsCheck) || checks.Distinct().Count() != checks.Length ||
+                        checks.Except(profile.Tools()).Any()) return null;
+                    var owner = await _dataStore.GetAgentAsync(run.AgentId, ct);
+                    var version = owner?.Versions.SingleOrDefault(v => v.Version == run.AgentVersion);
+                    if (version == null || checks.Except(version.AllowedTools).Any()) return null;
+                    updated = updated with { PassedChecks = checks.Order(StringComparer.Ordinal).ToArray() };
+                }
                 if (!dispatch.LocalReportOnly && (note.Kind == "completed" || note.Report != null))
                 {
                     if (note.Kind is not ("completed" or "failed") || updated.Dispatch!.Sequence == 0 ||

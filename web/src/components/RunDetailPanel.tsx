@@ -237,7 +237,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
           <details className="memory-usage">
             <summary>Memory selected for this run ({run.memoryUsed.length})</summary>
             {run.memoryUsed.map(entry => <div className="row" key={entry.id}>
-              <span>{entry.kind} · {entry.id}</span>
+              <span>{entry.id.startsWith('pattern:') ? 'Automatic lesson · repeated success' : `${entry.kind} · ${entry.id}`}</span>
               {entry.sourceRunIds.map(id => <button type="button" key={id} className="btn btn-sm"
                 onClick={() => openRunInWorkCenter(id)}>View source run</button>)}
             </div>)}

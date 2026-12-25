@@ -400,7 +400,7 @@ public sealed partial class TaskOrchestratorService
         => WithScheduleGateAsync(() => StartTaskCoreAsync(req, null, ct), ct);
 
     private async Task<StartTaskResult> StartTaskCoreAsync(CreateTaskRequest req, ScheduleRecord? schedule, CancellationToken ct,
-        string? retryBinding = null)
+        string? retryBinding = null, string? retryOf = null)
     {
         if (string.IsNullOrWhiteSpace(req.Objective))
         {
@@ -469,7 +469,7 @@ public sealed partial class TaskOrchestratorService
 
         var ts = UtcNow();
         var taskId = Uid("task");
-        var runId = Guid.NewGuid().ToString(); // UUID v4 so --session-id <UUID> maps 1:1 in agency copilot
+        var runId = Guid.NewGuid().ToString();
 
         var task = new TaskRecord
         {
@@ -492,6 +492,7 @@ public sealed partial class TaskOrchestratorService
         {
             Id = runId,
             TaskId = taskId,
+            RetryOf = retryOf,
             AgentId = agent.Id,
             AgentVersion = agent.CurrentVersion,
             RuntimeId = runtime.Id,
@@ -547,7 +548,7 @@ public sealed partial class TaskOrchestratorService
             workingDirectory = Path.GetFullPath(directory);
             task = task with { RepositoryBinding = "local:" + Digest(Path.TrimEndingDirectorySeparator(workingDirectory)) };
         }
-        var (usage, memory) = await RecallAsync(task, ct);
+        var (usage, memory) = await RecallAsync(task, agent.CurrentVersion, ct);
         run = run with { MemoryUsed = usage };
         await _dataStore.UpsertTaskAsync(task, ct);
         await _dataStore.UpsertRunAsync(run, ct);
@@ -775,7 +776,7 @@ public sealed partial class TaskOrchestratorService
             RuntimeId = task.RuntimeId,
             Priority = task.Priority,
             ScheduleId = task.ScheduleId
-        }, null, ct, task.RepositoryBinding), ct);
+        }, null, ct, task.RepositoryBinding, runId), ct);
     }
 
     // Standup reads, ratings and cancellation must not overwrite concurrent progress or decisions.
@@ -838,6 +839,7 @@ public sealed partial class TaskOrchestratorService
         var updated = await ChangeRunAsync(runId, run => run.Dispatch is not null && run.EndedAt is null ? null : run with
         {
             ManagerRating = clamped,
+            ReviewedAt = _clock.GetUtcNow().ToString("O"),
             ManagerFeedback = req.Feedback ?? run.ManagerFeedback
         }, ct);
         if (updated is null) return null;
@@ -1183,6 +1185,10 @@ public sealed partial class TaskOrchestratorService
 
     private static RuntimeInstance CreateLocalRunner(RegisterLocalRunnerRequest req)
     {
+        if (req.ExecutionProtocol is not ("jsonl" or "acp"))
+            throw new ArgumentException("Select the ACP or JSONL execution protocol.");
+        if (req.ExecutionProtocol == "acp" && req.McpPolicy != "explicit_only")
+            throw new ArgumentException("Direct ACP requires the explicit-only policy. Use a paired runner for managed MCPs.");
         var endpoint = req.ConnectionMode != "local_bff"
             ? "Direct (API machine)"
             : string.IsNullOrWhiteSpace(req.LocalBffUrl) ? "http://127.0.0.1:4173" : req.LocalBffUrl.Trim();

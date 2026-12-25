@@ -17,6 +17,7 @@ import { useAppStore } from '../store/AppStore';
 import { getToolLabel } from '../data/seed';
 import type { AgentDefinition, CoachingNote } from '../types/domain';
 import { computeAgentPerformance, formatDuration } from '../utils/performance';
+import { learningMetrics } from '../utils/notebook';
 import { AgentAvatar } from './AgentAvatar';
 import { AgentStatusBadges, RunStateBadge } from './StatusBadge';
 import { AgentNotebookPanel } from './AgentNotebookPanel';
@@ -38,6 +39,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
     useAppStore();
   const [noteCategory, setNoteCategory] = useState<CoachingNote['category']>('coaching');
   const [noteText, setNoteText] = useState('');
+  const [feedbackStatus, setFeedbackStatus] = useState<{ run: string; error?: string; saving?: boolean }>();
   const [tab, setTab] = useState<'Overview' | 'Memory' | 'Ask Agent'>(initialTab);
 
   useEffect(() => {
@@ -53,6 +55,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
   const agentRuns = runs
     .filter((r) => r.agentId === agent.id)
     .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  const learning = learningMetrics(agentRuns, tasks);
 
   const standingBadgeClass =
     perf.standing === 'top_performer'
@@ -185,6 +188,20 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
             </div>
           </div>
 
+          <section className="memory-card">
+            <div className="row-between">
+              <h3 className="card-title">Learning signals</h3>
+              <button className="btn btn-sm" onClick={() => setTab('Memory')}>Review lessons</button>
+            </div>
+            <div className="grid-two">
+              <span>First-attempt success: <strong>{learning.first}</strong></span>
+              <span>Repeated failures: <strong>{learning.repeated}</strong></span>
+              <span>Memory used: <strong>{learning.recall}</strong></span>
+              <span>Low ratings: <strong>{learning.corrections}</strong></span>
+            </div>
+            <span className="field-hint">Repeat failures compare the same objective, workspace and agent version after a failure. Low ratings are 1–3 stars among rated runs.</span>
+          </section>
+
           {/* Strengths & Coaching Signals */}
           <div className="grid-two">
             <div className="desk-bubble">
@@ -307,7 +324,13 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                                 className={`star-btn ${filled ? 'filled' : ''}`}
                                 title={`Rate ${star} out of 5`}
                                 aria-label={`Rate ${star} out of 5`}
-                                onClick={() => rateRun(run.id, star)}
+                                disabled={!!feedbackStatus?.saving}
+                                onClick={() => {
+                                  setFeedbackStatus({ run: run.id, saving: true });
+                                  rateRun(run.id, star).then(() => setFeedbackStatus(undefined))
+                                    .catch((reason: unknown) => setFeedbackStatus({ run: run.id,
+                                      error: reason instanceof Error ? reason.message : 'Rating could not be saved.' }));
+                                }}
                               >
                                 <Star
                                   size={14}
@@ -319,6 +342,21 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                           })}
                         </div>
                       </div>
+                      {run.managerRating && run.endedAt && <form className="row" onSubmit={e => {
+                        e.preventDefault();
+                        const feedback = String(new FormData(e.currentTarget).get('feedback') ?? '').trim();
+                        setFeedbackStatus({ run: run.id, saving: true });
+                        rateRun(run.id, run.managerRating!, feedback).then(() => setFeedbackStatus({ run: run.id }))
+                          .catch((reason: unknown) => setFeedbackStatus({ run: run.id,
+                            error: reason instanceof Error ? reason.message : 'Feedback could not be saved.' }));
+                      }}>
+                        <input className="input feedback-input" name="feedback" aria-label="Run feedback"
+                          placeholder="What should change next time?" defaultValue={run.managerFeedback} maxLength={1600} />
+                        <button className="btn btn-sm" disabled={!!feedbackStatus?.saving}>Save feedback</button>
+                      </form>}
+                      {feedbackStatus?.run === run.id && <span role="status" className="field-hint">
+                        {feedbackStatus.error ?? (feedbackStatus.saving ? 'Saving…' : 'Feedback saved.')}
+                      </span>}
                     </div>
                   );
                 })}

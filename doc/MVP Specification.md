@@ -73,6 +73,11 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 - Memory supports filtering, correction, pinning and forgetting. Backfill must not restore a forgotten experience. Clones start with no memory or conversations; permanent deletion removes both.
 - Ask Agent is independent of Assign Task. It supports persistent threads, follow-ups, Work Center citations, explicit saves and an insufficient-evidence state. Historical browsing works offline from the runner; optional Copilot synthesis is read-only and never creates a task. See [data boundaries and rollout](../backend/README.md#v21-memory-and-ask-agent).
 
+### V2.2 — Agency ACP and continuous learning
+- Each upgraded paired runner defaults to one ACP session per active task attempt. JSONL is an explicit compatibility mode, not an automatic retry. Cancellation and loss of a lease end the session.
+- The agent selects actions. The worker checks scope and permissions, executes through the capability gateway, and retains owner approvals, validation requirements and local-only scratch reports.
+- Agent details expose learning signals and lesson review. Only repeated consistent successes can automatically inform matching work; other suggestions wait for review. Accepted lessons are traceable, editable, expiring and subject to revalidation. See [V2.2 rollout and learning rules](../backend/README.md#v22-agency-acp-and-continuous-learning).
+
 ### US-04 Safe cancellation
 **As a user**, I cancel a running task.
 - Control plane sends cancellation if runtime supports it and reports acknowledgment or limitation.

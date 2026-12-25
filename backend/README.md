@@ -65,6 +65,28 @@ $env:Resources__Storage = "Azure"
 $env:AzureResources__BlobStorage__ServiceUri = "https://<account>.blob.core.windows.net"
 ```
 
+## V2.2: Agency ACP and continuous learning
+
+**Paired runners.** Drain queued and active work, update the API and UI, then replace the complete Windows runner package and restart it. No change to pairing, trust or grants is needed. The `run` command now defaults to `agency copilot --acp`. The paired runner card shows the protocol reported by the last heartbeat. For example:
+
+```powershell
+.\agentteam-runner.exe run
+.\agentteam-runner.exe run --protocol=acp --capabilities=C:\AgentTeam\capabilities.json
+.\agentteam-runner.exe run --protocol=jsonl --restricted
+```
+
+ACP requires a compatible Agency and Copilot CLI with ACP v1 over stdio and support for session MCP servers. Each attempt opens one fresh Copilot session in a temporary directory. It receives the permitted instructions and scoped memory once, then chooses actions and observes results within that session. The worker forwards progress events, not reasoning or raw tool arguments. Historical synthesis is a separate no-tool session. Idle agents do not retain a Copilot process.
+
+The `agentteam-perform` tool connects through a per-attempt, current-user Windows named pipe. The worker validates each operation, the selected checkout, registered commands and managed grants. It serializes calls and retains the same one-use owner approval sequence for publishing, scripts and managed writes. No external MCP server or repository tool is given to the ACP session directly. Unexpected permission requests stop the task. A failed connection, cancellation or restart **never automatically replays work**. Review the recorded outcome and external state first. Retry starts a new attempt with fresh authorization and scoped history, not a resumed process. Select JSONL at worker startup for compatibility.
+
+**Direct Local mode** is separate. New direct registrations default to ACP with explicit filesystem and shell grants only. Existing JSONL registrations and legacy named-profile and base-config presets retain JSONL. For managed tools and approvals use a paired runner. ACP captures the final response as a deliverable rather than relying on CLI transcript or usage files.
+
+**Learning.** In **Agent Roster → View details**, rate finished work and add feedback. Under **Memory → Learning**, inspect the source runs, dismiss a suggestion, or edit and accept it. Learning is derived on demand from retained history outside the delivery path; no model invocation, training job, or new database migration is required.
+
+- Two or more consecutive, distinct successful tasks in the last 90 days can supply an automatic lesson for the same agent version, normalized objective, runner, workspace and repository binding. Validation checks must agree. Only recorded outcomes and check names form the suggestion, never commands from reports. A retry, failure, interruption, cancellation, rating below four, written feedback or attention note breaks the sequence. A change of scope or version prevents reuse.
+- Failure reminders, manager feedback, coaching and goals require explicit review. A low rating alone does not imply a cause. Accepted lessons retain their evidence and pause after 90 days or a conflicting outcome on the source objective. Review and save to renew. Dismissed suggestions and forgotten source experiences stay excluded. Neither pinning nor learning grants tools or changes agent instructions.
+- The overview shows first-attempt success, repeated failure after a comparable failure, memory use and low ratings. Retry lineage and passed checks are recorded from this release onward. Historical runs without retry metadata count as first attempts. Memory shows retained accepted lessons and ratings of synthesized historical answers. These are observations, not proof of causation. Browser Demo simulates recall and review locally.
+
 ## V2.1: Memory and Ask Agent
 
 - **Agent Roster → View details → Memory** lists this agent's recorded experiences and saved preferences, project knowledge and lessons. Search or filter, add a memory, correct it, inspect its previous versions, pin it or forget it. Run links open Work Center. Run details show which memory IDs were selected, not copies of their text.
@@ -161,7 +183,7 @@ Use a hosted API and web build that include the runner gateway. Only use a contr
 
    For an ADO Manager, select only approved board queries and optionally a planning skill. Leave native grants unchecked. Choose **Scratch** and ask for a review of a known work item or query in the authorized project. To permit updates later, configure the specific operation under `approve` and grant it to the agent. Review the exact arguments and digest on the device before approving once in Work Center. The digest binds the attempt, workspace, operation number, tool fingerprint and arguments. Rejection, expiry or cancellation before execution stops the call. External changes already made cannot be rolled back; verify the destination before retrying.
 
-Each execution session has its own bounded context. Managed calls are proposed as JSON and executed by the runner, never by enabling ambient CLI tools. Each turn can start a new Copilot process. Up to 32 managed calls are allowed; results are text or structured JSON capped at 16,000 characters per call. Use focused queries. The execution timeout includes owner review.
+Each execution session has its own bounded context. The runner executes managed calls from the ACP gateway or JSONL proposals, never by enabling ambient CLI tools. Up to 32 managed calls are allowed; results are text or structured JSON capped at 16,000 characters per call. Use focused queries. The execution timeout includes owner review.
 
 ### Scratch reports and data boundaries
 
@@ -223,9 +245,9 @@ For other project layouts, named scripts or releases, use a local JSON profile. 
 }
 ```
 
-Grant only the required subset in **Agent Roster**. A task uses the agent version captured at queue time. No broker action accepts a command line, executable, arguments, remote URL or branch target from the task. Copilot's direct shell and write tools stay denied. For development tasks the runner uses `--max-autopilot-continues 0`: after any permitted direct tool calls, each CLI invocation proposes one JSON action, then exits. The broker validates the proposal, executes it with any required approvals and passes the result to the next invocation. Later CLI summaries cannot override that proposal. The timeline and final report record broker actions, not a full audit of MCP calls. Each invocation can consume Copilot credits (32 turns per selected repository, pooled across the task). The action budget and task timeout include review and release time.
+Grant only the required subset in **Agent Roster**. A task uses the agent version captured at queue time. No native action accepts a command line, executable, arguments, remote URL or branch target from the task. Copilot's direct shell and write tools stay denied. ACP executes authorized requests in-session. In JSONL compatibility mode the runner uses `--max-autopilot-continues 0`: each CLI invocation proposes one JSON action, then exits. The broker validates the proposal, executes it with any required approvals and passes the result to the next invocation. The timeline and final report record broker actions, not a full audit of MCP calls. Native actions are limited to 32 per selected repository, pooled across the task. Review and release time count toward the execution timeout.
 
-The runner ignores an optional explanatory `note` (up to 2,000 characters) on `select_targets`. Only discovered paths can be selected. For malformed JSON or incompatible action fields, the runner asks for one correction within the existing turn budget before executing anything from that proposal. It does not retry denied operations, replay a command or bypass approvals.
+The runner ignores an optional explanatory `note` (up to 2,000 characters) on `select_targets`. Only discovered paths can be selected. In JSONL mode the runner asks for one correction of a malformed proposal within the existing turn budget. Invalid ACP operations fail closed. Neither mode retries denied operations, replays a command or bypasses approvals.
 
 | Grant | Local behavior |
 |---|---|
@@ -329,7 +351,7 @@ Use one workspace alias for a directory containing 1–32 explicitly listed Git 
 ### Local controls and recovery
 
 - Pairing defaults to no native tool grants, one slot and a 30-minute execution limit. [Local PC skills and MCP servers](#local-pc-skills-and-mcp-servers) are controlled separately at startup. The pairing flags `--slots=1` through `--slots=4` and `--timeout=1` through `--timeout=120` set local ceilings; the stricter of local and hosted limits wins.
-- `--read` permits an agent granted `fs_read` to use Copilot view/search tools. Only the named workspace supplies `-C`; task context cannot select a directory. CLI permissions are **not** an OS filesystem sandbox. Review local Copilot settings, plugins, hooks and linked files. Do not use confidential inputs or credentials. File content and action diagnostics can be processed by Copilot.
+- `--read` permits `fs_read` for agents granted that tool. ACP uses scoped, paged directory listings and UTF-8 file reads up to 2 MiB through the gateway. JSONL uses Copilot view/search tools with the approved checkout as `-C`. CLI permissions are **not** an OS filesystem sandbox. Review local Copilot settings, plugins, hooks and linked files. Do not use confidential inputs or credentials. File content and action diagnostics can be processed by Copilot.
 - **Report sharing is mandatory for registered workspace runs.** Open **Work Center → History**, select the run and open **Outputs & Artifacts**. The API requires a nonempty Markdown report before marking these runs complete. If a final report is produced with unresolved checks or scripts, the run stays **failed**, publication stays blocked and the report includes the failed actions. If execution fails after acceptance without a final report, the runner generates a diagnostic with the failure reason and recorded actions, not the rejected proposal. Rejected assignments, cancellations and lease interruptions do not generate these reports.
 - For registered workspaces the runner saves the full result in `%LOCALAPPDATA%\AgentTeam\Runner\<run-id>.md`, applies best-effort redaction before upload and marks shared copies truncated to the 128 KiB UTF-8 limit. CLI stdout, stderr and transcripts are not uploaded as progress. Reports can still contain sensitive data. `--share-reports` remains accepted for compatibility. See [scratch reporting](#scratch-reports-and-data-boundaries) for the local-only alternative.
 - For prompt-only or read-only registrations **without native actions or discovery**, stop the runner before changing its local mapping. Run `.\agentteam-runner.exe workspace add docs "C:\Work\Docs"` or `.\agentteam-runner.exe workspace remove docs`, then `run`. Keep at least one alias. Do not reuse an alias for a different directory while jobs or schedules reference it. Removed aliases cannot be claimed. To change permissions, revoke and pair anew.

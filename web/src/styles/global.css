@@ -1631,6 +1631,9 @@ tbody tr:hover {
 .memory-evidence .row { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
 .memory-usage { font-size: 13px; overflow-wrap: anywhere; }
 .memory-usage summary, .memory-card summary { cursor: pointer; }
+.lesson { margin-top: 16px; }
+.lesson .memory-text { margin-bottom: 8px; }
+.feedback-input { flex: 1 1 180px; min-width: 0; }
 
 .drawer-footer {
   padding: 14px 24px;

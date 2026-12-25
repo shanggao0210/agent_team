@@ -44,6 +44,7 @@ export interface RunnerDevice {
     actions?: string[];
     managedTools?: string[] | null;
     supportsMemory?: boolean;
+    executionProtocol?: RunnerExecutionProtocol;
     scratchReportDays?: number;
     dependencies?: { name: 'dotnet' | 'node' | 'npm' | 'pwsh' | 'powershell' | 'gh' | 'git' | 'az'; status: 'found' | 'missing' }[];
     discoverRepositories?: boolean;
@@ -123,6 +124,18 @@ export interface AgentMemory extends MemoryRevision {
   pinned: boolean;
   sourceRunIds: string[];
   revisions: MemoryRevision[];
+  lessonId?: string;
+  reviewAfter?: string;
+  needsReview?: boolean;
+}
+export interface Lesson {
+  id: string;
+  origin: 'coaching' | 'feedback' | 'failure' | 'repeated success';
+  text: string;
+  project: string;
+  updatedAt: string;
+  sourceRunIds: string[];
+  automatic: boolean;
 }
 export interface ConversationTurn {
   id: string;
@@ -130,16 +143,19 @@ export interface ConversationTurn {
   createdAt: string;
   evidenceIds: string[];
   answer?: string;
+  accurate?: boolean;
 }
 export interface AgentNotebook {
   revision: string;
   entries: AgentMemory[];
   threads: { id: string; turns: ConversationTurn[] }[];
+  lessons?: Lesson[];
 }
 export type NotebookChange =
-  | { action: 'save'; id?: string; text: string; kind: MemoryKind; project: string; pinned: boolean; sourceRunIds: string[] }
+  | { action: 'save'; id?: string; lessonId?: string; text: string; kind: MemoryKind; project: string; pinned: boolean; sourceRunIds: string[] }
   | { action: 'pin'; id: string; pinned: boolean }
-  | { action: 'forget' | 'deleteThread' | 'synthesize'; id: string }
+  | { action: 'forget' | 'deleteThread' | 'synthesize' | 'dismiss'; id: string }
+  | { action: 'rateAnswer'; id: string; accurate: boolean }
   | { action: 'ask'; id?: string; text: string };
 
 export interface AgentDefinition {
@@ -274,11 +290,15 @@ export interface RunRecord {
   cancelRequestedAt?: string;
   managerRating?: number; // 1-5 manager quality rating
   managerFeedback?: string;
+  reviewedAt?: string;
+  retryOf?: string;
+  passedChecks?: string[];
   memoryUsed?: Pick<AgentMemory, 'id' | 'kind' | 'sourceRunIds'>[];
 }
 
 export interface TaskRecord {
   id: string;
+  repositoryBinding?: string;
   workspace?: string;
   repositories?: string[];
   objective: string;

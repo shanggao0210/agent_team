@@ -651,6 +651,79 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    public async Task Learning_Requires_Consecutive_Independent_Successes_And_Stops_On_Contradictory_Evidence()
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = Profile with { SupportsMemory = true, ExecutionProtocol = "acp", Workspaces = ["demo", "other"] };
+        var (device, request) = await EnrollAsync(orch, profile);
+        var pulse = new RunnerPulse(profile, [], true);
+        var id = request.AgentId;
+        async Task<RunnerJob> Run(string workspace, bool success = true)
+        {
+            clock.Now = clock.Now.AddMinutes(1);
+            Assert.True((await orch.StartTaskAsync(request with { Workspace = workspace })).Ok);
+            var job = (await orch.PulseAsync(device.RuntimeId, pulse, default))!.Job!;
+            var done = success ? new RunnerNote("completed", "Ready", "untrusted deliverable") : new RunnerNote("failed", "Stopped");
+            Assert.NotNull(await orch.ReportAsync(device.RuntimeId, new(job.Attempt, 1, [new("started", "Test"), done]), default));
+            return job;
+        }
+        await Run("demo");
+        await Run("other");
+        Assert.Empty((await orch.GetNotebookAsync(id))!.Lessons);
+        var second = await Run("demo");
+        var lesson = Assert.Single((await orch.GetNotebookAsync(id))!.Lessons);
+        Assert.True(lesson.Automatic);
+        Assert.DoesNotContain("untrusted", lesson.Text);
+        Assert.DoesNotContain(lesson.Text, second.MemoryContext);
+        var third = await Run("demo", false);
+        Assert.Contains("Compare the previous successful runs", third.MemoryContext);
+        Assert.Contains((await store.GetRunAsync(third.Attempt.RunId))!.MemoryUsed!, use => use.Id == lesson.Id);
+        var failed = Assert.Single((await orch.GetNotebookAsync(id))!.Lessons);
+        Assert.False(failed.Automatic);
+        Assert.Equal("failure", failed.Origin);
+        var after = await Run("demo");
+        Assert.DoesNotContain("Compare the previous successful runs", after.MemoryContext);
+        Assert.DoesNotContain(failed.Text, after.MemoryContext);
+        Assert.NotNull(await orch.RateRunAsync(after.Attempt.RunId, new() { Rating = 1 }));
+        Assert.Empty((await orch.GetNotebookAsync(id))!.Lessons);
+        Assert.Equal("acp", (await store.GetRuntimeAsync(device.RuntimeId))!.ExecutionProtocol);
+    }
+
+    [Fact]
+    public async Task Learning_Feedback_Requires_Review_And_Expires_Even_When_Pinned()
+    {
+        var clock = new Clock();
+        var (orch, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = Profile with { SupportsMemory = true };
+        var (device, request) = await EnrollAsync(orch, profile);
+        var id = request.AgentId;
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        var job = (await orch.PulseAsync(device.RuntimeId, new(profile, [], true), default))!.Job!;
+        await orch.ReportAsync(device.RuntimeId, new(job.Attempt, 1, [new("started", "Test"), new("completed", "Ok", "Report")]), default);
+        await orch.RateRunAsync(job.Attempt.RunId, new() { Rating = 2, Feedback = "Include source links." });
+        await orch.AddCoachingNoteAsync(id, new() { Category = "coaching", Text = "Shorter summaries." });
+        var book = (await orch.GetNotebookAsync(id))!;
+        var lesson = Assert.Single(book.Lessons, l => l.Origin == "feedback");
+        Assert.False(lesson.Automatic);
+        var coaching = Assert.Single(book.Lessons, l => l.Origin == "coaching");
+        book = (await orch.ChangeNotebookAsync(id, new("dismiss", book.Revision, coaching.Id)))!;
+        book = (await orch.ChangeNotebookAsync(id, new("save", book.Revision, Text: "Cite sources.", Kind: "preference",
+            Pinned: true, SourceRunIds: lesson.SourceRunIds, LessonId: lesson.Id)))!;
+        Assert.Empty(book.Lessons);
+        var memory = Assert.Single(book.Entries, m => m.LessonId != null);
+        Assert.False(memory.NeedsReview);
+        clock.Now = clock.Now.AddDays(91);
+        Assert.True(Assert.Single((await orch.GetNotebookAsync(id))!.Entries, m => m.Id == memory.Id).NeedsReview);
+        Assert.True((await orch.StartTaskAsync(request)).Ok);
+        var next = (await orch.PulseAsync(device.RuntimeId, new(profile, [], true), default))!.Job!;
+        Assert.DoesNotContain("Cite sources.", next.MemoryContext);
+        book = (await orch.ChangeNotebookAsync(id, new("save", book.Revision, memory.Id, "Verify links.", "preference")))!;
+        Assert.False(Assert.Single(book.Entries, m => m.Id == memory.Id).NeedsReview);
+        Assert.Empty(book.Lessons);
+    }
+
+    [Fact]
     public async Task Memory_Recall_At_Claim_Respects_Workspace_Project_And_Forget_Without_Changing_Granted_Tools()
     {
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);

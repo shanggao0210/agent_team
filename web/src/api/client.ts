@@ -207,10 +207,10 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       return requestJson<void>(`/runs/${encodeURIComponent(runId)}/standup/${path}`, { method: 'PUT' });
     },
 
-    rateRun: (runId: string, rating: number) =>
+    rateRun: (runId: string, rating: number, feedback?: string) =>
       requestJson<RunRecord>(`/runs/${encodeURIComponent(runId)}/rating`, {
         method: 'PUT',
-        body: JSON.stringify({ rating }),
+        body: JSON.stringify({ rating, feedback }),
       }),
 
     saveSchedule: (input: CreateScheduleInput, scheduleId?: string) =>

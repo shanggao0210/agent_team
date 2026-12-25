@@ -1,7 +1,10 @@
 using System.Runtime.Versioning;
 using System.Text.Json;
 using AgentTeam.Core.Models;
+using AgentTeam.Infrastructure.Local.Runners;
 using AgentTeam.Runner;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
 
 namespace AgentTeam.Tests;
 
@@ -62,6 +65,121 @@ public sealed class ManagedSessionTests
 {
     private readonly RunnerJob _job = new(new(Guid.NewGuid().ToString(), Guid.NewGuid().ToString("N")),
         "local_pc", RunnerProfile.Scratch, "Alex", "Coordinator", 1, "Review", [], "Review", "", 1);
+
+    private AgencyAcp ScriptedAcp(ManagedToolFixture fixture, Action<RunnerNote> observe)
+    {
+        var (info, input) = LocalPcRuntimeAdapter.PairedStartInfo(_job with { MemoryContext = "private context" },
+            fixture.Root, false, acp: true, gateway: true);
+        Assert.Contains("--acp", info.ArgumentList);
+        Assert.DoesNotContain("-p", info.ArgumentList);
+        Assert.DoesNotContain("--session-id", info.ArgumentList);
+        Assert.DoesNotContain("private context", info.ArgumentList);
+        Assert.Contains("private context", input);
+        Assert.Contains("agentteam(perform)", info.ArgumentList);
+        Assert.DoesNotContain("view", info.ArgumentList);
+        var file = Path.Combine(fixture.Root, "acp.cjs");
+        File.WriteAllText(file, """
+            const emit = m => console.log(JSON.stringify({jsonrpc:'2.0', ...m}));
+            let opened = false, turns = 0;
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+              const {id,method,params,result} = JSON.parse(line);
+              if (method === 'initialize') return emit({id,result:{protocolVersion:1}});
+              if (method === 'session/new' && !opened) { opened=true; return emit({id,result:{sessionId:'isolated'}}); }
+              if (method === 'session/cancel') return process.exit(0);
+              if (!method && result?.outcome?.outcome === 'cancelled') return;
+              if (method !== 'session/prompt' || params.sessionId !== 'isolated') process.exit(2);
+              const question = params.prompt[0].text;
+              const update = (sessionUpdate, text, sessionId='isolated') => emit({method:'session/update',
+                params:{sessionId,update:{sessionUpdate,content:{type:'text',text}}}});
+              if (question === 'permission') return emit({id:43,method:'session/request_permission',params:{sessionId:'isolated'}});
+              if (question === 'foreign') return update('agent_message_chunk','other answer','other');
+              update('agent_thought_chunk','private thought');
+              update('agent_message_chunk','before tool');
+              update('tool_call','private arguments');
+              update('agent_message_chunk',`turn ${++turns}: `);
+              if (question === 'wait') return;
+              update('agent_message_chunk',question);
+              emit({id,result:{stopReason:question === 'partial' ? 'max_tokens' : 'end_turn'}});
+            });
+            """);
+        info.FileName = ActionProcess.Find("node", fixture.Root) ?? throw new InvalidOperationException("Node is required.");
+        info.ArgumentList.Clear();
+        info.ArgumentList.Add(file);
+        return new AgencyAcp(info, note => { observe(note); return Task.CompletedTask; });
+    }
+
+    [Fact]
+    public async Task Acp_Streams_One_Session_Across_Turns_Without_Exposing_Local_Data_And_Cancels()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var notes = new List<RunnerNote>();
+        await using var client = ScriptedAcp(fixture, note =>
+        {
+            notes.Add(note);
+            if (notes.Count(n => n.Kind == "tool_called") == 3) timeout.Cancel();
+        });
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        Assert.Equal("turn 1: private input", await client.PromptAsync("private input", timeout.Token));
+        Assert.Equal("turn 2: next", await client.PromptAsync("next", timeout.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PromptAsync("wait", timeout.Token));
+        Assert.Equal(3, notes.Count(n => n.Kind == "tool_called"));
+        Assert.All(notes, n => Assert.DoesNotContain("private", n.Message));
+    }
+
+    [Theory]
+    [InlineData("permission")]
+    [InlineData("partial")]
+    [InlineData("foreign")]
+    public async Task Acp_Fails_Closed_On_Permission_Escalation_Truncation_Or_Session_Mismatch(string scenario)
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var client = ScriptedAcp(fixture, _ => { });
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        if (scenario == "foreign")
+            await Assert.ThrowsAsync<IOException>(() => client.PromptAsync(scenario, timeout.Token));
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => client.PromptAsync(scenario, timeout.Token));
+    }
+
+    [Fact]
+    public async Task Acp_Gateway_Relays_Only_The_Granted_Schema_And_Returns_Actual_Check_Results()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var job = _job with { Workspace = "demo", Tools = ["fs_read", "fs_write", "run_tests"] };
+        var broker = new DevelopmentBroker(job, fixture.Root, new("checks", [new("run_tests", ["node", "unit.js"])]),
+            (_, _, _, _, _) => Task.FromResult(new ActionResult(0, "verified by unit tests")),
+            (_, _) => throw new InvalidOperationException("Unexpected approval."), (_, _) => Task.CompletedTask);
+        await broker.OpenAsync(timeout.Token);
+        var answer = await CapabilityGateway.RunAsync(["fs_write", "run_tests"], broker.PerformAsync, async (servers, token) =>
+        {
+            var server = JsonSerializer.SerializeToElement(Assert.Single(servers));
+            var transport = new StdioClientTransport(new()
+            {
+                Name = "gateway", Command = server.GetProperty("command").GetString()!,
+                Arguments = server.GetProperty("args").Deserialize<string[]>()!
+            });
+            await using var client = await McpClient.CreateAsync(transport, cancellationToken: token);
+            var tool = Assert.Single(await client.ListToolsAsync(cancellationToken: token)).ProtocolTool;
+            Assert.DoesNotContain("git_push", tool.InputSchema.GetRawText());
+            await client.CallToolAsync(tool.Name, new Dictionary<string, object?>
+            {
+                ["action"] = "fs_write", ["edit"] = new { path = "sample.txt", oldText = "", newText = "sample" }
+            }, cancellationToken: token);
+            Assert.NotNull(broker.PendingChecks());
+            Assert.Equal("sample", await broker.ReadAsync("sample.txt", 0, token));
+            var result = await client.CallToolAsync(tool.Name, new Dictionary<string, object?> { ["action"] = "run_tests" },
+                cancellationToken: token);
+            Assert.Contains("verified by unit tests", Assert.Single(result.Content.OfType<TextContentBlock>()).Text);
+            return "done";
+        }, timeout.Token);
+        Assert.Null(broker.Finish(answer).Failure);
+        Assert.Equal(["run_tests"], broker.PassedChecks());
+        await Assert.ThrowsAsync<ActionDeniedException>(() => broker.PerformAsync("""{"action":"git_push"}""", timeout.Token));
+        await Assert.ThrowsAsync<ArgumentException>(() => broker.ReadAsync(@"..\outside", 0, timeout.Token));
+    }
 
     [Fact]
     public async Task Selected_Read_And_Exact_Approved_Write_Use_Real_Stdio_Without_Ambient_Tools()

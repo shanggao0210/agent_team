@@ -29,7 +29,7 @@ public sealed partial class TaskOrchestratorService
         var index = thread.Turns.FindIndex(t => t.Id == turnId);
         var turn = thread.Turns[index];
         var evidence = turn.EvidenceIds.Select(id => entries.SingleOrDefault(m => m.Id == id)).OfType<AgentMemory>().ToArray();
-        if (turn.Answer != null || evidence.Length == 0 || evidence.Length != turn.EvidenceIds.Length)
+        if (turn.Answer != null || evidence.Length == 0 || evidence.Length != turn.EvidenceIds.Length || evidence.Any(m => m.NeedsReview))
             throw new ArgumentException("This question has already been answered or has insufficient retained evidence.");
 
         var id = agent.DefaultRuntimeId;

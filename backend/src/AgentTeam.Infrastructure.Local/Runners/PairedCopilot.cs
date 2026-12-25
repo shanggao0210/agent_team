@@ -52,7 +52,7 @@ public sealed partial class LocalPcRuntimeAdapter
 
     // A paired task is data, never a command, executable, absolute path or CLI flag.
     internal static (ProcessStartInfo Info, string? Input) PairedStartInfo(RunnerJob job, string workspace,
-        bool allowRead, PairedPrompt? prompt = null)
+        bool allowRead, PairedPrompt? prompt = null, bool acp = false, bool gateway = false)
     {
         if (!Guid.TryParseExact(job.Attempt.RunId, "D", out _) || !Path.IsPathFullyQualified(workspace) ||
             !Directory.Exists(workspace) || job.Tools.Any(tool => tool != "fs_read" || !allowRead))
@@ -74,22 +74,28 @@ public sealed partial class LocalPcRuntimeAdapter
 
         var read = job.Tools.Contains("fs_read");
         Add("copilot", "--no-input-processing", "--no-aec", "--no-config-plugins", "--no-default-mcps", "--disable-builtin-mcps");
-        if (job.Workspace == RunnerProfile.Scratch) Add("--no-eager-powershell-resolution");
+        if (acp || job.Workspace == RunnerProfile.Scratch) Add("--no-eager-powershell-resolution");
         Add("--deny-tool", "memory", "--deny-tool", "url");
         if (!read)
         {
-            info.Environment["COPILOT_ALLOW_PROCESS_SPAWN"] = "false";
+            if (!gateway) info.Environment["COPILOT_ALLOW_PROCESS_SPAWN"] = "false";
             Add("--deny-tool", "read");
         }
         Add("--no-custom-instructions", "--no-auto-update", "--no-ask-user", "--disallow-temp-dir", "--sync-session=off",
-            "--deny-tool", "shell", "--deny-tool", "write", "--available-tools", "task_complete");
+            "--deny-tool", "shell", "--deny-tool", "write", "--available-tools", gateway ? "agentteam-perform" : "task_complete");
         if (read) Add("view", "glob", "grep");
-        if (prompt != null)
+        if (acp)
+        {
+            if (read) throw new ArgumentException("ACP workspace access requires the runner gateway.");
+            if (gateway) Add("--allow-tool", "agentteam(perform)");
+            Add("--acp");
+        }
+        else if (prompt != null)
         {
             // Agency enables autopilot. Only the broker can continue after executing a proposed step.
             Add("--max-autopilot-continues", "0");
         }
-        Add("--session-id", job.Attempt.RunId, "-C", workspace, "--output-format", "json", "--stream", "on");
+        if (!acp) Add("--session-id", job.Attempt.RunId, "-C", workspace, "--output-format", "json", "--stream", "on");
         var text = $"""
             You are {job.Name} ({job.Role}). {job.Instructions}
             Objective: {job.Objective}
@@ -98,7 +104,7 @@ public sealed partial class LocalPcRuntimeAdapter
             Do not include secrets or credentials.
             """;
         // Agency replaces inherited stdin when -p is present. Pipe the entire managed turn instead.
-        if (prompt?.LocalContext != null || job.MemoryContext != null)
+        if (acp || prompt?.LocalContext != null || job.MemoryContext != null)
             return (info, $"{text}\n{job.MemoryContext}\n{prompt?.LocalContext}\n");
         Add("-p", text);
         return (info, null);
@@ -106,6 +112,20 @@ public sealed partial class LocalPcRuntimeAdapter
 
     public static string? FindAgency() => Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator)
         .Where(Path.IsPathFullyQualified).Select(dir => Path.Combine(dir, "agency.exe")).FirstOrDefault(File.Exists);
+
+    public static async Task<string> ExecuteAcpAsync(RunnerJob job, string directory, Action<RunnerNote> publish,
+        PairedPrompt prompt, object[] servers, Func<string?>? pendingChecks, CancellationToken ct)
+    {
+        var (info, text) = PairedStartInfo(job with { Tools = [] }, directory, false, prompt, true, servers.Length > 0);
+        info.FileName = FindAgency() ?? throw new InvalidOperationException("Install agency.exe on PATH.");
+        info.WorkingDirectory = Path.GetDirectoryName(info.FileName)!;
+        await using var client = new AgencyAcp(info, note => { publish(note); return Task.CompletedTask; });
+        await client.OpenAsync(directory, servers, ct);
+        var report = await client.PromptAsync(text!, ct);
+        if (pendingChecks?.Invoke() is { } reminder)
+            report = await client.PromptAsync(reminder, ct);
+        return report;
+    }
 
     public Task<string> ExecutePairedAsync(RunnerJob job, string workspace, bool allowRead,
         Action<RunnerNote> publish, PairedPrompt? prompt, CancellationToken ct)

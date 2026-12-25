@@ -15,8 +15,7 @@ public enum RunnerExecutionMode
     Simulated,
 
     /// <summary>
-    /// Spawns the real local `agency copilot` CLI process in headless JSONL mode with --session-id,
-    /// --no-ask-user, --no-auto-update, tool/MCP policies, artifact capture, and Windows process-tree cancellation.
+    /// Runs local Agency Copilot over ACP or headless JSONL with artifact capture and process-tree cancellation.
     /// </summary>
     AgencyCopilot,
 

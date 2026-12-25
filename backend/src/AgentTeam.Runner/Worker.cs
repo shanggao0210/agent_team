@@ -11,7 +11,7 @@ using AgentTeam.Infrastructure.Local.Runners;
 namespace AgentTeam.Runner;
 
 internal sealed class Worker(Registration device, HttpClient client, string root, Func<RunnerProfile> getProfile,
-    InvokeCopilot execute, ManagedCatalog? catalog = null)
+    InvokeCopilot? execute = null, ManagedCatalog? catalog = null)
 {
     private readonly ManagedCatalog _catalog = catalog ?? new();
     private string ScratchReports => Path.Combine(root, "ScratchReports");
@@ -97,7 +97,8 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     var previous = profile;
                     profile = getProfile() with
                     {
-                        ManagedTools = _catalog.Grants, ScratchReportDays = _catalog.ScratchReportDays, SupportsMemory = true
+                        ManagedTools = _catalog.Grants, ScratchReportDays = _catalog.ScratchReportDays, SupportsMemory = true,
+                        ExecutionProtocol = execute == null ? "acp" : "jsonl"
                     };
                     if (device.Discovery is { } discovery)
                     {
@@ -189,7 +190,9 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 Answer the last question using only the evidence below. Cite sources by position [1], [2], etc.
                 State what cannot be determined. Return only {"action":"answer","report":"plain text answer"}.
                 """, question.Context);
-            var response = await execute(job, temporary.FullName, false, _ => { }, prompt, timeout.Token);
+            var response = execute == null
+                ? await LocalPcRuntimeAdapter.ExecuteAcpAsync(job, temporary.FullName, _ => { }, prompt, [], null, timeout.Token)
+                : await execute(job, temporary.FullName, false, _ => { }, prompt, timeout.Token);
             var proposal = JsonSerializer.Deserialize<AnswerProposal>(response, ExecutionPolicy.Json);
             if (proposal is not { Action: "answer", Report.Length: > 0 and <= 6000 })
                 throw new ActionDeniedException("Expected a short historical answer.");
@@ -307,13 +310,13 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     }
                     var session = new ExecutionSession(job, _catalog, execute, Publish, RequestApprovalAsync);
                     var native = job.Tools.Where(t => !RunnerActions.IsManaged(t)).ToArray();
-                    if (scratch)
+                    if (scratch || execute == null)
                     {
                         temporary = CreateScratch();
                         WorkspaceFiles.CheckRoot(temporary.FullName, root, null);
-                        report = await session.AskAsync(temporary.FullName, null, running.Token);
                     }
-                    else if (device.Discovery != null || device.Policy?.Repositories != null || native.Any(t => t != "fs_read"))
+                    if (!scratch && (device.Discovery != null || device.Policy?.Repositories != null ||
+                        native.Any(t => t != "fs_read" || execute == null)))
                     {
                         ArgumentNullException.ThrowIfNull(path);
                         WorkspaceFiles.CheckRoot(path, root, device.Discovery?.Overrides);
@@ -324,9 +327,12 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                         broker = new DevelopmentBroker(job with { Tools = native }, path, policy, isolated?.Run ?? ActionProcess.ForWorkspace(path),
                             RequestApprovalAsync, (text, ct) => events.Writer.WriteAsync(new("message", text), ct).AsTask(),
                             isolated, session.NextApproval);
-                        (report, failure) = await broker.RunAsync(session.AskAsync, running.Token);
                     }
-                    else report = await session.AskAsync(path!, null, running.Token);
+                    if (execute == null)
+                        (report, failure) = await session.RunAcpAsync(temporary!.FullName, broker, running.Token);
+                    else if (broker != null)
+                        (report, failure) = await broker.RunAsync(session.AskAsync, running.Token);
+                    else report = await session.AskAsync(temporary?.FullName ?? path!, null, running.Token);
                     running.Token.ThrowIfCancellationRequested();
                     if (omitted > 0)
                         await events.Writer.WriteAsync(new("message", $"{omitted} progress updates coalesced during backpressure."), running.Token);
@@ -404,7 +410,9 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 if (scratch) return failure == null
                     ? new("completed", "Report saved locally on the runner. No report uploaded.")
                     : new("failed", "Scratch execution failed. Review the local report on the runner.");
-                return FinalReport(report, failure);
+                var result = FinalReport(report, failure);
+                return result.Kind == "completed" && broker?.PassedChecks() is { Length: > 0 } checks
+                    ? result with { PassedChecks = checks } : result;
             }
             var execution = Run();
             RunnerNote terminal;

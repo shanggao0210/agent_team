@@ -241,7 +241,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   {device.status === 'active' && profile.discoverRepositories && inventory(rt, busyCount > 0)}
                   <details>
                     <summary>Permissions and configuration</summary>
-                    <p>{profile.platform} · Agency {profile.agencyVersion} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
+                    <p>{profile.platform} · Agency {profile.agencyVersion} · {(profile.executionProtocol ?? 'jsonl').toUpperCase()} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
                     <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'No file access'}</p>
                     {profile.managedTools ? <>
                       <p>Scratch available · no repository · reports kept locally for {profile.scratchReportDays ?? 30} days</p>
@@ -394,6 +394,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   {!ready && <>
                     <p>On this device, check that Agency is signed in and the workspace is available. If the runner is stopped, start it from the published folder:</p>
                     <RunnerCommand command={selected.type === 'local_pc' ? '.\\agentteam-runner.exe run --restricted' : '.\\agentteam-runner.exe run'} />
+                    <p className="field-hint">V2.2 uses ACP by default. Add <code>--protocol=jsonl</code> at startup for compatibility.</p>
                     {selected.type === 'local_pc' && <p className="field-hint">Restricted mode disables all skills and MCPs. On V2 use <code>run --capabilities=FILE</code> instead to advertise reviewed tools.</p>}
                     {!selected.device?.profile?.shareReports && <p role="alert">{reportSharingNotice(false)}</p>}
                   </>}

@@ -6,7 +6,7 @@ public sealed record RegisterLocalRunnerRequest
     public string ConnectionMode { get; init; } = "direct";
     public string? LocalBffUrl { get; init; }
     public string LauncherCommand { get; init; } = "agency copilot";
-    public string ExecutionProtocol { get; init; } = "jsonl";
+    public string ExecutionProtocol { get; init; } = "acp";
     public string DefaultWorkingDir { get; init; } = @"D:\Workspace\Code";
     public string ArtifactDir { get; init; } = @"%LOCALAPPDATA%\AgentTeam\artifacts";
     public string FilesystemScope { get; init; } = "Anywhere on local PC (subject to agent tool allowlist)";
@@ -30,7 +30,7 @@ public sealed record VerifyLocalRunnerRequest
 {
     public required string Name { get; init; }
     public string LauncherCommand { get; init; } = "agency copilot";
-    public string ExecutionProtocol { get; init; } = "jsonl";
+    public string ExecutionProtocol { get; init; } = "acp";
     public string DefaultWorkingDir { get; init; } = @"D:\Workspace\Code";
     public string McpPolicy { get; init; } = "explicit_only";
     public string? AgencyProfile { get; init; }

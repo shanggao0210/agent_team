@@ -86,6 +86,7 @@ public sealed partial class TaskOrchestratorService
     }
 
     private static bool ValidProfile(RunnerProfile profile) =>
+        profile.ExecutionProtocol is "jsonl" or "acp" &&
         profile.Type is "local_pc" or "devbox" && profile.Platform is { Length: > 0 and <= 80 } &&
         profile.AgencyVersion is { Length: > 0 and <= 64 } && profile.Workspaces is { Length: > 0 and <= 16 } &&
         profile.Workspaces.All(RunnerActions.ValidAlias) &&

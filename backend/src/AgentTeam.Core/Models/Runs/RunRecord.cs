@@ -48,6 +48,9 @@ public sealed record RunRecord
     public required List<ArtifactRecord> Artifacts { get; init; }
     public string? CancelRequestedAt { get; init; }
     public int? ManagerRating { get; init; }
+    public string? ReviewedAt { get; init; }
     public string? ManagerFeedback { get; init; }
     public MemoryUse[]? MemoryUsed { get; init; }
+    public string? RetryOf { get; init; }
+    public string[]? PassedChecks { get; init; }
 }

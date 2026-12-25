@@ -58,7 +58,8 @@ internal static class Program
         agentteam-runner workspace add ALIAS DIRECTORY | workspace remove ALIAS
         agentteam-runner inspect FILE
         Start trusted stdio servers to list available tools and inspect local skill roots. No tools are called.
-        agentteam-runner status | run [--capabilities=FILE | --restricted] | forget
+        agentteam-runner status | run [--protocol=acp|jsonl] [--capabilities=FILE | --restricted] | forget
+        ACP is the default. Select JSONL explicitly for compatibility; work is never replayed automatically.
         Local PC: only explicitly configured and agent-granted skills and MCPs. Writes require approval.
         Without a file, with --restricted or on Dev Box, no skills or MCP tools are enabled.
         """;
@@ -76,6 +77,19 @@ internal static class Program
         Console.CancelKeyPress += OnCancel;
         try
         {
+            if (args is ["--acp-bridge", var gateway])
+            {
+                await CapabilityGateway.RelayAsync(gateway, stop.Token);
+                return 0;
+            }
+            var acp = true;
+            if (args is ["run", ..] && args.Any(a => a.StartsWith("--protocol=", StringComparison.Ordinal)))
+            {
+                var protocols = args.Where(a => a.StartsWith("--protocol=", StringComparison.Ordinal)).ToArray();
+                if (protocols is not ["--protocol=acp" or "--protocol=jsonl"]) throw new ArgumentException(Usage);
+                acp = protocols[0] == "--protocol=acp";
+                args = args.Where(a => a != protocols[0]).ToArray();
+            }
             if (args is ["--native-check", var checkRoot, var executionRoot, var checkout, var tool, .. var arguments])
                 return ActionProcess.RunNativeCheck(checkRoot, executionRoot, checkout, tool, arguments);
             if (args is ["check", var parent, .. var flags] && flags.Contains("--git"))
@@ -249,9 +263,9 @@ internal static class Program
                     client.DefaultRequestHeaders.Authorization = new("Runner", device.Grant.Token);
                     var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions()),
                         Options.Create(new LocalResourceOptions()), NullLogger<LocalPcRuntimeAdapter>.Instance);
-                    Console.WriteLine($"{catalog.Grants.Length} managed capabilities; explicit agent grants required. Ambient tools disabled.");
+                    Console.WriteLine($"{(acp ? "ACP" : "JSONL")}; {catalog.Grants.Length} managed capabilities; explicit agent grants required. Ambient tools disabled.");
                     Console.WriteLine($"Connecting to {device.Api}. Workspace reports shared; scratch reports local for {catalog.ScratchReportDays} days. Press Ctrl+C to stop.");
-                    await new Worker(device, client, runnerData, device.Profile, adapter.ExecutePairedAsync, catalog).RunAsync(stop.Token);
+                    await new Worker(device, client, runnerData, device.Profile, acp ? null : adapter.ExecutePairedAsync, catalog).RunAsync(stop.Token);
                     break;
                 default: throw new ArgumentException(Usage);
             }

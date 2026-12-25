@@ -94,6 +94,27 @@ internal static class WorkspaceFiles
         return path;
     }
 
+    internal static async Task<string> ReadAsync(string root, string relative, int offset, CancellationToken ct)
+    {
+        if (offset < 0 || offset > 2 * 1024 * 1024) throw new ArgumentException("Invalid read offset.");
+        var path = relative == "." ? root : Resolve(root, relative);
+        if (Directory.Exists(path))
+        {
+            var entries = new DirectoryInfo(path).EnumerateFileSystemInfos()
+                .Where(f => AllowedName(f.Name) && !f.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                .Select(f => f.Name + (f is DirectoryInfo ? "/" : "")).Order(StringComparer.Ordinal)
+                .Skip(offset).Take(101).ToArray();
+            return string.Join('\n', entries.Take(100)) + (entries.Length > 100 ? $"\nNext offset: {offset + 100}" : "");
+        }
+        if (!File.Exists(path)) return "No file at this path.";
+        if (new FileInfo(path).Length > 2 * 1024 * 1024) throw new ArgumentException("Read a file up to 2 MiB.");
+        var text = Utf8.GetString(await File.ReadAllBytesAsync(path, ct));
+        if (text.Contains('\0') || offset > text.Length) throw new ArgumentException("Invalid text file or offset.");
+        var end = Math.Min(text.Length, offset + 16000);
+        if (end < text.Length && char.IsHighSurrogate(text[end - 1])) end--;
+        return text[offset..end] + (end < text.Length ? $"\nNext offset: {end}" : "");
+    }
+
     internal static async Task<string> EditAsync(string root, TextEdit edit, CancellationToken ct)
     {
         var path = Resolve(root, edit.Path);

@@ -9,7 +9,74 @@ import { parseNavigation, runLink } from '../src/store/useNavigation.ts';
 import { nextOccurrence, scheduleWeekday } from '../src/utils/schedule.ts';
 import { getToolLabel, missingPrerequisite, toggleTool, toolOptions } from '../src/data/seed.ts';
 import { workspaceLabel } from '../src/utils/workspace.ts';
-import { changeDemoNotebook, demoNotebook, demoRecall } from '../src/utils/notebook.ts';
+import { changeDemoNotebook, demoNotebook, demoRecall, learningMetrics } from '../src/utils/notebook.ts';
+
+test('automatic lessons require consecutive matching outcomes, not retries or another checkout', () => {
+  const agent = { id: 'alex', currentVersion: 1 };
+  const tasks = ['a', 'b', 'c'].map(id => ({ id, agentId: agent.id, runtimeId: 'local', objective: 'Prepare release',
+    inputs: '', workspace: 'demo', repositories: ['app'], repositoryBinding: 'checkout-1' }));
+  const runs = tasks.map((task, index) => ({
+    ...task, id: `run-${task.id}`, taskId: task.id, state: 'completed', agentVersion: 1, artifacts: [],
+    output: 'Not a trusted procedure.', endedAt: new Date(Date.now() - (3 - index) * 1000).toISOString(),
+  }));
+  const prior = runs.slice(0, 2);
+  const recall = (history, changes = {}) => demoRecall(agent, history, tasks, { ...tasks[2], ...changes })
+    .filter(m => m.id.startsWith('pattern:'));
+  assert.equal(recall(prior).length, 1);
+  assert.deepEqual(recall(prior)[0].sourceRunIds, ['run-b', 'run-a']);
+  assert.doesNotMatch(demoNotebook(agent, prior, tasks).lessons[0].text, /Not a trusted/);
+  for (const changes of [{ repositoryBinding: 'other' }, { objective: 'Release notes' }, { runtimeId: 'other' }])
+    assert.deepEqual(recall(prior, changes), []);
+  for (const changes of [{ state: 'failed' }, { retryOf: 'run-a' }, { managerRating: 2 }, { agentVersion: 2 },
+    { passedChecks: ['run_lint'] }, { managerFeedback: 'Wrong version' }])
+    assert.deepEqual(recall([...prior, { ...runs[2], ...changes }]), []);
+  const view = demoNotebook(agent, prior, tasks);
+  agent.demoNotebook = changeDemoNotebook(agent, view, { action: 'dismiss', id: view.lessons[0].id }, () => 'revision');
+  assert.deepEqual(recall(runs), []);
+});
+
+test('reviewed lessons retain provenance, pause after a contradiction and resume only after revalidation', () => {
+  const agent = { id: 'alex', currentVersion: 1 };
+  const task = { id: 'one', agentId: agent.id, runtimeId: 'pc', objective: 'Plan sprint', inputs: '' };
+  const tasks = [task, { ...task, id: 'two' }];
+  const run = { id: '1', taskId: task.id, agentId: agent.id, runtimeId: 'pc', agentVersion: 1,
+    endedAt: new Date(Date.now() - 10000).toISOString(), state: 'completed', artifacts: [], managerRating: 2 };
+  const runs = [run];
+  const view = () => demoNotebook(agent, runs, tasks);
+  const recalls = () => demoRecall(agent, runs, tasks, task).some(m => m.id === 'mem');
+  assert.deepEqual(view().lessons, []);
+  run.managerFeedback = 'Cite the work items.';
+  const lesson = view().lessons[0];
+  assert.equal(lesson.automatic, false);
+  assert.equal(recalls(), false);
+  const save = { action: 'save', kind: 'preference', project: '', pinned: true, sourceRunIds: ['1'], text: 'Link work items.' };
+  const apply = change => { agent.demoNotebook = changeDemoNotebook(agent, view(), change, prefix => prefix); };
+  assert.throws(() => apply({ ...save, lessonId: lesson.id, sourceRunIds: [] }), /evidence/);
+  apply({ ...save, lessonId: lesson.id });
+  assert.deepEqual(view().lessons, []);
+  assert.equal(recalls(), true);
+  const entry = agent.demoNotebook.entries[0];
+  entry.updatedAt = new Date(Date.now() - 5000).toISOString();
+  runs.push({ ...run, id: '2', taskId: 'two', endedAt: new Date(Date.now() - 1000).toISOString(), state: 'failed' });
+  assert.equal(recalls(), false);
+  apply({ ...save, id: 'mem', text: 'Check the links.' });
+  assert.equal(recalls(), true);
+  assert.deepEqual(agent.demoNotebook.entries[0].sourceRunIds, ['1']);
+  agent.demoNotebook.entries[0].reviewAfter = '2001-01-01T00:00:00Z';
+  assert.equal(recalls(), false);
+});
+
+test('learning metrics separate retries and only compare failures within a matching scope', () => {
+  const task = { agentId: 'alex', runtimeId: 'pc', objective: 'Review', workspace: 'a' };
+  const tasks = [task, { ...task, workspace: 'b' }, task, task].map((t, i) => ({ ...t, id: String(i) }));
+  const runs = tasks.map((t, i) => ({ ...t, taskId: t.id, state: i === 3 ? 'completed' : 'failed',
+    startedAt: new Date(1000 * i).toISOString(), retryOf: i === 3 ? '2' : undefined }));
+  runs[2].managerRating = 2;
+  runs[3].memoryUsed = [{ id: 'lesson' }];
+  assert.deepEqual(learningMetrics(runs, tasks), {
+    first: '0% (0/3)', repeated: '50% (1/2)', recall: '25% (1/4)', corrections: '100% (1/1)',
+  });
+});
 
 test('asking about a failed run keeps follow-ups cited, and forgetting survives Browser Demo reload', () => {
   const agent = { id: 'alex' };

@@ -50,7 +50,7 @@ const RUNNER_PRESETS: RunnerPreset[] = [
     name: 'Local PC — Dev Workstation',
     workingDir: 'D:\\Workspace\\Code',
     launcherCommand: 'agency copilot',
-    executionProtocol: 'jsonl',
+    executionProtocol: 'acp',
     mcpPolicy: 'explicit_only',
     disableAutoUpdate: true,
     sandboxShell: false,
@@ -135,7 +135,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
   const [connectionMode, setConnectionMode] = useState<RunnerConnectionMode>('direct');
   const [localBffUrl, setLocalBffUrl] = useState('http://127.0.0.1:4173');
   const [launcherCommand, setLauncherCommand] = useState('agency copilot');
-  const [executionProtocol, setExecutionProtocol] = useState<RunnerExecutionProtocol>('jsonl');
+  const [executionProtocol, setExecutionProtocol] = useState<RunnerExecutionProtocol>('acp');
   const [defaultWorkingDir, setDefaultWorkingDir] = useState('D:\\Workspace\\Code');
   const [artifactDir, setArtifactDir] = useState('%LOCALAPPDATA%\\AgentTeam\\artifacts');
   const [scopeOption, setScopeOption] = useState<FilesystemScopeOption>('full_pc');
@@ -187,11 +187,11 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     const base = trimmedLauncher || 'agency copilot';
     const parts: string[] = [base];
     if (executionProtocol === 'acp') {
-      parts.push('--acp');
+      parts.push('--acp', '--no-ask-user', '--sync-session=off');
     } else {
       parts.push('-p "<task-objective>"', '--output-format json', '--stream on', '--no-ask-user');
+      parts.push('--session-id "<run-uuid>"', `-C "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`);
     }
-    parts.push('--session-id "<run-uuid>"', `-C "${trimmedWorkDir || 'D:\\Workspace\\Code'}"`);
     if (disableAutoUpdate) parts.push('--no-auto-update');
     if (mcpPolicy === 'explicit_only') {
       parts.push('--no-default-mcps');
@@ -201,7 +201,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
     if (scopeOption === 'full_pc') parts.push('--allow-all-paths');
     if (sandboxShell) parts.push('--sandbox');
     if (defaultModel && defaultModel !== 'auto') parts.push(`--model "${defaultModel}"`);
-    parts.push('--usage-output-file "<artifact-dir>\\usage.json"');
+    if (executionProtocol === 'jsonl') parts.push('--usage-output-file "<artifact-dir>\\usage.json"');
     return parts.join(' ');
   }, [
     trimmedLauncher,
@@ -559,13 +559,15 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                             id="runner-modal-proto"
                             className="select"
                             value={executionProtocol}
-                            onChange={(e) =>
-                              setExecutionProtocol(e.target.value as RunnerExecutionProtocol)
-                            }
+                            onChange={(e) => {
+                              setExecutionProtocol(e.target.value as RunnerExecutionProtocol);
+                              if (e.target.value === 'acp') setMcpPolicy('explicit_only');
+                            }}
                           >
-                            <option value="jsonl">JSONL Headless (--output-format json)</option>
-                            <option value="acp">ACP Server (--acp)</option>
+                            <option value="acp">ACP session (--acp)</option>
+                            <option value="jsonl">JSONL compatibility (--output-format json)</option>
                           </select>
+                          {executionProtocol === 'acp' && <span className="field-hint">Direct ACP supports filesystem and shell grants. Use a paired runner for managed tools and approvals.</span>}
                         </div>
 
                         <div className="field">
@@ -592,6 +594,7 @@ export const RegisterLocalRunnerModal: React.FC<RegisterLocalRunnerModalProps> =
                             id="runner-modal-mcp"
                             className="select"
                             value={mcpPolicy}
+                            disabled={executionProtocol === 'acp'}
                             onChange={(e) => setMcpPolicy(e.target.value as AgencyMcpPolicy)}
                           >
                             <option value="explicit_only">

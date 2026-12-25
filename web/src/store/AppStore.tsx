@@ -259,7 +259,7 @@ interface AppContextValue {
   watchedUpdates: Readonly<Record<string, string>>;
   watchRun: (run: RunRecord) => void;
   markStandupRead: (runId: string, item: StandupReadItem) => Promise<void>;
-  rateRun: (runId: string, rating: number) => Promise<void>;
+  rateRun: (runId: string, rating: number, feedback?: string) => Promise<void>;
   addCoachingNote: (
     agentId: string,
     category: CoachingNote['category'],
@@ -1025,7 +1025,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const startTask = async (
-    input: CreateTaskInput
+    input: CreateTaskInput, retryOf?: string
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
     if (appMode !== 'simulate') {
       const res = await activeClient.startTask(input);
@@ -1074,6 +1074,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const newRun: RunRecord = {
       id: runId,
+      retryOf,
       memoryUsed: demoRecall(agent, state.runs, state.tasks, newTask),
       taskId,
       agentId: agent.id,
@@ -1157,11 +1158,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return startTask({
       objective: task.objective,
       inputs: task.inputs,
+      workspace: task.workspace,
+      repositories: task.repositories,
       agentId: task.agentId,
       runtimeId: task.runtimeId,
       priority: task.priority,
       scheduleId: task.scheduleId,
-    });
+    }, runId);
   };
 
   const saveSchedule = async (input: CreateScheduleInput, scheduleId?: string): Promise<ScheduleRecord> => {
@@ -1448,16 +1451,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (appMode !== 'simulate') await refreshFromBackend();
   };
 
-  const rateRun = async (runId: string, rating: number): Promise<void> => {
+  const rateRun = async (runId: string, rating: number, feedback?: string): Promise<void> => {
     if (appMode !== 'simulate') {
-      await activeClient.rateRun(runId, rating);
+      await activeClient.rateRun(runId, rating, feedback);
       await refreshFromBackend();
       return;
     }
     const clamped = Math.min(5, Math.max(1, Math.round(rating)));
     setState((prev) => ({
       ...prev,
-      runs: prev.runs.map((r) => (r.id === runId ? { ...r, managerRating: clamped } : r)),
+      runs: prev.runs.map((r) => (r.id === runId ? { ...r, managerRating: clamped,
+        managerFeedback: feedback ?? r.managerFeedback, reviewedAt: new Date().toISOString() } : r)),
     }));
   };
 
