@@ -10,6 +10,7 @@ export type RunState =
   | 'waiting'
   | 'cancelling'
   | 'completed'
+  | 'blocked'
   | 'interrupted'
   | 'failed'
   | 'cancelled';

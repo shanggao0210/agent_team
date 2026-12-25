@@ -153,7 +153,7 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
                 {perf.deliveryRate !== null ? `${perf.deliveryRate}%` : 'No baseline'}
               </div>
               <div className="muted">
-                {perf.completedRuns} completed · {perf.failedRuns} failed
+                {perf.completedRuns} completed · {perf.blockedRuns} blocked · {perf.failedRuns} failed or interrupted
               </div>
             </div>
 

@@ -193,13 +193,14 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             var response = execute == null
                 ? await LocalPcRuntimeAdapter.ExecuteAcpAsync(job, temporary.FullName, _ => { }, prompt, [], null, timeout.Token)
                 : await execute(job, temporary.FullName, false, _ => { }, prompt, timeout.Token);
+            timeout.Token.ThrowIfCancellationRequested();
             var proposal = JsonSerializer.Deserialize<AnswerProposal>(response, ExecutionPolicy.Json);
             if (proposal is not { Action: "answer", Report.Length: > 0 and <= 6000 })
                 throw new ActionDeniedException("Expected a short historical answer.");
             answer = LocalPcRuntimeAdapter.RedactReport(proposal.Report);
         }
         catch (Exception ex) when (ex is ActionDeniedException or JsonException or InvalidOperationException or
-            IOException or UnauthorizedAccessException or Win32Exception or OperationCanceledException or ArgumentException)
+            IOException or UnauthorizedAccessException or Win32Exception or OperationCanceledException or ArgumentException or TimeoutException)
         {
             Console.Error.WriteLine($"Could not answer question ({ex.GetType().Name}).");
         }
@@ -249,6 +250,21 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             length += rune.Utf16SequenceLength;
         }
         return new(kind, failure ?? notice, safe[..length] + suffix);
+    }
+
+    internal static RunnerNote TaskReport(RunnerJob job, string report, string? failure, string? blocker)
+    {
+        var scratch = job.Workspace == RunnerProfile.Scratch;
+        var note = !scratch ? FinalReport(report, failure) : failure == null
+            ? new RunnerNote("completed", "Report saved locally on the runner. No report uploaded.")
+            : new RunnerNote("failed", "Scratch execution failed. Review the local report on the runner.");
+        if (note.Kind != "completed" || blocker == null) return note;
+
+        var reason = scratch ? "Review the local report on the runner." : blocker;
+        // Older APIs reject unknown terminal kinds, including the attached report.
+        return job.SupportsBlocked
+            ? note with { Kind = "blocked", Message = reason }
+            : note with { Kind = "failed", Message = $"Blocked: {reason}" };
     }
 
     internal async Task ExecuteAsync(Active active, RunnerJob job, RunnerProfile profile)
@@ -353,6 +369,11 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 {
                     failure = ex.Message;
                 }
+                catch (AgencyAcpException ex)
+                {
+                    Console.Error.WriteLine($"ACP execution failed: {ex.Message} ({ex.InnerException?.GetType().Name ?? ex.GetType().Name})");
+                    failure = ex.Message;
+                }
                 catch (Exception ex) when (ex is Win32Exception or IOException or UnauthorizedAccessException or ArgumentException or
                     InvalidOperationException or JsonException or HttpRequestException or ModelContextProtocol.McpException or
                     TimeoutException or OperationCanceledException)
@@ -393,6 +414,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     report = $"## Run failed\n\n{failure}\n\nRunner diagnostic for `{job.Attempt.RunId}`. " +
                         $"No final Copilot report was received. {advice}" + broker?.ActionSummary();
                 }
+                var blocker = execute == null && failure == null ? AgencyAcp.BlockedReason(report) : null;
                 if (cleanupFailed) report = $"> {cleanupWarning}\n\n{report}";
                 var local = Path.Combine(scratch ? ScratchReports : root, $"{job.Attempt.RunId}.md");
                 try
@@ -407,10 +429,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                     Console.Error.WriteLine($"Report save failed: {ex.Message}");
                     return new("failed", "Could not save the local report. Check the runner console and data directory.");
                 }
-                if (scratch) return failure == null
-                    ? new("completed", "Report saved locally on the runner. No report uploaded.")
-                    : new("failed", "Scratch execution failed. Review the local report on the runner.");
-                var result = FinalReport(report, failure);
+                var result = TaskReport(job, report, failure, blocker);
                 return result.Kind == "completed" && broker?.PassedChecks() is { Length: > 0 } checks
                     ? result with { PassedChecks = checks } : result;
             }

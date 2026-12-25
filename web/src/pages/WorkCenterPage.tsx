@@ -257,6 +257,7 @@ export const WorkCenterPage: React.FC = () => {
         run.id.toLowerCase().includes(q) ||
         (task?.objective ?? '').toLowerCase().includes(q) ||
         (run.output ?? '').toLowerCase().includes(q) ||
+        (run.errorMessage ?? '').toLowerCase().includes(q) ||
         (agent?.name ?? '').toLowerCase().includes(q)
       );
     });
@@ -934,6 +935,7 @@ export const WorkCenterPage: React.FC = () => {
                 >
                   <option value="all">All outcomes</option>
                   <option value="completed">Completed</option>
+                  <option value="blocked">Blocked</option>
                   <option value="failed">Failed</option>
                   <option value="interrupted">Interrupted</option>
                   <option value="cancelled">Cancelled</option>

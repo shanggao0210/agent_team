@@ -43,6 +43,7 @@ function ArtifactPreview({ artifact }: { artifact: ArtifactRecord }) {
 }
 
 function nextStep(run: RunRecord, offline: boolean) {
+  if (run.state === 'blocked') return 'Review the report and resolve the blocker before retrying.';
   if (run.state === 'interrupted') return 'Check the device for partial changes before retrying. The previous attempt may have executed.';
   if (offline) return 'Reconnect the runner in Execution Environments and check its status before retrying.';
   if (/rate limit|429|too many requests/i.test(run.errorMessage ?? '')) return 'Wait for the service rate limit to reset, then retry. Reduce the batch size if it happens again.';
@@ -117,7 +118,8 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const [copiedArtId, setCopiedArtId] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState('');
-  const needsRetry = run.state === 'failed' || run.state === 'interrupted';
+  const blocked = run.state === 'blocked';
+  const needsRetry = blocked || run.state === 'failed' || run.state === 'interrupted';
 
   const task = tasks.find((t) => t.id === run.taskId);
   const agent = agents.find((a) => a.id === run.agentId);
@@ -307,14 +309,16 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
         </div>
 
         {(needsRetry || run.errorMessage) && (
-          <div className="banner banner-danger run-failure" role="alert">
+          <div className={`banner ${blocked ? 'banner-warning' : 'banner-danger'} run-failure`} role="alert">
             <div>
-              <strong>{run.state === 'interrupted' ? 'Interrupted' : 'Failure cause'}:</strong>{' '}
+              <strong>{blocked ? 'Blocked' : run.state === 'interrupted' ? 'Interrupted' : 'Failure cause'}:</strong>{' '}
               {run.errorMessage || 'No error message was recorded.'}
               {needsRetry && <p><strong>Next steps:</strong> {nextStep(run, runtime?.connectivity === 'offline')}</p>}
             </div>
             <div className="row">
-              <button type="button" className="btn btn-sm" onClick={() => setActiveTab('logs')}>View logs</button>
+              {blocked && deliverableArtifacts.length > 0
+                ? <button type="button" className="btn btn-sm" onClick={() => setActiveTab('artifacts')}>View report</button>
+                : <button type="button" className="btn btn-sm" onClick={() => setActiveTab('logs')}>View logs</button>}
               {needsRetry && retryButton}
             </div>
           </div>

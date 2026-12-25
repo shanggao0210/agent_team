@@ -594,7 +594,7 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
                 RunId = runId, LogLine = note.Message, Event = NewEvent(runId, note.Kind, rtId, note.Message, [])
             }, ct));
             await client.OpenAsync(workingDir, [], ct);
-            var result = await client.PromptAsync($"{prompt}\n{ctx.MemoryContext}", ct);
+            var result = await client.PromptAsync($"{prompt}\n{ctx.MemoryContext}\n{AgencyAcp.OutcomeInstruction}", ct);
             return (result, 0, []);
         }
 
@@ -682,11 +682,11 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
             await EmitArtifactFromFileAsync(ctx, filePath, isPrimaryDeliverable: true, ct);
         }
 
-        // Always persist a standalone Markdown output artifact when the run succeeded with substantive output
-        // and no custom deliverable file was already written into stagingDir
-        if (exitCode == 0 && !string.IsNullOrWhiteSpace(standaloneOutput) && customDeliverables.Count == 0)
+        var blocker = ctx.Runtime.ExecutionProtocol == "acp" && exitCode == 0
+            ? AgencyAcp.BlockedReason(standaloneOutput) : null;
+        if (exitCode == 0 && !string.IsNullOrWhiteSpace(standaloneOutput) && (customDeliverables.Count == 0 || blocker != null))
         {
-            var outputFileName = InferStandaloneOutputFileName(ctx.Task);
+            var outputFileName = blocker == null ? InferStandaloneOutputFileName(ctx.Task) : $"{runId}-blocked.md";
             var outputArtId = $"art-{Guid.NewGuid().ToString("N")[..8]}";
             var outputBytes = Encoding.UTF8.GetByteCount(standaloneOutput);
 
@@ -716,7 +716,20 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         if (File.Exists(usagePath))
             await EmitArtifactFromFileAsync(ctx, usagePath, isPrimaryDeliverable: false, ct);
 
-        if (exitCode == 0)
+        if (blocker != null)
+        {
+            await ctx.OnProgressAsync(new RunProgressUpdate
+            {
+                RunId = runId,
+                NextRunState = "blocked",
+                NextAgentExecutionState = "idle",
+                EndedAt = UtcNow(),
+                ErrorMessage = blocker,
+                LogLine = $"[{rtId}] Blocked: {blocker}",
+                Event = NewEvent(runId, "blocked", rtId, blocker, new() { ["stopReason"] = "end_turn" })
+            }, ct);
+        }
+        else if (exitCode == 0)
         {
             var outputSummary = !string.IsNullOrWhiteSpace(standaloneOutput)
                 ? BuildConciseSummary(standaloneOutput, 900)
@@ -756,12 +769,15 @@ public sealed partial class LocalPcRuntimeAdapter : IRuntimeAdapter
         }
     }
 
-    public static async Task EnsureStoppedAsync(Process process)
+    public static Task EnsureStoppedAsync(Process process) => EnsureStoppedAsync(process, CancellationToken.None);
+
+    internal static async Task<bool> EnsureStoppedAsync(Process process, CancellationToken ct)
     {
-        if (process.HasExited) return;
+        if (process.HasExited) return false;
         try { process.Kill(entireProcessTree: true); }
-        catch (InvalidOperationException) when (process.HasExited) { return; }
-        await process.WaitForExitAsync(CancellationToken.None);
+        catch (InvalidOperationException) when (process.HasExited) { return false; }
+        await process.WaitForExitAsync(ct);
+        return true;
     }
 
     private async Task<string?> HandleJsonlLineAsync(

@@ -99,7 +99,7 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
             Publish only if requested. For create_pr supply pullRequest with a specific title and description.
             For mcp pass tool "server/name" and arguments per schema. Never repeat a successful write.
             Return a standalone Markdown report with actual results and blockers, not a proposed operation.
-            """ + "\n" + broker?.Describe(), catalog.Context(_managed));
+            """ + "\n" + AgencyAcp.OutcomeInstruction + "\n" + broker?.Describe(), catalog.Context(_managed));
         var budget = RunnerActions.TurnsPerRepository * (job.Repositories?.Length ?? 1);
         var reads = 0;
         async Task<string> Perform(string request, CancellationToken token)

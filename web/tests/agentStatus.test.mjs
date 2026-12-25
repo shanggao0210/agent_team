@@ -77,6 +77,18 @@ test('a failure is historical, even when the agent is idle or the runner is offl
   assert.deepEqual(agentIndicators(offline.agentStatuses.a, true), ['offline', 'failed']);
 });
 
+test('a blocked run counts as undelivered, not a failure or an occupied agent', () => {
+  const blocked = { ...failed, state: 'blocked', artifacts: [] };
+  const team = getTeamStatus([agent], [runner], [blocked]);
+  assert.deepEqual(team.availableAgents, [agent]);
+  assert.deepEqual(agentIndicators(team.agentStatuses.a, true), ['available', 'last_blocked']);
+  const perf = computeAgentPerformance(agent, [blocked, { ...blocked, state: 'completed' }]);
+  assert.equal(perf.deliveryRate, 50);
+  assert.equal(perf.blockedRuns, 1);
+  assert.equal(perf.failedRuns, 0);
+  assert.equal(perf.activeRuns, 0);
+});
+
 test('the latest finished run supersedes stale failure state regardless of snapshot order', () => {
   const completed = { ...failed, state: 'completed', startedAt: '2026-04-01T08:00:00Z', endedAt: '2026-04-01T09:15:00Z' };
   const stale = { ...agent, executionState: 'failed' };

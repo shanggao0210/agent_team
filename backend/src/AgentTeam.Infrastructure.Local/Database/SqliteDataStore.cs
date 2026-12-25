@@ -145,7 +145,7 @@ public sealed class SqliteDataStore : IDataStore
                 'run', json_set(r.payload, '$.logs', json('[]'), '$.events', json('[]')))
             FROM runs r JOIN tasks t ON t.id = r.payload ->> 'taskId'
             WHERE r.payload ->> 'agentId' = $id AND t.payload ->> 'agentId' = $id
-                AND r.payload ->> 'state' IN ('completed', 'failed', 'cancelled', 'interrupted')
+                AND r.payload ->> 'state' IN ('completed', 'blocked', 'failed', 'cancelled', 'interrupted')
             ORDER BY r.started_at DESC;
             """, ct, id);
 

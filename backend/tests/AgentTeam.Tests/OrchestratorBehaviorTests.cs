@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text;
 using AgentTeam.Api;
 using AgentTeam.Api.Endpoints;
+using AgentTeam.Core.Contracts;
 using AgentTeam.Core.Models;
 using AgentTeam.Core.Options;
 using AgentTeam.Core.Services;
@@ -475,6 +476,7 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         var app = builder.Build();
         var api = app.MapGroup("/api");
         api.MapWorkspaceEndpoints();
+        api.MapRuntimeEndpoints();
         api.MapScheduleEndpoints();
         api.MapTaskAndRunEndpoints();
         return app;
@@ -648,6 +650,93 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         Assert.Equal(DeleteAgentResult.Deleted, await reopened.DeleteAgentAsync(id));
         Assert.Null(await store.GetNotebookAsync(id, default));
         Assert.False(await store.TrySaveNotebookAsync(id, new(), "", default));
+    }
+
+    [Fact]
+    public async Task Direct_Acp_Blocked_Turn_Preserves_The_Explanation_Alongside_Partial_Deliverables()
+    {
+        var (orch, _) = await CreateOrchestratorAsync();
+        var snapshot = await orch.GetSnapshotAsync();
+        var run = snapshot.Runs.First(r => r.RuntimeType == "local_pc");
+        var task = snapshot.Tasks.Single(t => t.Id == run.TaskId);
+        var agent = snapshot.Agents.Single(a => a.Id == run.AgentId) with { AllowedTools = ["fs_write"] };
+        var runtime = snapshot.Runtimes.Single(r => r.Id == run.RuntimeId) with
+        {
+            ExecutionProtocol = "acp", LauncherCommand = "node direct.cjs", McpPolicy = "explicit_only"
+        };
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "direct.cjs"), """
+            const emit = m => console.log(JSON.stringify({jsonrpc:'2.0', ...m}));
+            require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+              const {id,method,params} = JSON.parse(line);
+              if (method === 'initialize') return emit({id,result:{protocolVersion:1}});
+              if (method === 'session/new') return emit({id,result:{sessionId:'local'}});
+              if (!params.prompt[0].text.includes('## Blocked:')) process.exit(1);
+              require('node:fs').writeFileSync(require('node:path').join(process.env.AGENT_TEAM_ARTIFACT_DIR,'partial.md'),'Draft');
+              emit({method:'session/update',params:{sessionId:'local',update:{sessionUpdate:'agent_message_chunk',
+                content:{type:'text',text:'## Blocked: missing approval\n\nOnly a draft was prepared.'}}}});
+              emit({id,result:{stopReason:'end_turn'}});
+            });
+            """);
+        var adapter = new LocalPcRuntimeAdapter(Options.Create(new RunnerOptions { ExecutionMode = RunnerExecutionMode.AgencyCopilot }),
+            Options.Create(new LocalResourceOptions { DataDirectory = _tempDir }), NullLogger<LocalPcRuntimeAdapter>.Instance);
+        var updates = new List<RunProgressUpdate>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await adapter.StartRunAsync(new(run, task, agent, runtime,
+            (update, _) => { updates.Add(update); return Task.CompletedTask; }, _tempDir), timeout.Token);
+        Assert.Equal("blocked", updates[^1].NextRunState);
+        Assert.Equal("idle", updates[^1].NextAgentExecutionState);
+        Assert.Equal("missing approval", updates[^1].ErrorMessage);
+        Assert.Contains(updates, u => u.NewArtifact?.Name == "partial.md");
+        Assert.Contains(updates, u => u.NewArtifact?.Content.Contains("Only a draft was prepared.") == true);
+    }
+
+    [Fact]
+    public async Task Acp_Blocked_Report_Is_Terminal_Retryable_And_Breaks_Consecutive_Successes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = Profile with { SupportsMemory = true, ExecutionProtocol = "acp" };
+        var (device, request) = await EnrollAsync(orch, profile);
+        async Task<RunnerJob> Claim()
+        {
+            clock.Now = clock.Now.AddMinutes(1);
+            Assert.True((await orch.StartTaskAsync(request)).Ok);
+            return (await orch.PulseAsync(device.RuntimeId, new(profile, [], true), default))!.Job!;
+        }
+        for (var i = 0; i < 2; i++)
+        {
+            var success = await Claim();
+            Assert.NotNull(await orch.ReportAsync(device.RuntimeId, new(success.Attempt, 1,
+                [new("started", "Ready"), new("completed", "Done", "Report")]), default));
+        }
+        Assert.True(Assert.Single((await orch.GetNotebookAsync(request.AgentId))!.Lessons).Automatic);
+
+        var job = await Claim();
+        const string report = "## Blocked: missing project access\r\n\r\nNo changes made.\r\npassword=synthetic";
+        var note = Worker.TaskReport(job, report, null, AgencyAcp.BlockedReason(report));
+        var batch = new RunnerBatch(job.Attempt, 1, [new("started", "Ready"), note]);
+        Assert.Null(await orch.ReportAsync(device.RuntimeId, batch with { Notes = [new("started", "Ready"), note with { Report = null }] }, default));
+        Assert.Equal(2, (await orch.ReportAsync(device.RuntimeId, batch, default))!.Sequence);
+        Assert.Equal(2, (await orch.ReportAsync(device.RuntimeId, batch, default))!.Sequence);
+        var run = (await store.GetRunAsync(job.Attempt.RunId))!;
+        Assert.Equal("blocked", run.State);
+        Assert.Equal("blocked", run.Events[^1].Type);
+        Assert.NotNull(run.EndedAt);
+        Assert.Equal("missing project access", run.ErrorMessage);
+        Assert.Null(run.Output);
+        var artifact = Assert.Single(run.Artifacts);
+        Assert.Contains("No changes made.", artifact.Content);
+        Assert.DoesNotContain("synthetic", artifact.Content);
+        var agent = (await store.GetAgentAsync(request.AgentId))!;
+        Assert.Equal("idle", agent.ExecutionState);
+        Assert.Null(agent.CurrentTaskId);
+        var notebook = (await orch.GetNotebookAsync(agent.Id))!;
+        Assert.Empty(notebook.Lessons);
+        Assert.Contains(notebook.Entries, m => m.Id == $"run:{run.Id}" && m.Text.Contains("missing project access"));
+        Assert.False((await orch.CancelRunAsync(run.Id)).Ok);
+        Assert.True(await orch.MarkStandupReadAsync(run.Id, "result", null));
+        Assert.True((await orch.RetryRunAsync(run.Id)).Ok);
     }
 
     [Fact]
@@ -940,6 +1029,60 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         var expiring = await orch.InviteDeviceAsync(new("Another box", "devbox"), default);
         clock.Now = expiring.ExpiresAt;
         Assert.Null(await orch.PairDeviceAsync(expiring.Code, Profile, default));
+    }
+
+    [Fact]
+    public async Task Hosted_Runner_Removal_Requires_Expiry_Or_Revocation_And_Survives_Restart()
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        await using var app = BuildWorkspaceApi(orch, store);
+        await app.StartAsync();
+        using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single() + "/api/runtimes/") };
+        var invite = await orch.InviteDeviceAsync(new("Laptop", "local_pc"), default);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync(invite.RuntimeId)).StatusCode);
+        var box = await orch.InviteDeviceAsync(new("Box", "devbox"), default);
+        var grant = (await orch.PairDeviceAsync(box.Code, Profile, default))!;
+        var id = grant.RuntimeId;
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync(id)).StatusCode);
+        await orch.ManageDeviceAsync(id, "approve", grant.Fingerprint, default);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync(id)).StatusCode);
+        await orch.ManageDeviceAsync(id, "disable", null, default);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.DeleteAsync(id)).StatusCode);
+        await orch.ManageDeviceAsync(id, "revoke", null, default);
+        clock.Now = invite.ExpiresAt;
+        await orch.ReconcileDevicesAsync(default);
+        Assert.Equal(HttpStatusCode.OK, (await client.DeleteAsync(invite.RuntimeId)).StatusCode);
+        Assert.Equal("revoked", (await store.GetRuntimeAsync(id))!.Device!.Status);
+        Assert.Equal(HttpStatusCode.OK, (await client.DeleteAsync(id)).StatusCode);
+        var (restarted, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var snapshot = await restarted.GetSnapshotAsync();
+        Assert.DoesNotContain(snapshot.Runtimes, r => r.Id == id || r.Id == invite.RuntimeId);
+        Assert.Contains(snapshot.AuditEvents, e => e.TargetId == id && e.Action == "runtime.unregistered");
+        Assert.False(await restarted.AuthenticateDeviceAsync(id, grant.Token, default));
+    }
+
+    [Fact]
+    public async Task Revoked_Runner_Removal_Protects_Agents_And_Schedules_But_Keeps_Run_History()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var (grant, task) = await EnrollAsync(orch, Profile);
+        var id = grant.RuntimeId;
+        var schedule = await orch.CreateScheduleAsync(new()
+        {
+            Name = "Daily review", AgentId = task.AgentId, RuntimeId = id, Workspace = task.Workspace,
+            Objective = task.Objective, Frequency = "daily", RunAt = "09:00"
+        });
+        var run = (await orch.StartTaskAsync(task)).Run!;
+        await orch.ManageDeviceAsync(id, "revoke", null, default);
+        Assert.Contains("Analyst", (await orch.UnregisterRuntimeAsync(id)).Error);
+        await orch.SetAgentLifecycleAsync(task.AgentId, "archived");
+        Assert.Contains(schedule.Name, (await orch.UnregisterRuntimeAsync(id)).Error);
+        await orch.DeleteScheduleAsync(schedule.Id);
+        Assert.True((await orch.UnregisterRuntimeAsync(id)).Ok);
+        Assert.Null(await store.GetRuntimeAsync(id));
+        Assert.Equal(id, (await store.GetRunAsync(run.Id))!.RuntimeId);
+        Assert.NotNull(await store.GetTaskAsync(run.TaskId));
     }
 
     [Fact]

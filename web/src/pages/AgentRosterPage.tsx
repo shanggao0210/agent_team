@@ -36,7 +36,7 @@ import { computeAgentPerformance, formatRelative } from '../utils/performance';
 
 type RosterSortKey = 'performance' | 'deliverables' | 'speed' | 'name';
 const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 'blocked', 'cancelling',
-  'online', 'offline', 'unknown', 'unready', 'failed', 'interrupted'] as const;
+  'online', 'offline', 'unknown', 'unready', 'failed', 'last_blocked', 'interrupted'] as const;
 
 export const AgentRosterPage: React.FC = () => {
   const {
@@ -374,7 +374,7 @@ export const AgentRosterPage: React.FC = () => {
                   </div>
 
                   <div className="roster-metrics" aria-label={`${agent.name} performance`}>
-                    <span title={`${perf.completedRuns} completed · ${perf.failedRuns} failed or interrupted`}>
+                    <span title={`${perf.completedRuns} completed · ${perf.blockedRuns} blocked · ${perf.failedRuns} failed or interrupted`}>
                       <strong>{perf.deliveryRate === null ? '—' : `${perf.deliveryRate}%`}</strong> success
                     </span>
                     <span><strong>{perf.totalRuns}</strong> {perf.totalRuns === 1 ? 'run' : 'runs'}</span>

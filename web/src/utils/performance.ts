@@ -53,7 +53,7 @@ export interface AgentStatus {
   lifecycle: AgentLifecycle;
   connectivity: RuntimeConnectivity;
   activity?: ActiveRunState | 'approval' | 'blocked' | 'available' | 'unready';
-  lastIssue?: 'failed' | 'interrupted';
+  lastIssue?: 'failed' | 'interrupted' | 'last_blocked';
   activeRun?: RunRecord;
   lastFinished?: RunRecord;
 }
@@ -77,6 +77,7 @@ export function getAgentStatus(
   }
   const outcome = lastFinished?.state ?? executionState;
   if (outcome === 'failed' || outcome === 'interrupted') status.lastIssue = outcome;
+  if (lastFinished?.state === 'blocked') status.lastIssue = 'last_blocked';
   return status;
 }
 
@@ -117,10 +118,11 @@ export type PerformanceStanding =
 export interface AgentPerformance {
   totalRuns: number;
   completedRuns: number;
+  blockedRuns: number;
   failedRuns: number;
   cancelledRuns: number;
   activeRuns: number;
-  deliveryRate: number | null; // 0-100, null when no terminal completed/failed runs
+  deliveryRate: number | null; // 0-100, excluding active and cancelled runs
   avgDurationMs: number | null;
   artifactsDelivered: number;
   avgRating: number | null; // 1-5
@@ -159,13 +161,14 @@ export function computeAgentPerformance(
   const agentRuns = allRuns.filter(r => r.agentId === agent.id);
 
   const completed = agentRuns.filter((r) => r.state === 'completed');
+  const blocked = agentRuns.filter((r) => r.state === 'blocked');
   const failed = agentRuns.filter((r) => r.state === 'failed' || r.state === 'interrupted');
   const cancelled = agentRuns.filter((r) => r.state === 'cancelled');
   const active = agentRuns.filter(
     (r) => r.state === 'queued' || r.state === 'running' || r.state === 'waiting' || r.state === 'cancelling'
   );
 
-  const decisiveCount = completed.length + failed.length;
+  const decisiveCount = completed.length + blocked.length + failed.length;
   const deliveryRate =
     decisiveCount > 0 ? Math.round((completed.length / decisiveCount) * 100) : null;
 
@@ -226,6 +229,9 @@ export function computeAgentPerformance(
     strengths.push(`Fast average turnaround (${formatDuration(avgDurationMs)} per task).`);
   }
 
+  if (blocked.length > 0) {
+    watchouts.push(`${blocked.length} blocked run${blocked.length > 1 ? 's' : ''} — review the reports before retrying.`);
+  }
   if (failed.length > 0) {
     watchouts.push(
       `${failed.length} failed run${failed.length > 1 ? 's' : ''} — inspect error logs or refine instructions/tool scope.`
@@ -241,6 +247,7 @@ export function computeAgentPerformance(
   return {
     totalRuns: agentRuns.length,
     completedRuns: completed.length,
+    blockedRuns: blocked.length,
     failedRuns: failed.length,
     cancelledRuns: cancelled.length,
     activeRuns: active.length,

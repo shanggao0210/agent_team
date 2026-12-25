@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -5,10 +6,31 @@ using AgentTeam.Core.Models;
 
 namespace AgentTeam.Infrastructure.Local.Runners;
 
+// Only fixed, shareable diagnostics belong here, never protocol frames or CLI stderr.
+public sealed class AgencyAcpException(string message, Exception? inner = null) : IOException(message, inner);
+
 // A single, sequential ACP connection. Never reconnect or replay a prompt after losing the agent.
 public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> progress) : IAsyncDisposable
 {
+    public const string OutcomeInstruction =
+        "Only if a blocker prevents completing the objective, start the report with '## Blocked: <short reason>' on its own line.";
+
+    public static string? BlockedReason(string report)
+    {
+        const string marker = "## Blocked:";
+        if (!report.StartsWith(marker, StringComparison.OrdinalIgnoreCase)) return null;
+        var safe = LocalPcRuntimeAdapter.RedactReport(report);
+        if (safe.StartsWith(marker, StringComparison.OrdinalIgnoreCase))
+        {
+            var lines = safe.AsSpan(marker.Length).EnumerateLines();
+            if (lines.MoveNext() && lines.Current.Trim() is { Length: > 0 and <= 512 } reason)
+                return reason.ToString();
+        }
+        return "Review the report for the blocker.";
+    }
+
     private readonly Process _process = new() { StartInfo = start };
+    private readonly CancellationTokenSource _stopDrain = new();
     private Task? _drain;
     private string? _session;
     private bool _completed;
@@ -23,7 +45,7 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
         _process.StartInfo.StandardInputEncoding = new UTF8Encoding(false);
         _process.StartInfo.StandardOutputEncoding = Encoding.UTF8;
         _process.Start();
-        _drain = _process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+        _drain = DrainAsync(_process.StandardError.BaseStream, _stopDrain.Token);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(60));
         try
@@ -118,7 +140,7 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
                 if (name.GetString() == "session/request_permission")
                 {
                     await SendAsync(new { jsonrpc = "2.0", id, result = new { outcome = new { outcome = "cancelled" } } }, ct);
-                    throw new InvalidOperationException("Unapproved ACP permission request. Use the runner gateway.");
+                    throw new AgencyAcpException("Unapproved ACP permission request. Use the runner gateway.");
                 }
                 await SendAsync(new { jsonrpc = "2.0", id, error = new { code = -32601, message = "Unsupported client method" } }, ct);
                 continue;
@@ -149,23 +171,77 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
         }
     }
 
+    private static async Task DrainAsync(Stream stderr, CancellationToken ct)
+    {
+        try { await stderr.CopyToAsync(Stream.Null, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            if (!ct.IsCancellationRequested)
+                Console.Error.WriteLine($"Agency ACP stderr read warning ({ex.GetType().Name}).");
+        }
+    }
+
+    private async Task WarnAsync(string detail)
+    {
+        var message = $"Agency ACP shutdown warning: {detail}";
+        Console.Error.WriteLine(message);
+        if (!_completed) return;
+        try { await progress(new("message", message)).WaitAsync(TimeSpan.FromSeconds(1)); }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException or TimeoutException
+            or HttpRequestException or System.Data.Common.DbException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not publish ACP shutdown warning ({ex.GetType().Name}).");
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         using var process = _process;
+        using var stopDrain = _stopDrain;
         if (_drain == null) return;
+        string? warning = null;
         try
         {
             if (_completed)
             {
-                process.StandardInput.Close();
-                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                if (process.ExitCode != 0) throw new IOException($"Agency ACP exited with code {process.ExitCode}.");
+                using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    process.StandardInput.Close();
+                    await process.WaitForExitAsync(grace.Token);
+                }
+                catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+                catch (IOException) { warning = "Could not close stdin cleanly."; }
             }
+
+            // A forced exit after end_turn is cleanup, not the agent's exit code.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var forced = await LocalPcRuntimeAdapter.EnsureStoppedAsync(process, deadline.Token);
+            if (_completed && forced)
+                warning = "Stopped the lingering process tree after the final response.";
+            else if (_completed && process.ExitCode != 0)
+                throw new AgencyAcpException($"Agency ACP exited with code {process.ExitCode}.");
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or OperationCanceledException or AggregateException)
+        {
+            const string message = "Could not confirm Agency ACP process termination. Check the runner before retrying.";
+            if (_completed) throw new AgencyAcpException(message, ex);
+            Console.Error.WriteLine($"{message} ({ex.GetType().Name})");
         }
         finally
         {
-            await LocalPcRuntimeAdapter.EnsureStoppedAsync(process);
-            await _drain.WaitAsync(TimeSpan.FromSeconds(3));
+            if (!_completed) process.StandardInput.BaseStream.Dispose();
+            process.StandardOutput.Dispose();
+            try { await _drain.WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (TimeoutException)
+            {
+                // Helpers can inherit the pipe even after Agency has exited.
+                stopDrain.Cancel();
+                warning = (warning == null ? "" : warning + " ") + "Closed a lingering stderr pipe.";
+            }
+            finally { process.StandardError.Dispose(); }
         }
+        if (warning != null) await WarnAsync(warning);
     }
 }

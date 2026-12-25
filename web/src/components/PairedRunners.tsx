@@ -1,10 +1,30 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Copy, X } from 'lucide-react';
-import { getToolLabel, toolOptions } from '../data/seed';
+import { Boxes, CloudCog, Copy, FlaskConical, Laptop, Radar, Server, Trash2, X } from 'lucide-react';
+import type { DeleteRuntimeApiResult } from '../api/client';
+import { getToolLabel, RUNTIME_TYPE_LABELS, toolOptions } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
-import type { DeviceAction, PairInvitation, PairRequest, RuntimeInstance } from '../types/domain';
+import type { DeviceAction, PairInvitation, PairRequest, RunnerDevice, RuntimeInstance, RuntimeType } from '../types/domain';
 import { reportSharingNotice } from '../utils/workspace';
 import { formatRelative, isRunnerReady } from '../utils/performance';
+
+type PairedRuntime = RuntimeInstance & { device: RunnerDevice };
+
+const runnerIcons = {
+  local_pc: Laptop,
+  devbox: CloudCog,
+  hosted_simulator: FlaskConical,
+  agenthive: Boxes,
+  scout: Radar,
+};
+
+export function RunnerTypeBadge({ type }: { type: RuntimeType }) {
+  const Icon = runnerIcons[type] ?? Server;
+  return (
+    <span className="runner-type" data-type={type}>
+      <Icon size={16} aria-hidden="true" /> {RUNTIME_TYPE_LABELS[type] ?? type}
+    </span>
+  );
+}
 
 export function Heartbeat({ runtime }: { runtime: RuntimeInstance }) {
   const [now, setNow] = useState(Date.now);
@@ -20,6 +40,59 @@ export function Heartbeat({ runtime }: { runtime: RuntimeInstance }) {
 
 function connected(runtime?: RuntimeInstance) {
   return !!runtime?.lastHeartbeatAt && isRunnerReady(runtime);
+}
+
+export function PairedRunnerHeader({ runtime, busyCount, busy, onRemove }: {
+  runtime: PairedRuntime;
+  busyCount: number;
+  busy: boolean;
+  onRemove: (id: string) => Promise<DeleteRuntimeApiResult>;
+}) {
+  const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState('');
+  const { device } = runtime;
+  const online = connected(runtime);
+  const removable = device.status === 'expired' || device.status === 'revoked';
+  const identity = `${runtime.name} (${RUNTIME_TYPE_LABELS[runtime.type]})`;
+  const label = device.status !== 'active' ? device.status[0].toUpperCase() + device.status.slice(1)
+    : !device.profile?.shareReports ? 'Update required'
+    : runtime.connectivity !== 'online' ? runtime.availabilityLabel : !online ? 'Not ready' : busyCount ? 'Busy' : 'Online';
+
+  async function remove() {
+    if (!window.confirm(`Remove ${identity} from Execution Environments? This cannot be undone. Run history and files on the device will be kept.`)) return;
+    setRemoving(true);
+    setError('');
+    try {
+      const result = await onRemove(runtime.id);
+      if (!result.ok) setError(result.error ?? `Could not remove ${identity}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `Could not remove ${identity}.`);
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="row-between">
+        <div className="row">
+          <RunnerTypeBadge type={runtime.type} />
+          <h3 className="card-title">{runtime.name}</h3>
+        </div>
+        <div className="row">
+          <span className={`badge ${online ? 'badge-success' : 'badge-neutral'}`}>{label}</span>
+          {removable && (
+            <button type="button" className="btn btn-danger btn-sm" disabled={busy || removing}
+              aria-label={`Remove ${identity}`} onClick={remove}>
+              <Trash2 size={14} aria-hidden="true" /> {removing ? 'Removing…' : 'Remove'}
+            </button>
+          )}
+        </div>
+      </div>
+      {error && <div className="banner banner-danger" role="alert">{error}</div>}
+      {!removable && <Heartbeat runtime={runtime} />}
+    </>
+  );
 }
 
 function RunnerCommand({ command }: { command: string }) {
@@ -76,7 +149,7 @@ function ProfileDependencies({ runtime }: { runtime: RuntimeInstance }) {
 }
 
 export function PairedRunners({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { runtimes, runs, runnerApi, refreshFromBackend, runtimeTypeLabels, onboarding, openOnboardWizard, isStale } = useAppStore();
+  const { runtimes, runs, runnerApi, deleteRuntime, refreshFromBackend, runtimeTypeLabels, onboarding, openOnboardWizard, isStale } = useAppStore();
   const [review, setReview] = useState(false);
   const [trackingId, setTrackingId] = useState<string>();
   const visible = open || !!trackingId;
@@ -96,7 +169,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   const actionFlags = discover ? ` --checks --git${access === 'edit' && publish ? ' --publish' : ''}` :
     actions === 'checks' ? ' --checks' : actions === 'profile' ? ` "--profile=${profilePath}"` : '';
   const slots = dedicated ? 1 : request.maxConcurrentRuns;
-  const devices = runtimes.filter((r) => r.device);
+  const devices = runtimes.filter((r): r is PairedRuntime => !!r.device);
   const selected = devices.find(r => r.id === (invitation?.runtimeId ?? trackingId));
   const status = selected?.device?.status;
   const ready = connected(selected);
@@ -221,20 +294,14 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
         {!visible && error && <div className="banner banner-danger" role="alert">{error}</div>}
         {!devices.length && <p className="muted">{isStale ? 'No paired devices at last sync.' : 'No devices paired yet.'}</p>}
         {devices.map((rt) => {
-          const device = rt.device!;
+          const device = rt.device;
           const profile = device.profile;
           const active = runs.filter(r => r.runtimeId === rt.id && !r.endedAt);
           const busyCount = active.filter(r => r.dispatch?.attemptId).length;
           const online = connected(rt);
-          const label = device.status !== 'active' ? device.status : !profile?.shareReports ? 'Update required' :
-            rt.connectivity !== 'online' ? rt.availabilityLabel : !online ? 'Not ready' : busyCount ? 'Busy' : 'Online';
           return (
             <article className="paired-device" key={rt.id}>
-              <div className="row-between">
-                <h3 className="card-title">{rt.name} · {runtimeTypeLabels[rt.type]}</h3>
-                <span className={`badge ${online ? 'badge-success' : 'badge-neutral'}`}>{label}</span>
-              </div>
-              <Heartbeat runtime={rt} />
+              <PairedRunnerHeader runtime={rt} busyCount={busyCount} busy={busy} onRemove={deleteRuntime} />
               {profile && (
                 <>
                   {device.status === 'active' && !profile.shareReports && <p className="banner banner-warning">{reportSharingNotice(false)}</p>}
@@ -259,7 +326,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 </>
               )}
               {device.status === 'invited' && <p>Waiting for pairing until {new Date(device.pairUntil).toLocaleTimeString()}. Lost your code? Revoke and start again.</p>}
-              <div className="row">
+              <div className="row runner-actions">
                 {(device.status === 'pending' || (device.status === 'active' && !online)) && (
                   <button className="btn btn-primary" disabled={busy} onClick={() => {
                     setTrackingId(rt.id);

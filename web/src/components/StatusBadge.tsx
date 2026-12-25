@@ -14,7 +14,7 @@ import { agentIndicators, indicators } from './agentIndicators';
 
 function Indicator({ kind, title }: { kind: keyof typeof indicators; title: string }) {
   const { label, Icon, tone } = indicators[kind];
-  const historical = kind === 'failed' || kind === 'interrupted';
+  const historical = kind === 'failed' || kind === 'interrupted' || kind === 'last_blocked';
   return (
     <span className={`agent-indicator ${historical ? 'last-run-issue' : 'badge'} badge-${tone}`} title={title}>
       <Icon size={12} aria-hidden="true" fill={kind === 'available' ? 'currentColor' : 'none'} /> {label}
@@ -56,6 +56,8 @@ export const RunStateBadge: React.FC<{ run: RunRecord }> = ({ run }) => {
           <XCircle size={12} aria-hidden="true" /> Failed
         </span>
       );
+    case 'blocked':
+      return <span className="badge badge-warning"><AlertCircle size={12} aria-hidden="true" /> Blocked</span>;
     case 'interrupted':
       return <span className="badge badge-warning"><AlertCircle size={12} /> Interrupted</span>;
     case 'cancelled':

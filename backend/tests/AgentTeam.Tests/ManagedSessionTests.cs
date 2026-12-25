@@ -93,6 +93,12 @@ public sealed class ManagedSessionTests
                 params:{sessionId,update:{sessionUpdate,content:{type:'text',text}}}});
               if (question === 'permission') return emit({id:43,method:'session/request_permission',params:{sessionId:'isolated'}});
               if (question === 'foreign') return update('agent_message_chunk','other answer','other');
+              if (question === 'linger') setTimeout(() => process.exit(3), 20000);
+              if (question === 'bad-exit') process.exitCode = 7;
+              if (question === 'held-stderr') {
+                require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'],
+                  {cwd:require('node:path').dirname(process.execPath), stdio:['ignore','ignore','inherit'], detached:true, windowsHide:true}).unref();
+              }
               update('agent_thought_chunk','private thought');
               update('agent_message_chunk','before tool');
               update('tool_call','private arguments');
@@ -106,6 +112,46 @@ public sealed class ManagedSessionTests
         info.ArgumentList.Clear();
         info.ArgumentList.Add(file);
         return new AgencyAcp(info, note => { observe(note); return Task.CompletedTask; });
+    }
+
+    [Fact]
+    public async Task Acp_Preserves_The_Last_Validated_Turn_Through_Slow_Shutdown()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var notes = new List<RunnerNote>();
+        async Task<string> Run(string scenario)
+        {
+            await using var client = ScriptedAcp(fixture, notes.Add);
+            await client.OpenAsync(fixture.Root, [], timeout.Token);
+            await client.PromptAsync("private draft", timeout.Token);
+            return await client.PromptAsync(scenario, timeout.Token);
+        }
+
+        Assert.Equal("turn 2: ready", await Run("ready"));
+        Assert.DoesNotContain(notes, n => n.Message.Contains("warning"));
+        Assert.Equal("turn 2: linger", await Run("linger"));
+        Assert.Contains(notes, n => n.Message.Contains("shutdown warning"));
+        Assert.Equal("turn 2: held-stderr", await Run("held-stderr").WaitAsync(TimeSpan.FromSeconds(8)));
+        Assert.Contains(notes, n => n.Message.Contains("stderr"));
+        Assert.All(notes, n => Assert.DoesNotContain("private", n.Message));
+    }
+
+    [Fact]
+    public async Task Acp_Rejects_A_Nonzero_Exit_And_Never_Falls_Back_To_An_Earlier_Turn()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<string> Run(string scenario)
+        {
+            await using var client = ScriptedAcp(fixture, _ => { });
+            await client.OpenAsync(fixture.Root, [], timeout.Token);
+            await client.PromptAsync("draft", timeout.Token);
+            return await client.PromptAsync(scenario, timeout.Token);
+        }
+
+        Assert.Contains("code 7", (await Assert.ThrowsAnyAsync<IOException>(() => Run("bad-exit"))).Message);
+        Assert.Contains("did not complete", (await Assert.ThrowsAsync<InvalidOperationException>(() => Run("partial"))).Message);
     }
 
     [Fact]
@@ -137,10 +183,35 @@ public sealed class ManagedSessionTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var client = ScriptedAcp(fixture, _ => { });
         await client.OpenAsync(fixture.Root, [], timeout.Token);
-        if (scenario == "foreign")
+        if (scenario == "permission")
+            Assert.Contains("Unapproved", (await Assert.ThrowsAsync<AgencyAcpException>(() => client.PromptAsync(scenario, timeout.Token))).Message);
+        else if (scenario == "foreign")
             await Assert.ThrowsAsync<IOException>(() => client.PromptAsync(scenario, timeout.Token));
         else
             await Assert.ThrowsAsync<InvalidOperationException>(() => client.PromptAsync(scenario, timeout.Token));
+    }
+
+    [Fact]
+    public void Acp_Blockers_Are_Explicit_Redacted_And_Compatible_With_Older_Apis()
+    {
+        const string report = "## Blocked: password=synthetic\n\nNo changes made.";
+        var blocker = AgencyAcp.BlockedReason(report);
+        Assert.NotNull(blocker);
+        var job = _job with { Workspace = "demo" };
+        var legacy = Worker.TaskReport(job, report, null, blocker);
+        Assert.Equal("failed", legacy.Kind);
+        Assert.StartsWith("Blocked:", legacy.Message);
+        Assert.DoesNotContain("synthetic", legacy.Message);
+        Assert.Contains("No changes made", legacy.Report);
+        var scratch = Worker.TaskReport(_job with { SupportsBlocked = true }, report, null, "private reason");
+        Assert.Equal("blocked", scratch.Kind);
+        Assert.Null(scratch.Report);
+        Assert.DoesNotContain("private", scratch.Message);
+        var failed = Worker.TaskReport(job with { SupportsBlocked = true }, report, "Tests failed.", blocker);
+        Assert.Equal("failed", failed.Kind);
+        Assert.Equal("Tests failed.", failed.Message);
+        Assert.Null(AgencyAcp.BlockedReason("## Done\n\n## Blocked: old issue resolved"));
+        Assert.Null(AgencyAcp.BlockedReason("> ## Blocked: quoted text"));
     }
 
     [Fact]

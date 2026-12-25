@@ -11,9 +11,8 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { RegisterLocalRunnerModal } from '../components/RegisterLocalRunnerModal';
-import { Heartbeat, PairedRunners } from '../components/PairedRunners';
+import { Heartbeat, PairedRunners, RunnerTypeBadge } from '../components/PairedRunners';
 import { ConnectivityBadge } from '../components/StatusBadge';
-import { RUNTIME_TYPE_LABELS } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 
 export const ExecutionEnvironmentsPage: React.FC = () => {
@@ -107,7 +106,8 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
             {notice && <p role="alert">{notice.text}</p>}
             {registered.some(r => r.type === 'hosted_simulator') ? (
               <div className="row">
-                <span role="status">{isStale ? 'Simulator registered at last sync' : 'Simulator added'}</span>
+                <RunnerTypeBadge type="hosted_simulator" />
+                <span role="status">{isStale ? 'Registered at last sync' : 'Registered'}</span>
                 {!connectionError && <button className="btn" onClick={openOnboardWizard}>{resume ? 'Resume onboarding' : 'Onboard Agent'}</button>}
               </div>
             ) : (
@@ -147,10 +147,10 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
         </div>
       )}
 
-      <section className="card" aria-label="Local PC Runners">
+      <section className="card" aria-label="Registered runners">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Local PC runners</h2>
+            <h2 className="card-title">Registered runners</h2>
             <p className="card-subtitle">
               {simulated ? 'Simulated tasks only. No real Copilot execution.'
                 : 'Copilot runs through Agency on the API machine, using each agent’s allowed tools.'}
@@ -187,10 +187,11 @@ export const ExecutionEnvironmentsPage: React.FC = () => {
               <article key={rt.id} className="workstation-card">
                 <div className="card-header" style={{ marginBottom: 0 }}>
                   <div>
-                    <h3 className="card-title">{rt.name}</h3>
-                    <p className="card-subtitle">
-                      {RUNTIME_TYPE_LABELS[rt.type]} · {simulated ? 'Simulated tasks' : rt.engine}
-                    </p>
+                    <div className="row">
+                      <RunnerTypeBadge type={rt.type} />
+                      <h3 className="card-title">{rt.name}</h3>
+                    </div>
+                    <p className="card-subtitle">{simulated ? 'Simulated tasks' : rt.engine}</p>
                   </div>
                   <ConnectivityBadge connectivity={rt.connectivity} />
                 </div>

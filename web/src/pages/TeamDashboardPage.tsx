@@ -145,12 +145,12 @@ export const TeamDashboardPage: React.FC = () => {
             });
           } else if (run.standupResultRead) {
             hasReadIssues = true;
-          } else if (run.state === 'failed' || run.state === 'interrupted') {
+          } else if (run.state === 'failed' || run.state === 'interrupted' || run.state === 'blocked') {
             issues.push({
-              id: `fail-${run.id}`,
-              tone: 'danger',
+              id: `${run.state}-${run.id}`,
+              tone: run.state === 'blocked' ? 'warn' : 'danger',
               readItem: 'result',
-              title: `${run.state === 'interrupted' ? 'Interrupted' : 'Failed'}: ${taskTitle}`,
+              title: `${run.state === 'blocked' ? 'Blocked' : run.state === 'interrupted' ? 'Interrupted' : 'Failed'}: ${taskTitle}`,
               detail: run.errorMessage || 'Run terminated with an error and requires investigation.',
               timestamp: run.endedAt ?? run.startedAt,
               runId: run.id,
@@ -195,7 +195,7 @@ export const TeamDashboardPage: React.FC = () => {
             id: `score-${agent.id}`,
             tone: 'warn',
             title: perf.standingLabel,
-            detail: `${perf.deliveryRate}% success across ${perf.completedRuns + perf.failedRuns} finished runs` +
+            detail: `${perf.deliveryRate}% success across ${perf.completedRuns + perf.blockedRuns + perf.failedRuns} finished runs` +
               (perf.avgRating === null ? '.' : ` · Average rating: ${perf.avgRating}/5.`),
           });
         }
@@ -226,9 +226,10 @@ export const TeamDashboardPage: React.FC = () => {
   // Part 2: Team-wide high-level performance metrics
   const teamMetrics = useMemo(() => {
     const completed = runs.filter((r) => r.state === 'completed');
+    const blocked = runs.filter((r) => r.state === 'blocked');
     const failed = runs.filter((r) => r.state === 'failed' || r.state === 'interrupted');
     const activeRuns = runs.filter((r) => isActiveRunState(r.state));
-    const decisive = completed.length + failed.length;
+    const decisive = completed.length + blocked.length + failed.length;
     const deliveryRate = decisive > 0 ? Math.round((completed.length / decisive) * 100) : null;
 
     const totalArtifacts = runs.reduce((sum, r) => sum + r.artifacts.length, 0);
@@ -259,6 +260,7 @@ export const TeamDashboardPage: React.FC = () => {
 
     return {
       completedCount: completed.length,
+      blockedCount: blocked.length,
       failedCount: failed.length,
       activeRunsCount: activeRuns.length,
       deliveryRate,
@@ -518,7 +520,7 @@ export const TeamDashboardPage: React.FC = () => {
               </div>
             )}
             <div className="muted">
-              {teamMetrics.completedCount} completed · {teamMetrics.failedCount} failed or interrupted
+              {teamMetrics.completedCount} completed · {teamMetrics.blockedCount} blocked · {teamMetrics.failedCount} failed or interrupted
             </div>
           </div>
 

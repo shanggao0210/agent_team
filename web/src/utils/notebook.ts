@@ -12,7 +12,7 @@ function successful(run: RunRecord) {
 }
 
 export function learningMetrics(runs: RunRecord[], tasks: TaskRecord[]) {
-  const completed = runs.filter(r => r.state === 'completed' || r.state === 'failed')
+  const completed = runs.filter(r => r.state === 'completed' || r.state === 'failed' || r.state === 'blocked')
     .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   const first = completed.filter(r => !r.retryOf);
   const rated = completed.filter(r => r.managerRating != null);
@@ -24,7 +24,7 @@ export function learningMetrics(runs: RunRecord[], tasks: TaskRecord[]) {
     const task = work.get(run.taskId);
     if (!task || task.agentId !== run.agentId || task.runtimeId !== run.runtimeId) continue;
     const key = JSON.stringify([run.agentId, run.agentVersion, lessonScope(task)]);
-    if (failed.has(key)) {
+    if (run.state !== 'blocked' && failed.has(key)) {
       comparisons++;
       if (run.state === 'failed') repeats++;
     }
@@ -56,7 +56,7 @@ function reflect(agent: AgentDefinition, runs: RunRecord[], owned: Map<string, T
   for (const run of runs) {
     const task = owned.get(run.taskId);
     if (!task || run.agentId !== agent.id || task.runtimeId !== run.runtimeId || !run.endedAt ||
-        !['completed', 'failed', 'cancelled', 'interrupted'].includes(run.state) || forgotten.includes(`run:${run.id}`)) continue;
+        !['completed', 'blocked', 'failed', 'cancelled', 'interrupted'].includes(run.state) || forgotten.includes(`run:${run.id}`)) continue;
     const key = lessonScope(task);
     if (!successful(run)) conflicts.set(key, Math.max(conflicts.get(key) ?? 0, Date.parse(run.reviewedAt ?? run.endedAt)));
     const age = now - Date.parse(run.endedAt);
@@ -107,7 +107,7 @@ export function demoNotebook(agent: AgentDefinition, runs: RunRecord[], tasks: T
     const task = owned.get(run.taskId);
     const id = `run:${run.id}`;
     if (!task || run.agentId !== agent.id || task.runtimeId !== run.runtimeId || retained.has(id) ||
-        !['completed', 'failed', 'cancelled', 'interrupted'].includes(run.state)) continue;
+        !['completed', 'blocked', 'failed', 'cancelled', 'interrupted'].includes(run.state)) continue;
     const details = task.workspace === '@scratch' ? 'Local-only run. Report contents are unavailable.' :
       [run.errorMessage, run.attentionNote, run.managerFeedback, run.output,
         run.artifacts.find(a => a.runId === run.id && !/(transcript\.md|usage\.json)$/i.test(a.name) &&

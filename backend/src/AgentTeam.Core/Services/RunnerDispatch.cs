@@ -160,7 +160,7 @@ public sealed partial class TaskOrchestratorService
         if (!await _dataStore.TryUpdateDispatchAsync(leased, run.Revision!, ct)) return null;
         return new(attempt, rt.Type, task.Workspace!, version.Name, version.Role, version.Version,
             version.Instructions, [.. version.AllowedTools], task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
-            task.Repositories, task.RepositoryBinding, memory);
+            task.Repositories, task.RepositoryBinding, memory, SupportsBlocked: true);
     }
 
     public async Task<RunnerReceipt?> ReportAsync(string id, RunnerBatch batch, CancellationToken ct)
@@ -185,12 +185,12 @@ public sealed partial class TaskOrchestratorService
             {
                 var note = batch.Notes[i];
                 if (updated.EndedAt != null || note is not { Message.Length: > 0 and <= RunnerNote.MaxMessageLength } ||
-                    note.Kind is not ("started" or "message" or "tool_called" or "completed" or "failed" or "cancelled" or "interrupted"))
+                    note.Kind is not ("started" or "message" or "tool_called") && !RunRecord.IsTerminal(note.Kind))
                     return null;
                 if (note.Kind == "cancelled" && run.State != "cancelling") return null;
-                if (note.Kind == "completed" && (updated.State == "waiting" || dispatch.Approval?.Approved == false)) return null;
-                if (note.Kind is "completed" or "failed" or "cancelled" or "interrupted" &&
-                    i != batch.Notes.Length - 1) return null;
+                var hasAnswer = note.Kind is "completed" or "blocked";
+                if (hasAnswer && (updated.State == "waiting" || dispatch.Approval?.Approved == false)) return null;
+                if (RunRecord.IsTerminal(note.Kind) && i != batch.Notes.Length - 1) return null;
                 if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
                 if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
                 if (dispatch.LocalReportOnly && note.Report != null) return null;
@@ -204,9 +204,9 @@ public sealed partial class TaskOrchestratorService
                     if (version == null || checks.Except(version.AllowedTools).Any()) return null;
                     updated = updated with { PassedChecks = checks.Order(StringComparer.Ordinal).ToArray() };
                 }
-                if (!dispatch.LocalReportOnly && (note.Kind == "completed" || note.Report != null))
+                if (!dispatch.LocalReportOnly && (hasAnswer || note.Report != null))
                 {
-                    if (note.Kind is not ("completed" or "failed") || updated.Dispatch!.Sequence == 0 ||
+                    if ((!hasAnswer && note.Kind != "failed") || updated.Dispatch!.Sequence == 0 ||
                         !profile.ShareReports || string.IsNullOrWhiteSpace(note.Report) ||
                         Encoding.UTF8.GetByteCount(note.Report) > RunnerNote.MaxReportBytes) return null;
                     var artifactId = $"report-{dispatch.AttemptId}";
@@ -234,7 +234,7 @@ public sealed partial class TaskOrchestratorService
     private RunRecord AppendEvent(RunRecord run, string kind, string text)
     {
         var now = _clock.GetUtcNow().ToString("O");
-        var terminal = kind is "completed" or "failed" or "interrupted" or "cancelled";
+        var terminal = RunRecord.IsTerminal(kind);
         var state = terminal ? kind : kind switch
         {
             "started" when run.State != "cancelling" => "running",
@@ -247,7 +247,7 @@ public sealed partial class TaskOrchestratorService
         {
             State = state, EndedAt = terminal ? now : null,
             Dispatch = terminal || state == "cancelling" ? run.Dispatch! with { Approval = null } : run.Dispatch,
-            ErrorMessage = state is "failed" or "interrupted" ? text : null,
+            ErrorMessage = state is "failed" or "interrupted" or "blocked" ? text : null,
             Output = state == "completed" ? text : null,
             Logs = [.. run.Logs, $"[{now}] [{run.RuntimeId}] {text}"],
             Events = [.. run.Events, new RunEvent
@@ -276,7 +276,7 @@ public sealed partial class TaskOrchestratorService
         {
             "queued" or "waiting" => "waiting",
             "interrupted" or "failed" => "failed",
-            "completed" or "cancelled" => "idle",
+            "completed" or "blocked" or "cancelled" => "idle",
             _ => "running"
         };
         if (agent.CurrentTaskId != run.TaskId || (run.EndedAt is null && state == agent.ExecutionState)) return;

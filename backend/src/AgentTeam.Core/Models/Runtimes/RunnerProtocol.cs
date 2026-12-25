@@ -133,7 +133,8 @@ public sealed record ApprovalReply(bool? Approved);
 public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool RequestWork);
 public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
-    string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null);
+    string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null,
+    bool SupportsBlocked = false);
 public sealed record RunnerQuestion(string Id, string Context);
 public sealed record RunnerAnswer(string Id, string? Text);
 public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job, RunnerQuestion? Question = null);

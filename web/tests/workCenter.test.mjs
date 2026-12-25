@@ -27,7 +27,7 @@ test('automatic lessons require consecutive matching outcomes, not retries or an
   assert.doesNotMatch(demoNotebook(agent, prior, tasks).lessons[0].text, /Not a trusted/);
   for (const changes of [{ repositoryBinding: 'other' }, { objective: 'Release notes' }, { runtimeId: 'other' }])
     assert.deepEqual(recall(prior, changes), []);
-  for (const changes of [{ state: 'failed' }, { retryOf: 'run-a' }, { managerRating: 2 }, { agentVersion: 2 },
+  for (const changes of [{ state: 'failed' }, { state: 'blocked' }, { retryOf: 'run-a' }, { managerRating: 2 }, { agentVersion: 2 },
     { passedChecks: ['run_lint'] }, { managerFeedback: 'Wrong version' }])
     assert.deepEqual(recall([...prior, { ...runs[2], ...changes }]), []);
   const view = demoNotebook(agent, prior, tasks);
@@ -130,12 +130,50 @@ test('managed grants survive removing native access and display their access lev
   assert.match(workspaceLabel({ workspace: '@scratch' }), /local report only/);
 });
 
-test('assignments default to scratch without native grants and schedule edits preserve the sharing choice', async t => {
+async function componentServer(t) {
   const vite = await createServer({
     root: fileURLToPath(new URL('..', import.meta.url)), configFile: false,
     server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true },
   });
   t.after(() => vite.close());
+  return vite;
+}
+
+test('runner headers distinguish device type from status and only offer removal after expiry or revocation', async t => {
+  const vite = await componentServer(t);
+  const { PairedRunnerHeader } = await vite.ssrLoadModule('/src/components/PairedRunners.tsx');
+  const header = (status, type, busy = false) => renderToStaticMarkup(createElement(PairedRunnerHeader, {
+    runtime: { name: 'Engineering', type, device: { status }, connectivity: 'offline' },
+    busyCount: 0, busy, onRemove() {},
+  }));
+  const expired = header('expired', 'local_pc');
+  assert.match(expired, /Local PC/);
+  assert.match(expired, /Expired/);
+  assert.match(expired, /aria-label="Remove Engineering \(Local PC\)"/);
+  assert.doesNotMatch(expired, /Last heartbeat/);
+  const revoked = header('revoked', 'devbox', true);
+  assert.match(revoked, /Dev Box/);
+  assert.match(revoked, /Revoked/);
+  assert.match(revoked, /<button[^>]*disabled/);
+  for (const status of ['invited', 'pending', 'active', 'disabled']) {
+    assert.doesNotMatch(header(status, 'devbox'), /Remove/);
+  }
+});
+
+test('Work Center shows a blocked outcome and retains it as non-successful history', async t => {
+  const vite = await componentServer(t);
+  const { RunStateBadge } = await vite.ssrLoadModule('/src/components/StatusBadge.tsx');
+  const task = { id: 't', agentId: 'a', runtimeId: 'pc', objective: 'Prepare release' };
+  const run = { ...task, id: 'r', taskId: task.id, state: 'blocked', errorMessage: 'Missing access', artifacts: [] };
+  const markup = renderToStaticMarkup(createElement(RunStateBadge, { run }));
+  assert.match(markup, /Blocked/);
+  assert.doesNotMatch(markup, /Failed|Completed/);
+  assert.match(demoNotebook({ id: 'a' }, [run], [task]).entries[0].text, /blocked: Prepare release\nMissing access/);
+  assert.equal(learningMetrics([run], [task]).first, '0% (0/1)');
+});
+
+test('assignments default to scratch without native grants and schedule edits preserve the sharing choice', async t => {
+  const vite = await componentServer(t);
   const { WorkspacePicker } = await vite.ssrLoadModule('/src/components/WorkspacePicker.tsx');
   const read = `mcp:boards:lookup:read:${'A'.repeat(64)}`;
   const runtime = managedTools => ({

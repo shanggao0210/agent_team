@@ -23,6 +23,7 @@ export const indicators = {
   blocked: { label: 'Blocked', Icon: AlertTriangle, tone: 'danger' },
   cancelling: { label: 'Cancelling', Icon: Square, tone: 'neutral' },
   failed: { label: 'Last run failed', Icon: CircleX, tone: 'danger' },
+  last_blocked: { label: 'Last run blocked', Icon: AlertTriangle, tone: 'warning' },
   interrupted: { label: 'Last run interrupted', Icon: AlertTriangle, tone: 'warning' },
 } satisfies Record<Indicator, { label: string; Icon: LucideIcon; tone: string }>;
 

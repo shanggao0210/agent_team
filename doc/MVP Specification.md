@@ -25,7 +25,7 @@ Deliver a usable, polished **browser-based personal Agent Team control panel**: 
 | Agent Roster | Status and runner, success rate, runs, rating, current or last task | Assign work, ask about history, manage memory in agent details, manage agents or onboard in four steps |
 | Work Center | Task list, schedules, state, assignee, runtime, run history | Start, schedule, inspect, cancel |
 | Run Detail | Live event timeline, logs, artifact links, memory references | Understand real progress and trace prior evidence |
-| Execution Environments | Runner status, heartbeat age, permissions and troubleshooting | Register, pair, inspect or reconnect a runner |
+| Execution Environments | Runner type and icon, status, heartbeat age, permissions and troubleshooting | Register, pair, inspect or reconnect a runner; remove expired invitations or revoked runners without deleting run history |
 
 Deliver as a browser-based, desktop-first web application (not a native desktop app) with an accessible modern visual system, responsive layouts, dark/light mode, and distinct empty/error/offline states.
 
@@ -75,6 +75,7 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 
 ### V2.2 — Agency ACP and continuous learning
 - Each upgraded paired runner defaults to one ACP session per active task attempt. JSONL is an explicit compatibility mode, not an automatic retry. Cancellation and loss of a lease end the session.
+- Slow process or stderr cleanup must not discard a validated final ACP response once termination is confirmed. Explicitly blocked tasks are terminal, filterable in Work Center History, and visible in standup. They retain reports under the usual privacy policy and do not count as deliveries or learning successes.
 - The agent selects actions. The worker checks scope and permissions, executes through the capability gateway, and retains owner approvals, validation requirements and local-only scratch reports.
 - Agent details expose learning signals and lesson review. Only repeated consistent successes can automatically inform matching work; other suggestions wait for review. Accepted lessons are traceable, editable, expiring and subject to revalidation. See [V2.2 rollout and learning rules](../backend/README.md#v22-agency-acp-and-continuous-learning).
 

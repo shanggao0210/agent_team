@@ -120,11 +120,26 @@ public sealed partial class LocalPcRuntimeAdapter
         info.FileName = FindAgency() ?? throw new InvalidOperationException("Install agency.exe on PATH.");
         info.WorkingDirectory = Path.GetDirectoryName(info.FileName)!;
         await using var client = new AgencyAcp(info, note => { publish(note); return Task.CompletedTask; });
-        await client.OpenAsync(directory, servers, ct);
-        var report = await client.PromptAsync(text!, ct);
-        if (pendingChecks?.Invoke() is { } reminder)
-            report = await client.PromptAsync(reminder, ct);
-        return report;
+        var initializing = true;
+        try
+        {
+            await client.OpenAsync(directory, servers, ct);
+            initializing = false;
+            var report = await client.PromptAsync(text!, ct);
+            if (pendingChecks?.Invoke() is { } reminder)
+                report = await client.PromptAsync(reminder, ct);
+            return report;
+        }
+        catch (TimeoutException ex) when (initializing)
+        {
+            throw new AgencyAcpException("Agency ACP initialization timed out. Check Agency and Copilot sign-in.", ex);
+        }
+        catch (Exception ex) when (ex is not AgencyAcpException && ex is IOException or InvalidOperationException or JsonException)
+        {
+            throw new AgencyAcpException(initializing
+                ? "Agency ACP initialization failed. Check Agency and ACP v1 support."
+                : "Agency ACP did not return a valid, complete end_turn response. Check the runner before retrying.", ex);
+        }
     }
 
     public Task<string> ExecutePairedAsync(RunnerJob job, string workspace, bool allowRead,

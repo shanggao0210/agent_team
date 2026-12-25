@@ -294,7 +294,7 @@ public sealed partial class TaskOrchestratorService
         {
             if (await _dataStore.GetAgentAsync(agentId, ct) is null) return DeleteAgentResult.NotFound;
             var runs = (await _dataStore.GetRunsAsync(ct)).Where(r => r.AgentId == agentId).ToList();
-            if (runs.Any(r => r.State is not ("completed" or "failed" or "cancelled" or "interrupted")))
+            if (runs.Any(r => !RunRecord.IsTerminal(r.State)))
                 return DeleteAgentResult.Busy;
 
             // Keep the run IDs and inline content available for retry if external storage fails.
@@ -604,9 +604,7 @@ public sealed partial class TaskOrchestratorService
             var run = await _dataStore.GetRunAsync(runId, ct);
             if (run is null) return;
 
-            // Never overwrite a terminal run unless this is the runner's confirmed cancellation transition
-            var isAlreadyTerminal = run.State is "completed" or "failed" or "cancelled";
-            if (isAlreadyTerminal) return;
+            if (RunRecord.IsTerminal(run.State)) return;
 
             // If cancellation was requested, ignore non-cancellation progress updates
             if (run.State == "cancelling" && update.NextRunState != "cancelled")
@@ -690,7 +688,7 @@ public sealed partial class TaskOrchestratorService
 
         if (run.Dispatch is not null) return await CancelDispatchAsync(runId, ct);
 
-        if (run.State is "completed" or "failed" or "cancelled")
+        if (RunRecord.IsTerminal(run.State))
         {
             return new CancelRunResult { Ok = false, Message = $"Run is already in terminal state \"{run.State}\"." };
         }
@@ -817,7 +815,7 @@ public sealed partial class TaskOrchestratorService
     {
         var updated = await ChangeRunAsync(runId, run => item switch
         {
-            "result" when run.State is "completed" or "failed" or "cancelled" or "interrupted"
+            "result" when RunRecord.IsTerminal(run.State)
                 => run with { StandupResultRead = true },
             "follow-up" when run.State == "completed" && !string.IsNullOrWhiteSpace(run.AttentionNote)
                 => run with { StandupFollowUpRead = true },
@@ -1126,9 +1124,14 @@ public sealed partial class TaskOrchestratorService
         {
             return new DeleteRuntimeResult { Ok = false, Error = "Runtime instance was not found." };
         }
-        if (rt.Device is not null)
-            return new DeleteRuntimeResult { Ok = false, Error = "Revoke paired runners in Execution Environments." };
-        if (!rt.IsMvpSupported)
+        if (rt.Device is { } device)
+        {
+            if (!Hosted || device.Status is not ("expired" or "revoked"))
+                return new DeleteRuntimeResult { Ok = false, Error = "Only expired or revoked paired runners can be removed." };
+            if ((await _dataStore.GetOpenDispatchesAsync(ct)).Any(run => run.RuntimeId == runtimeId))
+                return new DeleteRuntimeResult { Ok = false, Error = "Wait for this runner's pending work to finish before removing it." };
+        }
+        else if (!rt.IsMvpSupported)
         {
             return new DeleteRuntimeResult
             {
@@ -1151,8 +1154,21 @@ public sealed partial class TaskOrchestratorService
             };
         }
 
+        if (rt.Device is not null)
+        {
+            var schedules = (await _dataStore.GetSchedulesAsync(ct)).Where(s => s.RuntimeId == runtimeId).ToList();
+            if (schedules.Count > 0)
+                return new DeleteRuntimeResult
+                {
+                    Ok = false,
+                    Error = $"Remove or reassign schedules using this runner in Work Center first: {string.Join(", ", schedules.Select(s => s.Name))}."
+                };
+        }
+
         await _dataStore.DeleteRuntimeAsync(runtimeId, ct);
-        await AuditAsync("runtime.unregistered", "runtime", runtimeId, $"Unregistered Local PC runner \"{rt.Name}\"", ct);
+        var summary = rt.Device is null ? $"Unregistered Local PC runner \"{rt.Name}\""
+            : $"Removed {rt.Device.Status} {rt.Type} runner \"{rt.Name}\"";
+        await AuditAsync("runtime.unregistered", "runtime", runtimeId, summary, ct);
         await NotifyAsync("state_changed", runtimeId, ct);
         return new DeleteRuntimeResult { Ok = true };
     }
