@@ -1,4 +1,5 @@
 import type { AgentDefinition, AgentMemory, AgentNotebook, Lesson, NotebookChange, RunRecord, TaskRecord } from '../types/domain';
+import { isPrivateReport } from './workspace.ts';
 
 const lifetime = 90 * 86400000;
 
@@ -108,7 +109,8 @@ export function demoNotebook(agent: AgentDefinition, runs: RunRecord[], tasks: T
     const id = `run:${run.id}`;
     if (!task || run.agentId !== agent.id || task.runtimeId !== run.runtimeId || retained.has(id) ||
         !['completed', 'blocked', 'failed', 'cancelled', 'interrupted'].includes(run.state)) continue;
-    const details = task.workspace === '@scratch' || run.dispatch?.localReportOnly ? 'Local-only run. Report contents are unavailable.' :
+    const privateReport = isPrivateReport(task, run.dispatch?.localReportOnly);
+    const details = privateReport ? 'Local-only run. Report contents are unavailable.' :
       [run.errorMessage, run.attentionNote, run.managerFeedback, run.output,
         run.artifacts.find(a => a.runId === run.id && !/(transcript\.md|usage\.json)$/i.test(a.name) &&
           a.mimeType.startsWith('text/'))?.content].filter(Boolean).join('\n');

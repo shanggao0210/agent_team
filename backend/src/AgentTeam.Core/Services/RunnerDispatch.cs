@@ -30,7 +30,7 @@ public sealed partial class TaskOrchestratorService
                 return new() { Ok = false, Error = "Runner is no longer active." };
             if (CheckDevice(rt, agent.AllowedTools) != null ||
                 CheckWorkspace(rt, task.Workspace, task.Repositories, agent.AllowedTools) != null ||
-                task.DelegatedReport != rt.Device.Profile!.ReportPolicy(task.Workspace, agent.AllowedTools) ||
+                !RunnerProfile.AcceptsReport(rt.Device.Profile, task.Workspace, agent.AllowedTools, task.DelegatedReport) ||
                 task.RepositoryBinding != rt.Device.Profile!.Binding(task.Repositories))
                 return new() { Ok = false, Error = "Workspace or checkout trust changed. Refresh and retry." };
             var open = await _dataStore.GetOpenDispatchesAsync(ct);
@@ -149,10 +149,10 @@ public sealed partial class TaskOrchestratorService
         if (task is null || agent?.Lifecycle != "active" || version is null ||
             agent.RuntimeType != rt.Type || version.RuntimeType != rt.Type || task.RuntimeId != rt.Id || run.RuntimeType != rt.Type ||
             CheckDevice(rt, version.AllowedTools) != null || CheckWorkspace(rt, task.Workspace, task.Repositories, version.AllowedTools) != null ||
-            task.DelegatedReport != rt.Device!.Profile!.ReportPolicy(task.Workspace, version.AllowedTools) ||
+            !RunnerProfile.AcceptsReport(rt.Device!.Profile, task.Workspace, version.AllowedTools, task.DelegatedReport) ||
             task.DelegatedReport == "shared" && !agent.AllowedTools.Contains(RunnerActions.ShareReport) ||
-            run.Dispatch!.Delegated != rt.Device.Profile.Delegated ||
-            run.Dispatch.LocalReportOnly != (task.Workspace == RunnerProfile.Scratch || task.DelegatedReport == "local") ||
+            run.Dispatch!.Delegated != rt.Device.Profile!.Delegated ||
+            run.Dispatch.LocalReportOnly != RunnerProfile.LocalReportOnly(task.Workspace, task.DelegatedReport) ||
             task.RepositoryBinding != rt.Device!.Profile!.Binding(task.Repositories))
         {
             await InterruptAsync(run, "Agent, runtime or workspace changed before dispatch. Review and retry.", ct);
@@ -222,7 +222,7 @@ public sealed partial class TaskOrchestratorService
                 {
                     if ((!hasAnswer && note.Kind != "failed") || updated.Dispatch!.Sequence == 0 ||
                         !profile.ShareReports || string.IsNullOrWhiteSpace(note.Report) ||
-                        Encoding.UTF8.GetByteCount(note.Report) > RunnerNote.MaxReportBytes) return null;
+                        Encoding.UTF8.GetByteCount(note.Report) > (profile.WorkCenter ? RunnerNote.MaxWorkCenterReportBytes : RunnerNote.MaxReportBytes)) return null;
                     var artifactId = $"report-{dispatch.AttemptId}";
                     var name = $"{run.Id}-output.md";
                     var stored = await _artifactStorage.PutTextAsync(run.Id, artifactId, name, "text/markdown", note.Report, ct);

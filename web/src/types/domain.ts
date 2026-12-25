@@ -30,7 +30,7 @@ export interface PairInvitation {
   expiresAt: string;
 }
 
-export type DeviceAction = 'approve' | 'enable' | 'disable' | 'revoke' | 'delegate' | 'delegate-shared';
+export type DeviceAction = 'approve' | 'enable' | 'disable' | 'revoke' | 'delegate' | 'delegate-shared' | 'work-center';
 
 export interface RunnerDevice {
   status: 'invited' | 'pending' | 'active' | 'disabled' | 'revoked' | 'expired';
@@ -43,6 +43,7 @@ export interface RunnerDevice {
     allowWrite?: boolean;
     executionProfile?: string;
     delegated?: boolean;
+    workCenter?: boolean;
     actions?: string[];
     managedTools?: string[] | null;
     supportsMemory?: boolean;
@@ -257,6 +258,7 @@ export interface ActionRequest {
   number: number;
   tool: string;
   description: string;
+  details?: string;
   digest: string;
 }
 
@@ -319,6 +321,7 @@ export type ScheduleFrequency = 'once' | 'daily' | 'weekly' | 'hourly';
 
 export interface ScheduleRecord {
   id: string;
+  repositoryBinding?: string;
   delegatedReport?: 'local' | 'shared';
   workspace?: string;
   repositories?: string[];

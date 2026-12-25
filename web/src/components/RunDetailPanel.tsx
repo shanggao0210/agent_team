@@ -17,7 +17,7 @@ import { apiFetch, hosted } from '../api/hostedAccess';
 import { useAppStore } from '../store/AppStore';
 import type { ArtifactRecord, RunRecord } from '../types/domain';
 import { formatDuration } from '../utils/performance';
-import { SCRATCH, workspaceLabel } from '../utils/workspace';
+import { isPrivateReport, workspaceLabel } from '../utils/workspace';
 import { AgentAvatar } from './AgentAvatar';
 import { CopyRunLink, RunLogs } from './RunTools';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
@@ -122,6 +122,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const needsRetry = blocked || run.state === 'failed' || run.state === 'interrupted';
 
   const task = tasks.find((t) => t.id === run.taskId);
+  const privateReport = isPrivateReport(task, run.dispatch?.localReportOnly);
   const agent = agents.find((a) => a.id === run.agentId);
   const runtime = runtimes.find((r) => r.id === run.runtimeId);
 
@@ -397,9 +398,9 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
             <>
               {run.artifacts.length === 0 ? (
                 <div className="empty-state" style={{ padding: 28 }}>
-                  <h3>{run.dispatch?.localReportOnly || task?.workspace === SCRATCH ? 'Local report only' : 'No artifacts produced'}</h3>
+                  <h3>{privateReport ? 'Local report only' : 'No artifacts produced'}</h3>
                   <p style={{ marginBottom: 0 }}>
-                    {run.dispatch?.localReportOnly || task?.workspace === SCRATCH
+                    {privateReport
                       ? <>Private reports are not uploaded. If saved, find this report on the runner at <code style={{ overflowWrap: 'anywhere' }}>{`%LOCALAPPDATA%\\AgentTeam\\Runner\\ScratchReports\\${run.id}.md`}</code> until local cleanup.</>
                       : 'This run did not export file artifacts. Check Event Timeline or Logs for details.'}
                   </p>

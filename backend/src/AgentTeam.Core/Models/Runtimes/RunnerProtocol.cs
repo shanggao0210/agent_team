@@ -23,14 +23,24 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
     public const string Scratch = "@scratch";
     // Reserved outside the managed profile name grammar so older APIs reject it.
     public const string DelegatedProfile = "copilot:delegated";
-    public bool Delegated => ExecutionProfile == DelegatedProfile;
+    public const string WorkCenterProfile = "copilot:work-center";
+    public bool WorkCenter => ExecutionProfile == WorkCenterProfile;
+    public bool Delegated => ExecutionProfile == DelegatedProfile || WorkCenter;
 
-    public RunnerProfile AsDelegated(bool shareReports) => new(Type, Workspaces, false, shareReports,
-        Platform, AgencyVersion, Ready, ExecutionProfile: DelegatedProfile, ManagedTools: [],
+    public RunnerProfile AsDelegated(bool shareReports, bool workCenter = false) => new(Type, Workspaces, false, shareReports,
+        Platform, AgencyVersion, Ready, ExecutionProfile: workCenter ? WorkCenterProfile : DelegatedProfile, ManagedTools: [],
         SupportsMemory: true, ExecutionProtocol: "acp");
 
-    public string? ReportPolicy(string? workspace, IEnumerable<string> grants) => !Delegated ? null :
-        workspace != Scratch && ShareReports && grants.Contains(RunnerActions.ShareReport) ? "shared" : "local";
+    public static bool AcceptsReport(RunnerProfile? profile, string? workspace, IEnumerable<string> grants, string? policy)
+    {
+        if (profile?.Delegated != true) return policy == null;
+        if (profile.WorkCenter && policy == "local") return true;
+        var share = (profile.WorkCenter || workspace != Scratch) && profile.ShareReports && grants.Contains(RunnerActions.ShareReport);
+        return policy == (share ? "shared" : "local");
+    }
+
+    public static bool LocalReportOnly(string? workspace, string? policy) =>
+        policy == "local" || workspace == Scratch && policy != "shared";
 
     public List<string> Tools()
     {
@@ -52,7 +62,7 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
     }
 
     public bool AllowsScratch(IEnumerable<string> tools, string[]? repositories) =>
-        ManagedTools != null && repositories == null && !tools.Except(ManagedTools).Any();
+        repositories == null && (WorkCenter ? Allows(tools) : ManagedTools != null && !tools.Except(ManagedTools).Any());
 
     public bool AllowsRepositories(string[]? selected) => Repositories == null ? selected == null :
         selected is { Length: > 0 } && selected.Length <= Repositories.Length &&
@@ -64,7 +74,7 @@ public sealed record RunnerProfile(string Type, string[] Workspaces, bool AllowR
         Repositories.Zip(other.Repositories).All(pair => pair.First.SameCheckout(pair.Second));
 
     // A queued task or recurring schedule must never follow an alias to a different checkout.
-    public string? Binding(string[]? selected) => Delegated ? DelegatedProfile : DiscoverRepositories && AllowsRepositories(selected)
+    public string? Binding(string[]? selected) => Delegated ? ExecutionProfile : DiscoverRepositories && AllowsRepositories(selected)
         ? string.Join(":", selected!.Select(alias => Repositories!.Single(r => r.Alias == alias).Identity))
         : null;
 }
@@ -137,9 +147,10 @@ public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = nul
     bool Delegated = false);
 public sealed record Attempt(string RunId, string AttemptId);
 public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
-    string? Repository = null)
+    string? Repository = null, string? Details = null)
 {
     public const int MaxDescriptionLength = 512;
+    public const int MaxDetailsLength = 768;
 }
 public sealed record RunApproval(ActionRequest Request, DateTimeOffset ExpiresAt, bool? Approved = null, bool Consumed = false);
 public sealed record ApprovalDecision(ActionRequest Request, bool Approve);
@@ -148,7 +159,10 @@ public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool R
 public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
     string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null,
-    bool SupportsBlocked = false, bool Delegated = false);
+    bool SupportsBlocked = false, bool Delegated = false)
+{
+    public bool WorkCenter => Delegated && RepositoryBinding == RunnerProfile.WorkCenterProfile;
+}
 public sealed record RunnerQuestion(string Id, string Context);
 public sealed record RunnerAnswer(string Id, string? Text);
 public sealed record RunnerReply(Attempt[] Renewed, Attempt[] Cancel, RunnerJob? Job, RunnerQuestion? Question = null);
@@ -156,6 +170,8 @@ public sealed record RunnerNote(string Kind, string Message, string? Report = nu
 {
     public const int MaxMessageLength = 2048;
     public const int MaxReportBytes = 128 * 1024;
+    // ACP accepts up to 1 Mi UTF-16 characters. Allow the full UTF-8 report and runner notices.
+    public const int MaxWorkCenterReportBytes = 4 * 1024 * 1024;
 }
 public sealed record RunnerBatch(Attempt Attempt, int FirstSequence, RunnerNote[] Notes);
 public sealed record RunnerReceipt(int Sequence, bool Cancel);

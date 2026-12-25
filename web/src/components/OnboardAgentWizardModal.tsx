@@ -84,7 +84,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     <select id="draft-runtime" className="select" value={selectedRunner?.id ?? ''} onChange={e => {
       setDraftRuntimeId(e.target.value);
       setTestResult(null);
-      setDraftTools([]);
+      setDraftTools(runners.find(r => r.id === e.target.value)?.device?.profile?.workCenter ? ['share_report'] : []);
     }}>
       {!selectedRunner && <option value="" disabled>Choose a runner</option>}
       {runners.map(r => (
@@ -112,7 +112,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
     const suggested = generated.instructions.startsWith(`${request}\n\n`)
       ? generated.instructions : `${request}\n\n${generated.instructions}`;
     setDraftInstructions(isHostedBackend ? request : suggested);
-    setDraftTools(simulation ? generated.suggestedTools : []);
+    setDraftTools(simulation ? generated.suggestedTools : profile?.workCenter ? ['share_report'] : []);
     setDraftAccent(generated.accentColor);
     setDraftStyle(generated.avatarStyle);
     setDraftRuntimeId(selectedRunner.id);
@@ -413,14 +413,14 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                   {runtimePicker}
                   <span className="field-hint">
                     {demo ? 'This runner and its tools are simulated in the browser.' : profile
-                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.managedTools && !profile.delegated ? 'Scratch reports stay local.' : ''} ${reportSharingNotice(profile.shareReports, profile.delegated)}`
+                      ? `Real Agency Copilot on ${selectedRunner?.name}. ${profile.managedTools && !profile.delegated ? 'Scratch reports stay local.' : ''} ${reportSharingNotice(profile.shareReports, profile.delegated, profile.workCenter)}`
                       : isHostedSimulation
                       ? 'The hosted simulator runs in Azure without access to your computer or Copilot CLI.'
                       : 'Local PC access depends on this runner’s configuration and the tools you grant.'}
                   </span>
                 </div>
 
-                {profile?.delegated ? <DelegatedPermissions canShare={profile.shareReports} grants={draftTools}
+                {profile?.delegated ? <DelegatedPermissions canShare={profile.shareReports} workCenter={profile.workCenter} grants={draftTools}
                   onChange={grants => { setDraftTools(grants); setTestResult(null); }} /> : <details className="wizard-section">
                   <summary>{simulation ? 'Simulated tools' : 'Tool permissions'} ({draftTools.length} selected)</summary>
                   {!simulation && !isHostedBackend && <p className="field-hint">
@@ -572,7 +572,7 @@ export const OnboardAgentWizardModal: React.FC<OnboardAgentWizardModalProps> = (
                     <strong>{ready ? `${draftName} is ready to join your squad` : 'Runner unavailable'}</strong>
                     <div style={{ marginTop: 4 }}>
                       Runner: <strong>{selectedRunner ? runtimeTypeLabels[selectedRunner.type] : 'Unavailable'} · {selectedRunner?.name}</strong> · {simulation ? 'Simulated tools' : 'Tool permissions'}:{' '}
-                      <strong>{profile?.delegated ? `Delegated · ${draftTools.includes('share_report') ? 'Share redacted workspace reports' : 'Local reports'}` :
+                      <strong>{profile?.delegated ? `Delegated · ${draftTools.includes('share_report') ? (profile.workCenter ? 'Redacted reports including scratch' : 'Share redacted workspace reports') : 'Local reports'}` :
                         draftTools.map(getToolLabel).join(', ') || 'Prompt-only'}</strong>
                     </div>
                   </div>

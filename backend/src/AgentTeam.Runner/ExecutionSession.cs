@@ -19,20 +19,29 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
 
     public int NextApproval() => ++_approval;
 
-    public async Task ApproveCopilotAsync(JsonElement frame, string optionId, CancellationToken ct)
+    public async Task ApproveCopilotAsync(AcpPermission permission, CancellationToken ct)
     {
         if (!job.Delegated) throw new ActionDeniedException("Local Copilot permission not permitted in managed mode.");
+        ct.ThrowIfCancellationRequested();
+        var (frame, optionId, start, _) = permission;
+        var review = job.WorkCenter ? CopilotReview.Inspect(permission, job.Workspace == RunnerProfile.Scratch) : null;
+        if (review is { Routine: true })
+        {
+            publish(new("message", $"Automatically allowed once: {review.Description}."));
+            return;
+        }
         var call = frame.GetProperty("params").GetProperty("toolCall");
         var kind = call.TryGetProperty("kind", out var field) && field.ValueKind == JsonValueKind.String
             ? field.GetString() : null;
         var category = kind is "read" or "edit" or "delete" or "move" or "search" or "execute" or "fetch" ? kind : "tool";
         var number = NextApproval();
-        var digest = ManagedCatalog.Digest(new { job.Attempt, job.Workspace, number, frame, optionId });
+        var digest = ManagedCatalog.Digest(new { job.Attempt, job.Workspace, number, frame, optionId, start });
         Console.WriteLine($"Copilot permission #{number}: {JsonSerializer.Serialize(call)} (SHA-256 {digest})");
         try
         {
-            await approve(new(job.Attempt, number, RunnerActions.CopilotPermission,
-                $"Local Copilot {category} request. Verify the operation and digest on the runner before approving once.", digest), ct);
+            var description = review?.Description ?? $"Local Copilot {category} request. Private arguments are on the runner.";
+            await approve(new(job.Attempt, number, RunnerActions.CopilotPermission, description, digest,
+                Details: review?.Details), ct);
         }
         catch (ActionDeniedException ex)
         {

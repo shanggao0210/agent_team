@@ -665,6 +665,69 @@ public sealed class OrchestratorBehaviorTests : IDisposable
     }
 
     [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task WorkCenter_Upgrade_Pins_Privacy_And_Delivers_An_Entire_Redacted_Scratch_Report()
+    {
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);
+        var classic = (Profile with { Type = "local_pc" }).AsDelegated(false);
+        var (grant, template) = await EnrollAsync(orch, classic);
+        var id = grant.RuntimeId;
+        var request = template with { Workspace = RunnerProfile.Scratch, DelegatedReport = "local" };
+        var old = await orch.StartTaskAsync(request);
+        Assert.True(old.Ok, old.Error);
+        var center = classic.AsDelegated(true, workCenter: true);
+        Assert.Null(await orch.PulseAsync(id, new(center, [], true), default));
+        Assert.Null(await orch.ManageDeviceAsync(id, "work-center", grant.Fingerprint, default));
+        await orch.CancelRunAsync(old.Run!.Id);
+        Assert.Null(await orch.ManageDeviceAsync(id, "work-center", "wrong", default));
+        Assert.NotNull(await orch.ManageDeviceAsync(id, "work-center", grant.Fingerprint, default));
+        Assert.Null(await orch.PulseAsync(id, new(classic, [], true), default));
+        Assert.NotNull(await orch.PulseAsync(id, new(center, [], false), default));
+        Assert.False((await orch.RetryRunAsync(old.Run.Id)).Ok);
+        var shared = request with { DelegatedReport = "shared" };
+        Assert.False((await orch.StartTaskAsync(shared)).Ok);
+        await orch.UpdateAgentAsync(request.AgentId, new() { Name = "Alex", Role = "PM", Instructions = "Review",
+            DefaultRuntimeId = id, AllowedTools = [RunnerActions.ShareReport] });
+
+        var schedule = await orch.CreateScheduleAsync(new() { Name = "Review", AgentId = request.AgentId,
+            RuntimeId = id, Objective = "Review", Workspace = request.Workspace, DelegatedReport = "local",
+            Frequency = "daily", RunAt = "09:00" });
+        Assert.True((await orch.TriggerScheduleNowAsync(schedule.Id)).Ok);
+        var local = (await orch.PulseAsync(id, new(center, [], true), default))!.Job!;
+        Assert.Empty(local.Tools);
+        Assert.Null(Worker.TaskReport(local, "PRIVATE", null, null).Report);
+        Assert.NotNull(await orch.ReportAsync(id, new(local.Attempt, 1, [new("started", "Ready")]), default));
+        Assert.Null(await orch.ReportAsync(id, new(local.Attempt, 2, [new("completed", "Bad", "PRIVATE")]), default));
+        Assert.NotNull(await orch.ReportAsync(id, new(local.Attempt, 2, [new("completed", "Local")]), default));
+
+        var queued = await orch.StartTaskAsync(shared);
+        Assert.True(queued.Ok, queued.Error);
+        Assert.False(queued.Run!.Dispatch!.LocalReportOnly);
+        var job = (await orch.PulseAsync(id, new(center, [], true), default))!.Job!;
+        Assert.True(center.AllowsScratch(job.Tools, job.Repositories));
+        var attempt = job.Attempt;
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 1, [new("started", "Ready")]), default));
+        var action = new ActionRequest(attempt, 1, RunnerActions.CopilotPermission, "Review command",
+            new string('A', 64), Details: "git status");
+        Assert.Null((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.False(await orch.DecideApprovalAsync(attempt.RunId, new(action with { Details = "changed" }, true), default));
+        Assert.True(await orch.DecideApprovalAsync(attempt.RunId, new(action, true), default));
+        Assert.True((await orch.RequestApprovalAsync(id, action, default))!.Approved);
+        var body = "## Blocked: Missing connection\nAuthorization: Basic PRIVATE\n" +
+            new string('x', RunnerNote.MaxReportBytes) + "\nNext: reconnect.";
+        var result = Worker.TaskReport(job, body, null, AgencyAcp.BlockedReason(body));
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 2, [result]), default));
+        var saved = (await store.GetRunAsync(attempt.RunId))!;
+        Assert.Equal("blocked", saved.State);
+        Assert.Equal("Missing connection", saved.ErrorMessage);
+        var report = Assert.Single(saved.Artifacts).Content;
+        Assert.EndsWith("Next: reconnect.", report);
+        Assert.DoesNotContain("PRIVATE", report);
+        var book = await orch.GetNotebookAsync(request.AgentId);
+        Assert.Contains(book!.Entries, e => e.SourceRunIds.Contains(attempt.RunId) && e.Text.Contains("Missing connection"));
+    }
+
+    [Fact]
     public async Task Delegated_Sharing_Requires_Both_Opt_Ins_And_Never_Upgrades_Private_Work()
     {
         var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation);

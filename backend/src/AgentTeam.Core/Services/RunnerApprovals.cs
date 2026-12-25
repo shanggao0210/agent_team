@@ -24,6 +24,8 @@ public sealed partial class TaskOrchestratorService
             if (rt?.Device is not { Status: "active", Profile: { } profile }) return null;
             var mcp = RunnerActions.IsMcpApproval(request.Tool);
             var delegated = request.Tool == RunnerActions.CopilotPermission;
+            if (request.Details is { } details && (!profile.WorkCenter || !delegated ||
+                string.IsNullOrWhiteSpace(details) || details.Length > ActionRequest.MaxDetailsLength || details.Any(char.IsControl))) return null;
             if (delegated != dispatch.Delegated || delegated != profile.Delegated ||
                 !delegated && (mcp ? profile.ManagedTools : profile.Actions)?.Contains(request.Tool) != true) return null;
             var previous = dispatch.Approval;

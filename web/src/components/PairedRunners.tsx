@@ -4,7 +4,7 @@ import type { DeleteRuntimeApiResult } from '../api/client';
 import { getToolLabel, RUNTIME_TYPE_LABELS, toolOptions } from '../data/seed';
 import { useAppStore } from '../store/AppStore';
 import type { DeviceAction, PairInvitation, PairRequest, RunnerDevice, RuntimeInstance, RuntimeType } from '../types/domain';
-import { delegatedAccess, reportSharingNotice } from '../utils/workspace';
+import { delegatedAccess, reportSharingNotice, workCenterAccess } from '../utils/workspace';
 import { formatRelative, isRunnerReady } from '../utils/performance';
 
 type PairedRuntime = RuntimeInstance & { device: RunnerDevice };
@@ -160,7 +160,9 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [delegated, setDelegated] = useState(true);
-  const [shareReports, setShareReports] = useState(false);
+  const [policy, setPolicy] = useState('work-center');
+  const workCenter = delegated && policy === 'work-center';
+  const shareReports = workCenter || policy === 'shared';
   const [access, setAccess] = useState('prompt');
   const [actions, setActions] = useState('none');
   const [publish, setPublish] = useState(false);
@@ -171,7 +173,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   const actionFlags = discover ? ` --checks --git${access === 'edit' && publish ? ' --publish' : ''}` :
     actions === 'checks' ? ' --checks' : actions === 'profile' ? ` "--profile=${profilePath}"` : '';
   const slots = dedicated ? 1 : request.maxConcurrentRuns;
-  const modeFlags = delegated ? `--mode=delegated${shareReports ? ' --share-reports' : ''}` : '--mode=managed --share-reports';
+  const modeFlags = delegated ? `--mode=delegated${workCenter ? ' --work-center' : shareReports ? ' --share-reports' : ''}` : '--mode=managed --share-reports';
   const devices = runtimes.filter((r): r is PairedRuntime => !!r.device);
   const selected = devices.find(r => r.id === (invitation?.runtimeId ?? trackingId));
   const status = selected?.device?.status;
@@ -185,7 +187,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
 
   const changeMode = useCallback((value: boolean) => {
     setDelegated(value);
-    setShareReports(false);
+    setPolicy('work-center');
     setAccess('prompt');
     setActions('none');
     setPublish(false);
@@ -232,8 +234,9 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
   };
 
   function manage(rt: RuntimeInstance, action: DeviceAction) {
-    const upgrading = action === 'delegate' || action === 'delegate-shared';
-    if (upgrading && !window.confirm(`Switch ${rt.name} and every agent using it to delegated ACP? ${delegatedAccess} ${reportSharingNotice(action === 'delegate-shared', true)} Old schedules must be reviewed before they can run. Returning to managed mode requires re-pairing.`)) return;
+    const center = action === 'work-center';
+    const upgrading = action === 'delegate' || action === 'delegate-shared' || center;
+    if (upgrading && !window.confirm(`Switch ${rt.name} and every agent using it to ${center ? 'Work Center automation' : 'delegated ACP'}? ${delegatedAccess} ${center ? workCenterAccess : ''} ${reportSharingNotice(action === 'delegate-shared', true, center)} Review and save old schedules again. Reverting requires re-pairing.`)) return;
     if ((action === 'revoke' || action === 'disable') &&
         !window.confirm(`${action === 'revoke' ? 'Permanently revoke' : 'Disable'} ${rt.name}? Queued runs will fail. Active work may continue until the device detects the change.`)) return;
     void submit(async () => {
@@ -248,7 +251,8 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
       <div className="form-grid">
         <p>Compare the full fingerprint with the one printed on <strong>{rt.name} ({runtimeTypeLabels[rt.type]})</strong>. Only approve an exact match.</p>
         <p>Confirm actual permissions: {rt.device?.profile?.delegated ? `Delegated. ${delegatedAccess}` :
-          toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · {reportSharingNotice(!!rt.device?.profile?.shareReports, rt.device?.profile?.delegated)}</p>
+          toolOptions(rt).map(t => t.name).join(', ') || 'Prompt-only'} · {reportSharingNotice(!!rt.device?.profile?.shareReports, rt.device?.profile?.delegated, rt.device?.profile?.workCenter)}</p>
+        {rt.device?.profile?.workCenter && <p>{workCenterAccess}</p>}
         {rt.device?.profile?.discoverRepositories
           ? <p>This pairs the workspace only. Start the runner, then trust individual checkouts here before assigning work.</p>
           : !rt.device?.profile?.delegated && rt.device?.profile?.executionProfile && <p>Review the commands printed on the device. Granted checks run automatically with the runner user’s Windows permissions.</p>}
@@ -316,14 +320,15 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
               <PairedRunnerHeader runtime={rt} busyCount={busyCount} busy={busy} onRemove={deleteRuntime} />
               {profile && (
                 <>
-                  <p>{profile.delegated ? 'Delegated to local Copilot' : 'Managed permissions'} · {reportSharingNotice(profile.shareReports, profile.delegated)}</p>
+                  <p>{profile.delegated ? 'Delegated to local Copilot' : 'Managed permissions'} · {reportSharingNotice(profile.shareReports, profile.delegated, profile.workCenter)}</p>
                   {device.status === 'active' && profile.discoverRepositories && inventory(rt, busyCount > 0)}
                   <details>
                     <summary>Permissions and configuration</summary>
                     <p>{profile.platform} · Agency {profile.agencyVersion} · {(profile.executionProtocol ?? 'jsonl').toUpperCase()} · {busyCount}/{rt.maxConcurrentRuns} slots in use · {active.length - busyCount} queued · {rt.runTimeoutMinutes} min limit</p>
                     {profile.delegated ? <>
                       <p>Starting folders: <strong>{profile.workspaces.join(', ')}</strong> or temporary scratch</p>
-                      <p>{delegatedAccess}</p>
+                      <p>{delegatedAccess} {profile.workCenter ? workCenterAccess : 'All interactive requests need manual review.'}</p>
+                      {profile.workCenter && <p>Enable redacted reports for existing agents in Agent Roster. You can keep individual task reports private.</p>}
                       <p>Private reports are kept locally for {profile.scratchReportDays ?? 30} days.</p>
                     </> : <>
                     <p>Workspaces: <strong>{profile.workspaces.join(', ')}</strong> · {profile.allowWrite ? 'File tools: read and edit' : profile.allowRead ? 'File tools: read' : 'No file access'}</p>
@@ -343,11 +348,19 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                         e.preventDefault();
                         manage(rt, new FormData(e.currentTarget).has('share') ? 'delegate-shared' : 'delegate');
                       }}>
-                        <p>To upgrade existing agents in place, finish queued and active work, stop the runner and install V2.3. {delegatedAccess}</p>
+                        <p>For classic delegation, finish queued and active work, then stop the runner before upgrading. {delegatedAccess}</p>
                         <label className="row"><input type="checkbox" name="share" /> Allow redacted workspace uploads with agent opt-in</label>
                         <button className="btn btn-sm" disabled={busy || active.length > 0 || !device.fingerprint}>Switch to delegated mode</button>
                       </form>}
                     </>}
+                    {device.status === 'active' && !profile.workCenter && rt.maxConcurrentRuns === 1 &&
+                      (profile.delegated || rt.type === 'local_pc') && <div className="form-grid">
+                        <strong>Work Center automation</strong>
+                        <p>{workCenterAccess} {reportSharingNotice(true, true, true)}</p>
+                        <p>Finish all work, stop the runner and install the updated package. Confirm here, then follow the one-time device instructions.</p>
+                        <button type="button" className="btn btn-sm" disabled={busy || active.length > 0 || !device.fingerprint}
+                          onClick={() => manage(rt, 'work-center')}>Enable Work Center automation</button>
+                      </div>}
                   </details>
                 </>
               )}
@@ -415,9 +428,14 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 </label>
                 {delegated ? <>
                   <p className="field-hint">{delegatedAccess}</p>
-                  <label className="row"><input type="checkbox" checked={shareReports} onChange={e => setShareReports(e.target.checked)} />
-                    Allow redacted workspace uploads with agent opt-in
+                  <label className="field">Approval and report policy
+                    <select className="select" value={policy} onChange={e => setPolicy(e.target.value)}>
+                      <option value="work-center">Work Center · routine automation and redacted reports</option>
+                      <option value="private">Classic · ask every time, local reports</option>
+                      <option value="shared">Classic · ask every time, optional workspace uploads</option>
+                    </select>
                   </label>
+                  {workCenter && <p className="field-hint">{workCenterAccess} {reportSharingNotice(true, true, true)}</p>}
                 </> : <>
                 <label className="field">Workspace access
                   <select className="select" value={access} onChange={e => {
@@ -471,12 +489,13 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   <span>Actions: {discover ? `Git discovery and checks${access === 'edit' ? ', approved commits' : ''}${publish ? ', approved pushes and PRs' : ''}`
                     : actions === 'profile' ? 'As defined in the local profile' : actions === 'checks' ? '.NET and npm checks' : 'None'}</span>
                   </>}
-                  <span>{slots} concurrent · {request.runTimeoutMinutes} min timeout · {reportSharingNotice(!delegated || shareReports, delegated)}</span>
+                  <span>{slots} concurrent · {request.runTimeoutMinutes} min timeout · {reportSharingNotice(!delegated || shareReports, delegated, workCenter)}</span>
+                  {workCenter && <span>{workCenterAccess}</span>}
                 </div>
                 <div className="field-hint">
                   <strong>Requirements on this {request.type === 'devbox' ? 'Dev Box' : 'PC'}</strong>
                   <p>Install Agency, sign in to Copilot and open PowerShell in the published Windows runner folder. Use your regular Windows account and allow outbound HTTPS.</p>
-                  <p>Redaction is best effort. Scratch reports stay on the device. Task descriptions, inputs, status and approval metadata are always hosted.</p>
+                  <p>Redaction is best effort. {!workCenter && 'Scratch reports stay on the device. '}Task descriptions, inputs, status and approval metadata are always hosted.</p>
                   {!delegated && request.type === 'local_pc' && <p>Managed runs deny ambient tools. Use <code>inspect FILE</code> to review a trusted capability file before starting with <code>run --capabilities=FILE</code>.</p>}
                   {actions !== 'none' && <>
                     <p>Granted checks run automatically in the checkout. Project code can access files and services with your Windows permissions, even without an edit grant.</p>
@@ -505,9 +524,9 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                   {!ready && <>
                     <p>On this device, check that Agency is signed in and the workspace is available. If the runner is stopped, start it from the published folder:</p>
                     {selected.device.profile?.delegated ? <>
-                      {!selected.lastHeartbeatAt && selected.type === 'local_pc' && <>
-                        <p>Only when upgrading a managed registration, run this once first. Skip for new pairings:</p>
-                        <RunnerCommand command={`.\\agentteam-runner.exe delegate${selected.device.profile.shareReports ? ' --share-reports' : ''}`} />
+                      {!selected.lastHeartbeatAt && (selected.type === 'local_pc' || selected.device.profile.workCenter) && <>
+                        <p>Only when upgrading an existing registration, run this once first. Skip for new pairings:</p>
+                        <RunnerCommand command={`.\\agentteam-runner.exe delegate${selected.device.profile.workCenter ? ' --work-center' : selected.device.profile.shareReports ? ' --share-reports' : ''}`} />
                       </>}
                       <p>Start delegated ACP:</p>
                       <RunnerCommand command={'.\\agentteam-runner.exe run'} />
@@ -529,7 +548,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 <p>On {request.name}, open PowerShell in the published runner folder. Check the API address and replace the example with a trusted directory.</p>
                 <RunnerCommand command={`.\\agentteam-runner.exe pair ${pairApi} ${request.type} ${discover ? 'engineering' : 'sample'} "${directory}" ${modeFlags} --slots=${slots} --timeout=${request.runTimeoutMinutes}${access !== 'prompt' ? ' --read' : ''}${access === 'edit' ? ' --write' : ''}${actionFlags}`} />
                 {discover && <p>Use a parent directory, not a single clone. After device approval start the runner, then review and trust individual checkouts.</p>}
-                <p>{delegated ? delegatedAccess : 'The pairing command sets workspace permissions. Scratch reports stay local.'} {reportSharingNotice(!delegated || shareReports, delegated)}</p>
+                <p>{delegated ? delegatedAccess : 'The pairing command sets workspace permissions. Scratch reports stay local.'} {workCenter && workCenterAccess} {reportSharingNotice(!delegated || shareReports, delegated, workCenter)}</p>
                 {actions === 'checks' && <p>Review the detected native commands before entering the code. Grant checks to agents only for trusted repositories.</p>}
                 {actions === 'profile' && <p>Replace the example profile with a trusted local JSON file. Review the commands before entering the code. Scripts, publishing and deployment require approval in Work Center.</p>}
                 <p>Enter this code only at the hidden prompt, never in the command. It expires at {new Date(invitation.expiresAt).toLocaleTimeString()}.</p>

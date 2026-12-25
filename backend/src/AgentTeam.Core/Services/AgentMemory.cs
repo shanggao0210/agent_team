@@ -12,7 +12,7 @@ public sealed partial class TaskOrchestratorService
     private static AgentMemory Experience(MemorySource source)
     {
         var (task, run) = source;
-        var local = task.Workspace == RunnerProfile.Scratch || run.Dispatch?.LocalReportOnly == true;
+        var local = RunnerProfile.LocalReportOnly(task.Workspace, task.DelegatedReport) || run.Dispatch?.LocalReportOnly == true;
         var report = run.Artifacts.FirstOrDefault(a => a.RunId == run.Id &&
             !a.Name.EndsWith("transcript.md", StringComparison.OrdinalIgnoreCase) &&
             !a.Name.EndsWith("usage.json", StringComparison.OrdinalIgnoreCase) &&

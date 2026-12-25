@@ -42,7 +42,7 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 **As a user**, I ask an agent to summarize a local repository.
 - Task has unique ID, explicit runtime (matching the agent's configured runtime type), start/end timestamps, and terminal state.
 - Logs and artifacts are linked to the run; UI reconnect does not lose state.
-- Paired V2 agents without native grants can use a fresh **Scratch** folder for immediate and scheduled tasks, even on a repository-discovery runner. The folder is cleaned after execution. Reports stay on the device; Work Center shows the local location. Objectives, inputs, status and approval metadata remain hosted. Registered workspace tasks still require shared reports and applicable checkout trust.
+- Managed paired agents without native grants can use a fresh **Scratch** folder for immediate and scheduled tasks, even on a repository-discovery runner. The folder is cleaned after execution. Reports stay on the device; Work Center shows the local location. Objectives, inputs, status and approval metadata remain hosted. Registered managed workspace tasks still require shared reports and applicable checkout trust.
 - Selected MCP reads need no additional approval. Every enabled write needs one approval in Work Center for the exact operation reviewed on the device. See [managed runner setup](../backend/README.md#local-pc-skills-and-mcp-servers).
 - Unsupported tools or offline runner produce actionable errors without automatically switching to a different runtime type.
 
@@ -82,8 +82,9 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 ### V2.3 — Delegated paired runners
 - New paired Local PCs default to Delegated, Dev Boxes to Managed. Existing single-slot PCs can switch in place with owner confirmation and a matching local upgrade after draining work. Agent identity, memory, history and pairing survive. Managed mode and the direct Local API remain available.
 - All agents on a delegated runner inherit its local Copilot tools, Skills, MCP integrations and account access. A scratch or registered starting folder is not an authorization boundary. No external resource inventory or domain-specific broker is required.
-- Each attempt uses one ACP session. Interactive permission requests go to Work Center for an attempt-bound one-time decision. Never grant persistent access, replay a decision, or continue after rejection, expiry or cancellation. Keep raw arguments on the device.
-- Delegated reports stay local unless both runner and agent enable redacted workspace uploads. Scratch is always local. Schedules and retries cannot silently gain authority or report sharing. See [migration and data boundaries](../backend/README.md#v23-delegated-paired-runners).
+- Each attempt uses one ACP session. Never grant persistent access, replay a decision, or continue after rejection, expiry or cancellation. Classic delegation sends every interactive permission request to Work Center and keeps scratch reports and operation arguments on the device.
+- With [Work Center automation](../backend/README.md#work-center-automation), verified routine reads and creation of new scratch notes proceed once without interruption. Other prompts show the operation, reason and a redacted preview for a one-time decision. Unknown tools, commands, destructive actions and external changes cannot receive automatic approval.
+- With runner and agent consent, Work Center stores the complete redacted report, including scratch outcomes and blockers. Tasks and schedules can opt out. Existing registrations, private runs, retries and schedules cannot silently gain authority or report sharing.
 
 ### US-04 Safe cancellation
 **As a user**, I cancel a running task.

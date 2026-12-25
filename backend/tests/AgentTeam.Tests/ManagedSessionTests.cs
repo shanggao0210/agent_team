@@ -67,7 +67,7 @@ public sealed class ManagedSessionTests
         "local_pc", RunnerProfile.Scratch, "Alex", "Coordinator", 1, "Review", [], "Review", "", 1);
 
     private AgencyAcp ScriptedAcp(ManagedToolFixture fixture, Action<RunnerNote> observe,
-        Func<JsonElement, string, CancellationToken, Task>? approval = null)
+        Func<AcpPermission, CancellationToken, Task>? approval = null)
     {
         var (info, input) = LocalPcRuntimeAdapter.PairedStartInfo(_job with { MemoryContext = "private context" },
             fixture.Root, false, acp: true, gateway: true);
@@ -81,13 +81,24 @@ public sealed class ManagedSessionTests
         var file = Path.Combine(fixture.Root, "acp.cjs");
         File.WriteAllText(file, """
             const emit = m => console.log(JSON.stringify({jsonrpc:'2.0', ...m}));
-            let opened = false, turns = 0, pending;
+            let opened = false, turns = 0, pending, review;
+            function requestBoard(id, name, kind, args) {
+              const toolCall = {toolCallId:id, title:name, kind:'other', status:'pending', rawInput:args};
+              emit({method:'session/update',params:{sessionId:'isolated',update:{
+                ...toolCall,sessionUpdate:'tool_call',title:`azure-devops-${name}`,kind}}});
+              emit({id,method:'session/request_permission',params:{sessionId:'isolated',toolCall,
+                options:[{kind:'allow_always',optionId:'persistent'},{kind:'allow_once',optionId:'only-this-call'}]}});
+            }
             require('node:readline').createInterface({input:process.stdin}).on('line', line => {
               const {id,method,params,result} = JSON.parse(line);
               if (method === 'initialize') return emit({id,result:{protocolVersion:1}});
               if (method === 'session/new' && !opened) { opened=true; return emit({id,result:{sessionId:'isolated'}}); }
               if (method === 'session/cancel') return process.exit(0);
               if (!method && result?.outcome?.outcome === 'cancelled') return;
+              if (!method && review && id === 'read-1') {
+                if (result?.outcome?.optionId !== 'only-this-call') process.exit(3);
+                return requestBoard('ask-1','wit_update_work_item','edit',{project:'Demo',id:42,body:'PRIVATE',token:'PRIVATE'});
+              }
               if (!method && pending && id === 'ask-1') {
                 if (result?.outcome?.outcome !== 'selected' || result.outcome.optionId !== 'only-this-call') process.exit(3);
                 emit({method:'session/update',params:{sessionId:'isolated',update:{sessionUpdate:'agent_message_chunk',
@@ -96,6 +107,10 @@ public sealed class ManagedSessionTests
               }
               if (method !== 'session/prompt' || params.sessionId !== 'isolated') process.exit(2);
               const question = params.prompt[0].text;
+              if (question === 'boards') {
+                review = true; pending = id;
+                return requestBoard('read-1','wit_get_work_item','read',{project:'Demo',id:42});
+              }
               const update = (sessionUpdate, text, sessionId='isolated') => emit({method:'session/update',
                 params:{sessionId,update:{sessionUpdate,content:{type:'text',text}}}});
               if (question === 'permission') return emit({id:43,method:'session/request_permission',params:{sessionId:'isolated'}});
@@ -130,6 +145,89 @@ public sealed class ManagedSessionTests
     }
 
     [Fact]
+    public async Task WorkCenter_Correlates_Qualified_Acp_Read_Then_Reviews_Only_The_Write()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var job = _job with { Delegated = true, RepositoryBinding = RunnerProfile.WorkCenterProfile };
+        var requests = new List<ActionRequest>();
+        var notes = new List<RunnerNote>();
+        var session = new ExecutionSession(job, new(), null, notes.Add,
+            (request, _) => { requests.Add(request); return Task.CompletedTask; });
+        await using var client = ScriptedAcp(fixture, notes.Add, session.ApproveCopilotAsync);
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        Assert.Equal("executed once", await client.PromptAsync("boards", timeout.Token));
+        Assert.Contains(notes, n => n.Message.Contains("Automatically allowed once"));
+        var action = Assert.Single(requests);
+        Assert.Equal(1, action.Number);
+        Assert.Contains("azure-devops-wit_update_work_item", action.Description);
+        Assert.Contains("project: Demo", action.Details);
+        Assert.Contains("id: 42", action.Details);
+        Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(new { requests, notes }));
+    }
+
+    [Fact]
+    public void WorkCenter_Requires_Matching_Read_Evidence_And_Never_Runs_A_Command_Automatically()
+    {
+        var read = new { toolCallId = "call", kind = "other", title = "wit_get_work_item", status = "pending", rawInput = new { id = 42 } };
+        var start = read with { kind = "read", title = "azure-devops-wit_get_work_item" };
+        static CopilotReview Review(object call, object? update = null) =>
+            CopilotReview.Inspect(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall = call } }),
+                "once", JsonSerializer.SerializeToElement(update), ""), true);
+        Assert.False(Review(read).Routine);
+        Assert.False(Review(read, start with { toolCallId = "another" }).Routine);
+        Assert.False(Review(read, start with { rawInput = new { id = 43 } }).Routine);
+        Assert.False(Review(read, start with { kind = "edit" }).Routine);
+        Assert.False(Review(read, start with { title = "unknown-wit_get_work_item" }).Routine);
+        Assert.False(Review(read with { kind = "delete" }, start).Routine);
+        var shell = new { kind = "execute", title = "PRIVATE", rawInput = new { command = "git push origin topic" } };
+        var preview = Review(shell);
+        Assert.False(preview.Routine);
+        Assert.Contains("git push origin topic", preview.Details);
+        var sensitive = Review(shell with { rawInput = new { command = "example --token PRIVATE" } });
+        Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(sensitive));
+        Assert.Contains("withheld", sensitive.Details);
+    }
+
+    [Fact]
+    public void WorkCenter_Matches_Local_Search_Locations_And_Rejects_Path_Traversal()
+    {
+        using var fixture = new ManagedToolFixture();
+        bool Routine(string pattern, string path)
+        {
+            var toolCall = new { toolCallId = "search", kind = "search", status = "pending", title = "Search files",
+                rawInput = new { path, pattern }, locations = new[] { new { path } } };
+            return CopilotReview.Inspect(new(JsonSerializer.SerializeToElement(new { @params = new { toolCall } }),
+                "only-once", JsonSerializer.SerializeToElement(toolCall), fixture.Root), false).Routine;
+        }
+        Assert.True(Routine("*.md", fixture.Root));
+        Assert.False(Routine(@"..\*.md", fixture.Root));
+        Assert.False(Routine("*.md", Path.GetTempPath()));
+    }
+
+    [Fact]
+    public void WorkCenter_Only_Creates_New_Plain_Scratch_Notes_Without_Review()
+    {
+        using var fixture = new ManagedToolFixture();
+        var path = Path.Combine(fixture.Root, "note.md");
+        var locations = new[] { new { path } };
+        var call = new { toolCallId = "create", kind = "edit", status = "pending", title = "Create file",
+            rawInput = new { fileName = path, diff = "PRIVATE" }, locations };
+        var start = new { call.toolCallId, call.kind, call.status, title = "Creating note.md",
+            rawInput = new { path, file_text = "PRIVATE" }, locations };
+        var permission = new AcpPermission(JsonSerializer.SerializeToElement(new { @params = new { toolCall = call } }),
+            "once", JsonSerializer.SerializeToElement(start), fixture.Root);
+        Assert.True(CopilotReview.Inspect(permission, true).Routine);
+        var registered = CopilotReview.Inspect(permission, false);
+        Assert.False(registered.Routine);
+        Assert.Contains("note.md", registered.Details);
+        Assert.DoesNotContain("PRIVATE", registered.Details);
+        Assert.False(CopilotReview.Inspect(permission with { Directory = Path.Combine(fixture.Root, "elsewhere") }, true).Routine);
+        File.WriteAllText(path, "existing");
+        Assert.False(CopilotReview.Inspect(permission, true).Routine);
+    }
+
+    [Fact]
     public async Task Delegated_Acp_Binds_One_Permit_To_The_Exact_Call_And_Keeps_Arguments_Local()
     {
         using var fixture = new ManagedToolFixture();
@@ -161,7 +259,7 @@ public sealed class ManagedSessionTests
         using var fixture = new ManagedToolFixture();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var asked = false;
-        await using var client = ScriptedAcp(fixture, _ => { }, (_, _, _) =>
+        await using var client = ScriptedAcp(fixture, _ => { }, (_, _) =>
         {
             asked = true;
             if (scenario == "ask-cancel") timeout.Cancel();

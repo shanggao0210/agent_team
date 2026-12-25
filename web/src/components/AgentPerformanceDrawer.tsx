@@ -138,7 +138,8 @@ export const AgentPerformanceDrawer: React.FC<AgentPerformanceDrawerProps> = ({
             <p><strong>Default runner:</strong> {runner?.name ?? agent.defaultRuntimeId}</p>
             <p><strong>{agent.runtimeType === 'hosted_simulator' ? 'Simulated tools' : 'Tool permissions'}:</strong>{' '}
               {runner?.device?.profile?.delegated
-                ? `Delegated to local Copilot · ${runner.device.profile.shareReports && agent.allowedTools.includes('share_report') ? 'Redacted workspace reports shared' : 'Local reports only'}`
+                ? `Delegated to local Copilot · ${runner.device.profile.shareReports && agent.allowedTools.includes('share_report')
+                  ? (runner.device.profile.workCenter ? 'Redacted reports including scratch' : 'Redacted workspace reports shared') : 'Local reports only'}`
                 : agent.allowedTools.map(getToolLabel).join(', ') || 'Prompt-only'}</p>
             <details>
               <summary>Working instructions · v{agent.currentVersion}</summary>

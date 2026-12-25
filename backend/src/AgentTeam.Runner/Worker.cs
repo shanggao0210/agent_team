@@ -229,13 +229,22 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         }
     }
 
-    internal static RunnerNote FinalReport(string report, string? failure = null)
+    internal static RunnerNote FinalReport(string report, string? failure = null, bool workCenter = false)
     {
         if (string.IsNullOrWhiteSpace(report))
             return new("failed", failure ?? "No final report was produced.");
 
         var kind = failure == null ? "completed" : "failed";
         var safe = LocalPcRuntimeAdapter.RedactReport(report);
+        if (workCenter)
+        {
+            if (Encoding.UTF8.GetByteCount(safe) > RunnerNote.MaxWorkCenterReportBytes)
+                return new("failed", "Redacted report exceeded the Work Center size limit. The original was saved locally.");
+            var headline = safe.AsSpan().TrimStart().EnumerateLines();
+            var summary = headline.MoveNext() ? headline.Current.TrimStart('#').Trim() : default;
+            return new(kind, failure ?? (summary.Length is > 0 and <= 300 && !summary.SequenceEqual("[redacted]")
+                ? summary.ToString() : "Redacted report ready in Work Center."), safe);
+        }
         if (Encoding.UTF8.GetByteCount(safe) <= RunnerNote.MaxReportBytes)
             return new(kind, failure ?? "Markdown report ready.", safe);
 
@@ -252,18 +261,18 @@ internal sealed class Worker(Registration device, HttpClient client, string root
         return new(kind, failure ?? notice, safe[..length] + suffix);
     }
 
-    private static bool LocalOnly(RunnerJob job) => job.Workspace == RunnerProfile.Scratch ||
+    private static bool LocalOnly(RunnerJob job) => job.Workspace == RunnerProfile.Scratch && !job.WorkCenter ||
         job.Delegated && !job.Tools.Contains(RunnerActions.ShareReport);
 
     internal static RunnerNote TaskReport(RunnerJob job, string report, string? failure, string? blocker)
     {
         var localOnly = LocalOnly(job);
-        var note = !localOnly ? FinalReport(report, failure) : failure == null
+        var note = !localOnly ? FinalReport(report, failure == null ? null : LocalPcRuntimeAdapter.RedactReport(failure), job.WorkCenter) : failure == null
             ? new RunnerNote("completed", "Report saved locally on the runner. No report uploaded.")
             : new RunnerNote("failed", "Execution failed. Review the local report on the runner.");
         if (note.Kind != "completed" || blocker == null) return note;
 
-        var reason = localOnly ? "Review the local report on the runner." : blocker;
+        var reason = localOnly ? "Review the local report on the runner." : LocalPcRuntimeAdapter.RedactReport(blocker);
         // Older APIs reject unknown terminal kinds, including the attached report.
         return job.SupportsBlocked
             ? note with { Kind = "blocked", Message = reason }
@@ -293,7 +302,8 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             var scratch = job.Workspace == RunnerProfile.Scratch;
             var path = device.Workspaces.GetValueOrDefault(job.Workspace);
             if (job.Type != device.Type || job.Delegated != device.Delegated || job.Delegated != profile.Delegated ||
-                job.Delegated && (execute != null || device.ShareReports != profile.ShareReports || profile.ExecutionProtocol != "acp") ||
+                job.Delegated && (execute != null || device.ShareReports != profile.ShareReports ||
+                    device.WorkCenter != profile.WorkCenter || profile.ExecutionProtocol != "acp") ||
                 !profile.Allows(job.Tools) || job.TimeoutMinutes is < 1 or > 120 ||
                 profile.Binding(job.Repositories) != job.RepositoryBinding ||
                 (scratch ? !profile.AllowsScratch(job.Tools, job.Repositories) :

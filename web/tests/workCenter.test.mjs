@@ -110,6 +110,9 @@ test('Browser Demo keeps scratch reports private and scopes even pinned experien
   assert.doesNotMatch(view.entries[0].text, /PRIVATE/);
   const registered = demoNotebook(agent, [{ ...run, dispatch: { localReportOnly: true } }], [{ ...task, workspace: 'demo' }]);
   assert.doesNotMatch(registered.entries[0].text, /PRIVATE/);
+  const shared = { ...task, delegatedReport: 'shared' };
+  assert.match(demoNotebook(agent, [run], [shared]).entries[0].text, /PRIVATE report/);
+  assert.doesNotMatch(demoNotebook(agent, [{ ...run, dispatch: { localReportOnly: true } }], [shared]).entries[0].text, /PRIVATE/);
   agent.demoNotebook = changeDemoNotebook(agent, view, { action: 'pin', id: 'run:r', pinned: true }, () => 'rev');
   const recall = overrides => demoRecall(agent, [run], [task], { ...task, ...overrides });
   assert.deepEqual(recall({}).map(m => m.id), ['run:r']);
@@ -172,6 +175,39 @@ test('Work Center shows a blocked outcome and retains it as non-successful histo
   assert.doesNotMatch(markup, /Failed|Completed/);
   assert.match(demoNotebook({ id: 'a' }, [run], [task]).entries[0].text, /blocked: Prepare release\nMissing access/);
   assert.equal(learningMetrics([run], [task]).first, '0% (0/1)');
+});
+
+test('Work Center shows the redacted operation in place and keeps classic verification for older requests', async t => {
+  const vite = await componentServer(t);
+  const { ApprovalReview } = await vite.ssrLoadModule('/src/pages/WorkCenterPage.tsx');
+  const render = details => renderToStaticMarkup(createElement(ApprovalReview, { approval: {
+    request: { number: 1, tool: 'copilot_permission', description: 'Run a command', details, digest: 'abc' },
+    expiresAt: '2026-12-26T10:00:00Z',
+  } }));
+  const preview = render('git push origin <topic>');
+  assert.match(preview, /Run a command.*git push origin &lt;topic&gt;/);
+  assert.match(preview, /<details>.*SHA-256: abc.*<\/details>/);
+  assert.doesNotMatch(preview, /Verify the operation.*device/);
+  assert.match(render(), /Verify the operation.*device/);
+});
+
+test('Work Center shares scratch by default with consent and preserves an explicitly private schedule', async t => {
+  const vite = await componentServer(t);
+  const { WorkspacePicker } = await vite.ssrLoadModule('/src/components/WorkspacePicker.tsx');
+  const profile = { workspaces: ['team'], executionProfile: 'copilot:work-center', delegated: true, workCenter: true, shareReports: true };
+  const render = (grants, schedule) => renderToStaticMarkup(createElement(WorkspacePicker, {
+    runtime: { id: 'pc', name: 'PC', connectivity: 'online', device: { profile } }, grants, schedule,
+  }));
+  const consent = ['share_report'];
+  const assigned = render(consent);
+  assert.match(assigned, /name="workspace" value="@scratch"/);
+  assert.match(assigned, /name="delegatedReport" value="shared"/);
+  assert.match(assigned, /full redacted report/);
+  assert.doesNotMatch(assigned, /Reports stay on the device/);
+  assert.match(render([]), /name="delegatedReport" value="local"/);
+  const saved = { id: 'daily', runtimeId: 'pc', workspace: 'team', delegatedReport: 'local', repositoryBinding: profile.executionProfile };
+  assert.match(render(consent, saved), /name="delegatedReport" value="local"/);
+  assert.match(render(consent, { ...saved, repositoryBinding: 'copilot:delegated' }), /type="checkbox" required/);
 });
 
 test('delegated workspaces ignore old grants and disclose report sharing before scheduling', async t => {

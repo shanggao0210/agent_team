@@ -152,9 +152,11 @@ internal sealed class ManagedCatalog
     // Never infer read safety from a name prefix. Some Agency versions omit annotations on known ADO queries.
     private static bool CanRead(Endpoint endpoint, Tool tool) =>
         tool.Annotations?.DestructiveHint != true && (tool.Annotations?.ReadOnlyHint == true ||
-            endpoint.Agency && tool.Annotations?.ReadOnlyHint == null && tool.Name is
-                "wit_get_work_item" or "wit_get_work_items_batch_by_ids" or "wit_get_work_items_for_query" or
-                "wit_list_backlog_work_items" or "search_workitem");
+            endpoint.Agency && tool.Annotations?.ReadOnlyHint == null && IsBoardQuery(tool.Name));
+
+    internal static bool IsBoardQuery(string name) => name is
+        "wit_get_work_item" or "wit_get_work_items_batch_by_ids" or "wit_get_work_items_for_query" or
+        "wit_list_backlog_work_items" or "search_workitem";
 
     private static Operation Describe(Endpoint endpoint, Tool tool, string access) =>
         new(endpoint, tool.Name, access, JsonSerializer.Serialize(new { tool.Description, tool.InputSchema, tool.Annotations }));

@@ -84,6 +84,27 @@ function formatFrequencyLabel(freq: ScheduleFrequency): string {
   }
 }
 
+export function ApprovalReview({ approval }: { approval: RunApproval }) {
+  const { request, approved } = approval;
+  const preview = request.tool === 'copilot_permission' && request.details;
+  return <>
+    <strong>{request.repository && `${request.repository} · `}{getToolLabel(request.tool)} · Approval #{request.number}</strong>
+    <div>{request.description}</div>
+    {preview ? <>
+      <code dir="ltr" style={{ whiteSpace: 'pre-wrap' }}>{preview}</code>
+      <span>Redacted preview, not the full input. Approve only this operation. Reject if the target or effect is unclear.</span>
+      <details>
+        <summary>Verification details</summary>
+        <code>SHA-256: {request.digest}</code>
+      </details>
+    </> : <>
+      <code>SHA-256: {request.digest}</code>
+      {approved == null && <span>Verify the operation and digest on the device. Reject if you cannot verify them.</span>}
+    </>}
+    {approved == null && <span>Expires {new Date(approval.expiresAt).toLocaleString()}.</span>}
+  </>;
+}
+
 function ApprovalPanel({ approval }: { approval: RunApproval }) {
   const { runnerApi, refreshFromBackend } = useAppStore();
   const [busy, setBusy] = useState(false);
@@ -102,12 +123,8 @@ function ApprovalPanel({ approval }: { approval: RunApproval }) {
   return (
     <section className="banner banner-warning" style={{ marginTop: 12 }} aria-label="Action approval">
       <div className="form-grid" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-        <strong>{request.repository && `${request.repository} · `}{getToolLabel(request.tool)} · Approval #{request.number}</strong>
-        <div>{request.description}</div>
-        {request.tool === 'copilot_permission' && <span>Arguments stay on the PC. Reject if you cannot verify them. Approval applies only to this request.</span>}
-        <code>SHA-256: {request.digest}</code>
+        <ApprovalReview approval={approval} />
         {approved == null ? <>
-          <span>Verify the operation and digest on the device. Expires {new Date(approval.expiresAt).toLocaleString()}.</span>
           <div className="row">
             <button className="btn btn-sm" disabled={busy} onClick={() => void decide(false)}>Reject</button>
             <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void decide(true)}>Approve once</button>

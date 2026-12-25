@@ -68,7 +68,7 @@ public static class RunnerEndpoints
         {
             var reply = await service.RequestApprovalAsync(id, request, ct);
             return reply is null ? Results.Conflict() : Results.Ok(reply);
-        }).WithMetadata(new RequestSizeLimitAttribute(4096));
+        }).WithMetadata(new RequestSizeLimitAttribute(8192));
         devices.MapPost("/pulse", async (string id, RunnerPulse pulse, TaskOrchestratorService service, CancellationToken ct) =>
         {
             var reply = await service.PulseAsync(id, pulse, ct);
@@ -84,7 +84,7 @@ public static class RunnerEndpoints
         {
             var receipt = await service.ReportAsync(id, batch, ct);
             return receipt is null ? Results.Conflict() : Results.Ok(receipt);
-        }).WithMetadata(new RequestSizeLimitAttribute(1500000));
+        }).WithMetadata(new RequestSizeLimitAttribute(8 * 1024 * 1024));
     }
 
     public sealed record ManageRequest(string Action, string? Fingerprint);

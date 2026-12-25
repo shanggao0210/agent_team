@@ -21,7 +21,7 @@ namespace AgentTeam.Runner;
 internal sealed record Registration(Uri Api, string Type, Dictionary<string, string> Workspaces,
     bool AllowRead, int Slots, int TimeoutMinutes, DeviceGrant Grant,
     bool AllowWrite = false, ExecutionPolicy? Policy = null, WorkspaceDiscovery? Discovery = null,
-    bool Delegated = false, bool ShareReports = false)
+    bool Delegated = false, bool ShareReports = false, bool WorkCenter = false)
 {
     public RunnerProfile Profile()
     {
@@ -32,7 +32,7 @@ internal sealed record Registration(Uri Api, string Type, Dictionary<string, str
         if (Delegated)
             return new RunnerProfile(Type, [.. Workspaces.Keys], false, ShareReports,
                 $"Windows {RuntimeInformation.OSArchitecture}", version ?? (exe == null ? "missing" : "installed"),
-                exe != null && Workspaces.Values.All(Directory.Exists)).AsDelegated(ShareReports);
+                exe != null && Workspaces.Values.All(Directory.Exists)).AsDelegated(ShareReports, WorkCenter);
         var actions = Discovery == null ? Policy?.Actions() :
             RunnerActions.WorkspaceActions(Discovery.Checks, AllowWrite, Discovery.Publish);
         var dependencies = Discovery == null ? Policy?.CheckTools(Workspaces.Values.Single(), ActionProcess.Find) :
@@ -54,8 +54,9 @@ internal static class Program
         agentteam-runner check DIRECTORY --git [--checks] [--publish] [--overrides=FILE]
         agentteam-runner pair https://HOST/api local_pc|devbox ALIAS DIRECTORY [--mode=delegated|managed] [--slots=N] [--timeout=N]
         Local PC defaults to delegated ACP: one slot, local Copilot permissions, local reports. Other types default to managed.
-        Use --mode=delegated --share-reports to permit redacted uploads with agent opt-in. Scratch always stays local.
-        agentteam-runner delegate [--share-reports]  (after changing a stopped PC in Execution Environments)
+        Use --mode=delegated --work-center for verified routine operations, redacted approvals and optional hosted reports.
+        Classic --mode=delegated --share-reports permits redacted workspace reports only. Both require agent opt-in for uploads.
+        agentteam-runner delegate [--share-reports | --work-center]  (after changing a stopped device in Execution Environments)
         Managed only: [--read] [--write] [--checks | --profile=FILE]. Registered workspace reports are shared.
         For automatic child checkout discovery add --git instead of --profile. --write enables approved commits.
         Add --publish with --git --write for approved pushes and PRs. Optional --overrides=FILE stays outside the workspace.
@@ -145,7 +146,7 @@ internal static class Program
                 foreach (var flag in options)
                 {
                     if (flag is "--mode=managed" or "--mode=delegated") continue;
-                    if (flag is "--read" or "--write" or "--share-reports" or "--checks" or "--git" or "--publish" ||
+                    if (flag is "--read" or "--write" or "--share-reports" or "--work-center" or "--checks" or "--git" or "--publish" ||
                         flag.StartsWith("--overrides=", StringComparison.Ordinal)) continue;
                     if (flag.StartsWith("--profile=", StringComparison.Ordinal) && flag.Length > 10 && profileFile == null)
                     {
@@ -175,7 +176,8 @@ internal static class Program
                     : profileFile == null ? null : await ExecutionPolicy.LoadAsync(profileFile, Path.GetFullPath(directory), stop.Token);
                 var registration = new Registration(new Uri(api.GetLeftPart(UriPartial.Authority) + "/api/"), type,
                     new(), options.Contains("--read"), slots, timeout, new("", "", ""),
-                    writable, policy, discovery, delegated, options.Contains("--share-reports"));
+                    writable, policy, discovery, delegated, options.Contains("--share-reports") || options.Contains("--work-center"),
+                    options.Contains("--work-center"));
                 AddWorkspace(registration, alias, directory);
                 var pairingProfile = registration.Profile();
                 if (!RunnerActions.HasPrerequisites(pairingProfile.Tools()))
@@ -233,12 +235,14 @@ internal static class Program
             {
                 case ["delegate"]:
                 case ["delegate", "--share-reports"]:
-                    if (device.Type != "local_pc" || device.Slots != 1 || device.Delegated ||
+                case ["delegate", "--work-center"]:
+                    var workCenter = args is [_, "--work-center"];
+                    if (device.Slots != 1 || device.WorkCenter || (device.Delegated ? !workCenter : device.Type != "local_pc") ||
                         Directory.EnumerateFiles(runnerData, device.Grant.RuntimeId + "-*.pending").Any())
-                        throw new InvalidOperationException("Finish delivery and stop the single-slot managed Local PC runner before upgrading.");
+                        throw new InvalidOperationException("Finish delivery and stop the single-slot runner. Only managed PCs or classic delegated runners can upgrade.");
                     foreach (var workspace in device.Workspaces.Values)
                         WorkspaceFiles.CheckRoot(workspace, runnerData, device.Discovery?.Overrides);
-                    var upgrade = device with { Delegated = true, ShareReports = args.Length == 2 };
+                    var upgrade = device with { Delegated = true, ShareReports = args.Length == 2, WorkCenter = workCenter };
                     var next = upgrade.Profile();
                     if (!next.Ready) throw new InvalidOperationException("Check Agency and registered directories before upgrading.");
                     ShowPolicy(upgrade, next);
@@ -331,7 +335,9 @@ internal static class Program
             ["--mode=managed"] => false,
             _ => throw new ArgumentException("Choose exactly one permission mode.")
         };
-        if (delegated && (slots != 1 || options.Any(o => o is not ("--mode=delegated" or "--share-reports") &&
+        if (options.Contains("--work-center") && (!options.Contains("--mode=delegated") || options.Contains("--share-reports")))
+            throw new ArgumentException("Use --work-center with --mode=delegated, without --share-reports.");
+        if (delegated && (slots != 1 || options.Any(o => o is not ("--mode=delegated" or "--share-reports" or "--work-center") &&
                 !o.StartsWith("--slots=", StringComparison.Ordinal) && !o.StartsWith("--timeout=", StringComparison.Ordinal)) ||
             options.Contains("--share-reports") && !options.Contains("--mode=delegated")))
             throw new ArgumentException("Delegated pairing requires one slot and no managed flags. Specify --mode=delegated for shared reports, or --mode=managed for explicit grants.");
@@ -445,7 +451,9 @@ internal static class Program
         if (profile.Delegated)
         {
             Console.WriteLine("Delegated ACP: all agents use local Copilot tools and account access. Starting directories are not sandboxes. Review permission requests in Work Center.");
-            Console.WriteLine(profile.ShareReports ? "Workspace report upload requires agent opt-in. Scratch stays local." : "Reports stay local.");
+            Console.WriteLine(profile.WorkCenter
+                ? "Work Center: verified routine actions proceed automatically. Redacted approval previews are hosted. Redacted reports, including scratch, require agent opt-in."
+                : profile.ShareReports ? "Workspace report upload requires agent opt-in. Scratch stays local." : "Reports stay local.");
             return;
         }
         Console.WriteLine($"Managed | Read: {device.AllowRead} | Workspace reports shared | Scratch reports local");

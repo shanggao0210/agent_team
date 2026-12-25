@@ -9,9 +9,11 @@ namespace AgentTeam.Infrastructure.Local.Runners;
 // Only fixed, shareable diagnostics belong here, never protocol frames or CLI stderr.
 public sealed class AgencyAcpException(string message, Exception? inner = null) : IOException(message, inner);
 
+public sealed record AcpPermission(JsonElement Frame, string OptionId, JsonElement? ToolStart, string Directory);
+
 // A single, sequential ACP connection. Never reconnect or replay a prompt after losing the agent.
 public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> progress,
-    Func<JsonElement, string, CancellationToken, Task>? approveOnce = null) : IAsyncDisposable
+    Func<AcpPermission, CancellationToken, Task>? approveOnce = null) : IAsyncDisposable
 {
     public const string OutcomeInstruction =
         "Only if a blocker prevents completing the objective, start the report with '## Blocked: <short reason>' on its own line.";
@@ -120,12 +122,12 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
         }
     }
 
+    private static string? Field(JsonElement obj, string key) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var field) &&
+        field.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(field.GetString()) ? field.GetString() : null;
+
     private string? OnceOption(JsonElement frame, JsonElement id)
     {
-        static string? Field(JsonElement obj, string key) =>
-            obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var field) &&
-            field.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(field.GetString()) ? field.GetString() : null;
-
         var key = id.ValueKind switch
         {
             JsonValueKind.String when !string.IsNullOrWhiteSpace(id.GetString()) => "s:" + id.GetString(),
@@ -153,6 +155,10 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
     private async Task<JsonElement> RequestAsync(string method, object parameters, StringBuilder? output, CancellationToken ct)
     {
         var request = ++_sequence;
+        // Copilot's permission frame omits the MCP server and read/write classification.
+        // Retain only bounded, in-flight metadata from this prompt, never from earlier turns.
+        var starts = new Dictionary<string, JsonElement>();
+        var seenTools = new HashSet<string>();
         await SendAsync(new { jsonrpc = "2.0", id = request, method, @params = parameters }, ct);
         while (true)
         {
@@ -176,7 +182,10 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
                     throw new AgencyAcpException("Unapproved ACP permission request. No valid one-time approval available.");
                 }
                 output.Clear();
-                await approveOnce(frame, optionId, ct);
+                var callId = frame.GetProperty("params").GetProperty("toolCall").GetProperty("toolCallId").GetString()!;
+                var permission = new AcpPermission(frame, optionId,
+                    starts.Remove(callId, out var toolStart) ? toolStart : null, start.WorkingDirectory);
+                await approveOnce(permission, ct);
                 ct.ThrowIfCancellationRequested();
                 await SendAsync(new { jsonrpc = "2.0", id, result = new { outcome = new { outcome = "selected", optionId } } }, ct);
                 continue;
@@ -203,7 +212,15 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
                     break;
                 case "tool_call":
                     output.Clear();
+                    if (approveOnce != null && Field(update, "toolCallId") is { Length: <= 256 } toolId)
+                    {
+                        if (seenTools.Count >= 4096 || !seenTools.Add(toolId)) starts.Remove(toolId);
+                        else if (starts.Count < 32 && update.GetRawText().Length <= 32_768) starts.Add(toolId, update);
+                    }
                     await progress(new("tool_called", "Copilot requested a tool."));
+                    break;
+                case "tool_call_update":
+                    if (Field(update, "toolCallId") is { } updatedId) starts.Remove(updatedId);
                     break;
                 case "plan":
                     await progress(new("message", "Copilot updated its plan."));

@@ -598,7 +598,7 @@ export const AgentRosterPage: React.FC = () => {
                 </select>
               </div>
               {editingRuntime?.device?.profile?.delegated
-                ? <DelegatedPermissions canShare={editingRuntime.device.profile.shareReports} grants={editTools} onChange={setEditTools} />
+                ? <DelegatedPermissions canShare={editingRuntime.device.profile.shareReports} workCenter={editingRuntime.device.profile.workCenter} grants={editTools} onChange={setEditTools} />
                 : <div className="field">
                 <label>{editingAgent.runtimeType === 'hosted_simulator' ? 'Simulated Tools' : 'Tool Allowlist'}</label>
                 {editingRuntime?.device?.profile?.allowRead && (

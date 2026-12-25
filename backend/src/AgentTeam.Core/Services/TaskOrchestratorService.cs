@@ -438,7 +438,7 @@ public sealed partial class TaskOrchestratorService
         }
 
         var paired = runtime.Device is not null;
-        if (req.DelegatedReport != runtime.Device?.Profile?.ReportPolicy(req.Workspace, agent.AllowedTools))
+        if (!RunnerProfile.AcceptsReport(runtime.Device?.Profile, req.Workspace, agent.AllowedTools, req.DelegatedReport))
             return new() { Ok = false, Error = "Permission mode or report sharing changed. Review the runner and create a new task or schedule." };
         if (!paired && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
             return new() { Ok = false, Error = "Scratch tasks and managed tools require a paired runner." };
@@ -448,7 +448,7 @@ public sealed partial class TaskOrchestratorService
             if (error is not null) return new StartTaskResult { Ok = false, Error = error };
             if ((schedule?.RepositoryBinding ?? retryBinding) is { } expected &&
                 runtime.Device!.Profile!.Binding(req.Repositories) != expected)
-                return new StartTaskResult { Ok = false, Error = "Repository identity changed. Review and create a new task or schedule." };
+                return new StartTaskResult { Ok = false, Error = "Runner policy or repository identity changed. Review and create a new task or schedule." };
         }
         else if (runtime.Connectivity != "online")
         {
@@ -502,7 +502,7 @@ public sealed partial class TaskOrchestratorService
             RuntimeType = runtime.Type,
             State = "queued",
             Dispatch = paired ? new Dispatch(_clock.GetUtcNow().AddHours(24),
-                LocalReportOnly: req.Workspace == RunnerProfile.Scratch || req.DelegatedReport == "local",
+                LocalReportOnly: RunnerProfile.LocalReportOnly(req.Workspace, req.DelegatedReport),
                 Delegated: req.DelegatedReport != null) : null,
             Revision = paired ? Revision() : null,
             StartedAt = ts,
@@ -890,7 +890,7 @@ public sealed partial class TaskOrchestratorService
         var agent = await _dataStore.GetAgentAsync(req.AgentId, ct);
         if (runtime is null || agent is null || agent.RuntimeType != runtime.Type)
             throw new ArgumentException("Schedule must match the agent's runtime type.");
-        if (req.DelegatedReport != runtime.Device?.Profile?.ReportPolicy(req.Workspace, agent.AllowedTools))
+        if (!RunnerProfile.AcceptsReport(runtime.Device?.Profile, req.Workspace, agent.AllowedTools, req.DelegatedReport))
             throw new ArgumentException("Review the runner's permission mode and report sharing before scheduling.");
         if (runtime.Device == null && (req.Workspace == RunnerProfile.Scratch || agent.AllowedTools.Any(RunnerActions.IsManaged)))
             throw new ArgumentException("Scratch tasks and managed tools require a paired runner.");

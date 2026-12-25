@@ -97,7 +97,8 @@ public sealed partial class TaskOrchestratorService
             managed.All(RunnerActions.IsManaged) && managed.Distinct().Count() == managed.Length &&
             managed.Sum(t => t.Length) <= 20000) &&
         (profile.Delegated
-            ? profile.ExecutionProtocol == "acp" && profile.SupportsMemory && profile.ManagedTools is { Length: 0 } &&
+            ? (!profile.WorkCenter || profile.ShareReports) && profile.ExecutionProtocol == "acp" &&
+              profile.SupportsMemory && profile.ManagedTools is { Length: 0 } &&
               !profile.AllowRead && !profile.AllowWrite && profile.Actions == null && profile.Dependencies == null &&
               !profile.DiscoverRepositories && profile.Repositories == null
             : ValidManagedProfile(profile));
@@ -227,12 +228,14 @@ public sealed partial class TaskOrchestratorService
         {
             var rt = await _dataStore.GetRuntimeAsync(id, ct);
             if (!Hosted || rt?.Device is not { } device) return null;
-            if (action is "delegate" or "delegate-shared")
+            if (action is "delegate" or "delegate-shared" or "work-center")
             {
-                if (rt.Type != "local_pc" || device.Status != "active" || device.Fingerprint != fingerprint ||
-                    device.Profile is not { Delegated: false } existing || rt.MaxConcurrentRuns != 1 ||
+                var workCenter = action == "work-center";
+                if (device.Status != "active" || device.Fingerprint != fingerprint || rt.MaxConcurrentRuns != 1 ||
+                    device.Profile is not { WorkCenter: false } existing ||
+                    (existing.Delegated ? !workCenter : rt.Type != "local_pc") ||
                     (await _dataStore.GetOpenDispatchesAsync(ct)).Any(run => run.RuntimeId == id)) return null;
-                var profile = existing.AsDelegated(action == "delegate-shared") with { Ready = false };
+                var profile = existing.AsDelegated(workCenter || action == "delegate-shared", workCenter) with { Ready = false };
                 var delegated = rt with
                 {
                     Device = device with { Profile = profile }, Revision = Revision(), Connectivity = "offline",
@@ -241,7 +244,7 @@ public sealed partial class TaskOrchestratorService
                 };
                 if (!await _dataStore.TryUpdateDeviceAsync(delegated, rt.Revision!, ct)) return null;
                 await AuditAsync("device.delegated", "runtime", id,
-                    $"All agents inherit local Copilot. Report sharing allowed: {profile.ShareReports}.", ct);
+                    $"All agents inherit local Copilot. Work Center automation: {workCenter}. Report sharing allowed: {profile.ShareReports}.", ct);
                 await NotifyAsync("state_changed", id, ct);
                 return delegated;
             }

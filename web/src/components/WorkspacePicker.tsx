@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { RuntimeInstance, ScheduleRecord } from '../types/domain';
-import { reportSharingNotice, SCRATCH } from '../utils/workspace';
+import { reportSharingNotice, SCRATCH, workCenterAccess } from '../utils/workspace';
 import { isManagedTool } from '../data/seed';
 
 export function WorkspacePicker({ runtime, schedule, grants }: {
@@ -11,7 +11,7 @@ export function WorkspacePicker({ runtime, schedule, grants }: {
   const profile = runtime.device.profile;
   const scratch = !!profile.delegated || (!!profile.managedTools && grants.every(isManagedTool));
   if (!scratch && initial?.workspace !== SCRATCH) return <RegisteredWorkspace runtime={runtime} initial={initial} />;
-  return <SessionPicker key={`${runtime.id}:${initial?.id ?? ''}:${!!profile.delegated}`} runtime={runtime} initial={initial}
+  return <SessionPicker key={`${runtime.id}:${initial?.id ?? ''}:${profile.executionProfile}`} runtime={runtime} initial={initial}
     scratch={scratch} share={!profile.delegated || (profile.shareReports && grants.includes('share_report'))} />;
 }
 
@@ -19,29 +19,38 @@ interface WorkspaceProps { runtime: RuntimeInstance; initial?: ScheduleRecord }
 
 function SessionPicker({ runtime, initial, scratch, share }: WorkspaceProps & { scratch: boolean; share: boolean }) {
   const [local, setLocal] = useState(!initial || initial.workspace === SCRATCH);
-  const policy = !local && share ? 'shared' : 'local';
+  const [privateReport, setPrivateReport] = useState(initial?.delegatedReport === 'local');
+  const profile = runtime.device?.profile;
+  const center = profile?.workCenter;
+  const policy = share && (center ? !privateReport : !local) ? 'shared' : 'local';
   return <>
-    {runtime.device?.profile?.delegated && <>
+    {profile?.delegated && <>
       <input type="hidden" name="delegatedReport" value={policy} />
-      <span className="field-hint">Delegated to local Copilot. The starting folder does not limit account access.
-        Task inputs, status and approval metadata are hosted. {policy === 'shared'
-          ? 'Work Center receives a redacted report. Redaction is best effort.' : 'The report stays on the device.'}</span>
-      {initial && initial.delegatedReport !== policy && <label className="row">
+      <span className="field-hint">Delegated to local Copilot. The starting folder does not limit account access. {center && workCenterAccess}</span>
+      {center && share && <label className="row">
+        <input type="checkbox" checked={!privateReport} onChange={e => setPrivateReport(!e.target.checked)} />
+        Store the full redacted report in Work Center
+      </label>}
+      <span className="field-hint">Task inputs, status and approval metadata are hosted. {policy === 'shared'
+        ? 'Work Center receives a redacted report. Redaction is best effort.' : 'The report stays on the device.'}
+        {center && !share && ' Enable report sharing in Agent Roster to see results here.'}</span>
+      {initial && (initial.delegatedReport !== policy || (center && initial.repositoryBinding !== profile.executionProfile)) && <label className="row">
         <input type="checkbox" required key={policy} /> I reviewed the changed permission mode or report policy for this schedule.
       </label>}
     </>}
     <label className="field">
       Execution workspace
       <select className="select" value={local ? SCRATCH : 'registered'} onChange={e => setLocal(e.target.value === SCRATCH)}>
-        <option value={SCRATCH} disabled={!scratch}>Scratch · no repository · local report</option>
-        <option value="registered">Registered workspace · {share ? 'shared report' : 'local report'}</option>
+        <option value={SCRATCH} disabled={!scratch}>Scratch · no repository{!center && ' · local report'}</option>
+        <option value="registered">Registered workspace{!center && (share ? ' · shared report' : ' · local report')}</option>
       </select>
     </label>
     {local ? <>
       <input type="hidden" name="workspace" value={SCRATCH} />
       {!scratch && <span role="alert">Scratch requires a V2 runner and no native tool grants. Review this schedule before changing report sharing.</span>}
       <span className="field-hint">
-        A temporary folder on {runtime.name} is removed after the task. Reports stay on the device for {runtime.device?.profile?.scratchReportDays ?? 30} days.
+        A temporary folder on {runtime.name} is removed after the task.
+        {policy === 'local' && ` Reports stay on the device for ${profile?.scratchReportDays ?? 30} days.`}
         The objective, inputs, status and approval metadata are still hosted. Copilot and selected tools process task data.
         {runtime.connectivity !== 'online' && ' The runner is unavailable. Work queues for up to 24 hours.'}
       </span>
