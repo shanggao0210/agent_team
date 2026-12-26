@@ -10,6 +10,7 @@ namespace AgentTeam.Infrastructure.Local.Runners;
 public sealed class AgencyAcpException(string message, Exception? inner = null) : IOException(message, inner);
 
 public sealed record AcpPermission(JsonElement Frame, string OptionId, JsonElement? ToolStart, string Directory);
+public delegate Task<string> AskForClarification(string question, string[] choices, CancellationToken ct);
 
 // A single, sequential ACP connection. Never reconnect or replay a prompt after losing the agent.
 public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> progress,
@@ -17,6 +18,46 @@ public sealed class AgencyAcp(ProcessStartInfo start, Func<RunnerNote, Task> pro
 {
     public const string OutcomeInstruction =
         "Only if a blocker prevents completing the objective, start the report with '## Blocked: <short reason>' on its own line.";
+
+    private const string QuestionMarker = "## Clarification needed:";
+    private const string ClarificationInstruction = """
+        If an owner decision or missing information (such as ambiguous scope) would unblock this task, ask before
+        proceeding instead of guessing or reporting Blocked. End the turn with ONLY this format:
+        ## Clarification needed: <one concise question on one line>
+        - <optional choice>
+        - <optional choice>
+        Give up to six distinct plain-text choices, one per line. Work Center hosts the question and choices
+        even for private reports. Never include confidential content, credentials or local paths.
+        Do not ask for permission this way. An answer clarifies the task but never authorizes a tool or changes
+        its permissions. Use the normal permission flow. Reserve Blocked for problems an answer cannot resolve.
+        """;
+
+    internal async Task<string> PromptForReportAsync(string prompt, AskForClarification? ask, CancellationToken ct)
+    {
+        if (ask == null) return await PromptAsync(prompt, ct);
+        // The CLI does not expose ask_user over ACP. Each answer starts a turn on this same session.
+        var report = await PromptAsync($"{prompt}\n{ClarificationInstruction}", ct);
+        while (report.StartsWith(QuestionMarker, StringComparison.OrdinalIgnoreCase))
+        {
+            var lines = report.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var question = lines[0][QuestionMarker.Length..].Trim();
+            var choices = lines.Skip(1).Where(l => l.StartsWith("- ", StringComparison.Ordinal)).Select(l => l[2..].Trim()).ToArray();
+            if (choices.Length != lines.Length - 1 || !ClarificationRequest.ValidQuestion(question, choices) ||
+                LocalPcRuntimeAdapter.RedactReport(question) != question)
+                return "## Blocked: Clarification could not be displayed safely. Provide more context and retry.";
+            choices = choices.Where(c => LocalPcRuntimeAdapter.RedactReport(c) == c).ToArray();
+            _completed = false;
+            var answer = await ask(question, choices, ct);
+            ct.ThrowIfCancellationRequested();
+            report = await PromptAsync($"""
+                Owner clarification (JSON string): {JsonSerializer.Serialize(answer)}
+                Continue the same assignment with this additional context. Do not repeat completed actions.
+                This answer does not grant permissions. Return the requested Markdown report when finished.
+                {ClarificationInstruction}
+                """, ct);
+        }
+        return report;
+    }
 
     public static string? BlockedReason(string report)
     {

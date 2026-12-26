@@ -177,6 +177,50 @@ test('Work Center shows a blocked outcome and retains it as non-successful histo
   assert.equal(learningMetrics([run], [task]).first, '0% (0/1)');
 });
 
+test('clarification presents editable suggestions, acknowledgement, expiry and a distinct blocked retry', async t => {
+  const vite = await componentServer(t);
+  const { ClarificationForm } = await vite.ssrLoadModule('/src/components/ClarificationForm.tsx');
+  const { RunStateBadge } = await vite.ssrLoadModule('/src/components/StatusBadge.tsx');
+  const request = { question: 'Which scope?', choices: ['All', 'One <example>'], expiresAt: '2100-01-01T00:00:00Z' };
+  const pending = { request, consumed: false };
+  const render = (clarification, retry = false) => renderToStaticMarkup(createElement(ClarificationForm, {
+    clarification, retry, onRespond() {},
+  }));
+  const run = { state: 'waiting', dispatch: { clarifications: [pending] } };
+  assert.match(renderToStaticMarkup(createElement(RunStateBadge, { run })), /Waiting for your input/);
+  const form = render(pending);
+  assert.match(form, /Which scope\?.*All.*One &lt;example&gt;.*<textarea/);
+  assert.match(form, /not permission.*private reports/);
+  assert.match(form, /<button type="submit"[^>]*disabled.*Respond and continue/);
+  const answered = render({ ...pending, answer: 'All' });
+  assert.match(answered, /Answer sent/);
+  assert.doesNotMatch(answered, /<textarea|<button/);
+  const expired = { ...pending, request: { ...request, expiresAt: '2000-01-01T00:00:00Z' } };
+  assert.doesNotMatch(render(expired), /<textarea|Respond and continue/);
+  assert.match(render(expired, true), /Which scope\?.*Additional context.*Start linked retry/);
+  assert.match(render(undefined, true), /original task.*<textarea.*Start linked retry/);
+});
+
+test('Work Center binds owner replies to the attempt and question and leaves ordinary retry bodyless', async t => {
+  const vite = await componentServer(t);
+  const { createApiClient } = await vite.ssrLoadModule('/src/api/client.ts');
+  const api = createApiClient('/api');
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    calls.push([method, url, body && JSON.parse(body)]);
+    return new Response(null, { status: 204 });
+  });
+  const attempt = { runId: 'run-1', attemptId: 'attempt-1' };
+  await api.answerClarification({ attempt, number: 2, question: 'Which scope?' }, 'All');
+  await api.retryRun('run-1', 'Only active items');
+  await api.retryRun('run-1');
+  assert.deepEqual(calls, [
+    ['POST', '/api/runs/run-1/clarification', { attempt, number: 2, answer: 'All' }],
+    ['POST', '/api/runs/run-1/clarify-and-retry', { answer: 'Only active items' }],
+    ['POST', '/api/runs/run-1/retry', undefined],
+  ]);
+});
+
 test('Work Center shows the redacted operation in place and keeps classic verification for older requests', async t => {
   const vite = await componentServer(t);
   const { ApprovalReview } = await vite.ssrLoadModule('/src/pages/WorkCenterPage.tsx');

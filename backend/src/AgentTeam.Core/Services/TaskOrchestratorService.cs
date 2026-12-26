@@ -400,7 +400,7 @@ public sealed partial class TaskOrchestratorService
         => WithScheduleGateAsync(() => StartTaskCoreAsync(req, null, ct), ct);
 
     private async Task<StartTaskResult> StartTaskCoreAsync(CreateTaskRequest req, ScheduleRecord? schedule, CancellationToken ct,
-        string? retryBinding = null, string? retryOf = null)
+        TaskRecord? retryTask = null, string? retryOf = null)
     {
         if (string.IsNullOrWhiteSpace(req.Objective))
         {
@@ -446,7 +446,7 @@ public sealed partial class TaskOrchestratorService
         {
             var error = CheckDevice(runtime, agent.AllowedTools) ?? CheckWorkspace(runtime, req.Workspace, req.Repositories, agent.AllowedTools);
             if (error is not null) return new StartTaskResult { Ok = false, Error = error };
-            if ((schedule?.RepositoryBinding ?? retryBinding) is { } expected &&
+            if ((schedule?.RepositoryBinding ?? retryTask?.RepositoryBinding) is { } expected &&
                 runtime.Device!.Profile!.Binding(req.Repositories) != expected)
                 return new StartTaskResult { Ok = false, Error = "Runner policy or repository identity changed. Review and create a new task or schedule." };
         }
@@ -547,10 +547,19 @@ public sealed partial class TaskOrchestratorService
         if (_runnerOptions.ExecutionMode == RunnerExecutionMode.AgencyCopilot)
         {
             // Pin the directory used for recall and execution, even if the adapter waits for a slot.
-            var directory = Directory.Exists(task.Inputs) ? task.Inputs :
+            // Clarification adds prose to Inputs; never interpret it as a change of working directory.
+            var pathInput = retryTask?.LocalDirectoryInput ?? retryTask?.Inputs ?? task.Inputs;
+            var directory = Directory.Exists(pathInput) ? pathInput :
                 Directory.Exists(runtime.DefaultWorkingDir?.Trim()) ? runtime.DefaultWorkingDir.Trim() : Directory.GetCurrentDirectory();
             workingDirectory = Path.GetFullPath(directory);
-            task = task with { RepositoryBinding = "local:" + Digest(Path.TrimEndingDirectorySeparator(workingDirectory)) };
+            var binding = "local:" + Digest(Path.TrimEndingDirectorySeparator(workingDirectory));
+            if (task.Inputs != pathInput && retryTask?.RepositoryBinding is { } original && binding != original)
+                return new() { Ok = false, Error = "The original working directory changed. Review it before starting a new task." };
+            task = task with
+            {
+                RepositoryBinding = binding,
+                LocalDirectoryInput = task.Inputs != pathInput && directory == pathInput ? pathInput : null
+            };
         }
         var (usage, memory) = await RecallAsync(task, agent.CurrentVersion, ct);
         run = run with { MemoryUsed = usage };
@@ -761,17 +770,24 @@ public sealed partial class TaskOrchestratorService
         return result;
     }
 
-    public async Task<StartTaskResult> RetryRunAsync(string runId, CancellationToken ct = default)
+    public async Task<StartTaskResult> RetryRunAsync(string runId, CancellationToken ct = default, string? clarification = null)
     {
         var run = await _dataStore.GetRunAsync(runId, ct);
         if (run is null) return new StartTaskResult { Ok = false, Error = "Run not found." };
         var task = await _dataStore.GetTaskAsync(run.TaskId, ct);
         if (task is null) return new StartTaskResult { Ok = false, Error = "Original task not found." };
+        var inputs = task.Inputs;
+        if (clarification != null)
+        {
+            if (run.State != "blocked" || !ClarificationRequest.ValidAnswer(clarification))
+                return new() { Ok = false, Error = "Provide 1-4000 characters of clarification for a blocked run." };
+            inputs = $"{inputs}\n\nOwner clarification: {clarification.Trim()}".TrimStart();
+        }
 
         return await WithScheduleGateAsync(() => StartTaskCoreAsync(new CreateTaskRequest
         {
             Objective = task.Objective,
-            Inputs = task.Inputs,
+            Inputs = inputs,
             Workspace = task.Workspace,
             DelegatedReport = task.DelegatedReport,
             Repositories = task.Repositories,
@@ -779,7 +795,7 @@ public sealed partial class TaskOrchestratorService
             RuntimeId = task.RuntimeId,
             Priority = task.Priority,
             ScheduleId = task.ScheduleId
-        }, null, ct, task.RepositoryBinding, runId), ct);
+        }, null, ct, task, runId), ct);
     }
 
     // Standup reads, ratings and cancellation must not overwrite concurrent progress or decisions.
@@ -826,9 +842,10 @@ public sealed partial class TaskOrchestratorService
                 => run with { StandupFollowUpRead = true },
             "activity" when run.State is "queued" or "running" or "waiting" or "cancelling"
                 && run.Dispatch?.Approval is not { Approved: null, Consumed: false }
+                && !(run.State == "waiting" && run.Dispatch?.Clarifications?.LastOrDefault() is { Answer: null, Consumed: false })
                 && update == $"{run.State}:{run.Events.LastOrDefault()?.Id}"
                 => run with { StandupActivityRead = update },
-            "activity" => throw new ArgumentException("Check the latest task update or respond to the pending approval first."),
+            "activity" => throw new ArgumentException("Check the latest task update or respond to the pending request first."),
             _ => throw new ArgumentException("Only finished run results and existing follow-ups can be marked as read.")
         }, ct);
         if (updated is null) return false;

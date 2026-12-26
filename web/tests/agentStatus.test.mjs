@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { agentIndicators } from '../src/components/agentIndicators.ts';
-import { canAssignTask, computeAgentPerformance, formatRelative, getTeamStatus, isRunnerReady, standupActivity } from '../src/utils/performance.ts';
+import { canAssignTask, computeAgentPerformance, formatRelative, getTeamStatus, isRunnerReady, needsApproval, needsInput, standupActivity } from '../src/utils/performance.ts';
 
 const agent = { id: 'a', lifecycle: 'active', executionState: 'idle', runtimeType: 'local_pc', defaultRuntimeId: 'pc' };
 const runner = { id: 'pc', type: 'local_pc', connectivity: 'online', isMvpSupported: true };
@@ -47,6 +47,27 @@ test('pending decisions cannot be cleared by watching, but approval and rejectio
     assert.equal(standupActivity({ ...resumed, events: [...resumed.events, { id: 'next', type: 'message' }] }).canRead, false);
     assert.equal(standupActivity({ ...waiting, standupActivityRead: activity.update }), undefined);
   }
+});
+
+test('only the outstanding question requires input, takes priority and stays in standup until answered', () => {
+  const older = { answered: true, answer: 'All', consumed: true };
+  const current = { answer: null, consumed: false };
+  const run = { agentId: 'a', runtimeId: 'pc', state: 'waiting', startedAt: '2026-04-01T10:00:00Z',
+    events: [{ id: 'q', type: 'clarification_requested' }],
+    dispatch: { approval: { approved: true, consumed: true }, clarifications: [older, current] } };
+  const newer = { ...run, state: 'running', startedAt: '2026-04-01T10:01:00Z' };
+  assert.equal(needsInput(run), true);
+  assert.equal(needsApproval(run), false);
+  assert.equal(standupActivity(run, 'waiting:q'), undefined);
+  for (const runs of [[newer, run], [run, newer]]) {
+    assert.equal(getTeamStatus([agent], [runner], runs).agentStatuses.a.activity, 'clarification');
+  }
+  assert.equal(needsInput({ ...run, state: 'blocked' }), false);
+  assert.equal(needsInput({ ...run, state: 'cancelling' }), false);
+  current.answer = 'Summary';
+  assert.equal(needsInput(run), false);
+  assert.equal(getTeamStatus([agent], [runner], [run, newer]).agentStatuses.a.activeRun, newer);
+  assert.equal(standupActivity(run, 'waiting:q').canRead, true);
 });
 
 test('performance distinguishes delivery issues from poorly rated successful runs', () => {

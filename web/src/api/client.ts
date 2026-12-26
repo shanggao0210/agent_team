@@ -12,6 +12,7 @@ import type {
   NotebookChange,
   PairInvitation,
   PairRequest,
+  RunClarification,
   RunRecord,
   RunnerHostMetadata,
   RuntimeConnectivity,
@@ -120,6 +121,10 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
       requestJson<void>(`/runs/${encodeURIComponent(request.attempt.runId)}/approval`, {
         method: 'POST', body: JSON.stringify({ request, approve }),
       }),
+    answerClarification: ({ attempt, number }: RunClarification['request'], answer: string) =>
+      requestJson<void>(`/runs/${encodeURIComponent(attempt.runId)}/clarification`, {
+        method: 'POST', body: JSON.stringify({ attempt, number, answer }),
+      }),
     inviteDevice: (input: PairRequest) =>
       requestJson<PairInvitation>('/runners/invitations', { method: 'POST', body: JSON.stringify(input) }),
     manageDevice: (id: string, action: DeviceAction, fingerprint?: string) =>
@@ -197,9 +202,10 @@ export function createApiClient(baseUrl: string = DEFAULT_API_BASE) {
         method: 'POST',
       }),
 
-    retryRun: (runId: string) =>
-      requestJson<StartTaskApiResult>(`/runs/${encodeURIComponent(runId)}/retry`, {
+    retryRun: (runId: string, answer?: string) =>
+      requestJson<StartTaskApiResult>(`/runs/${encodeURIComponent(runId)}/${answer === undefined ? 'retry' : 'clarify-and-retry'}`, {
         method: 'POST',
+        body: answer === undefined ? undefined : JSON.stringify({ answer }),
       }),
 
     markStandupRead: (runId: string, item: StandupReadItem) => {

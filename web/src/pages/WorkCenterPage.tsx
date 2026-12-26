@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from '../components/AgentAvatar';
 import { AssignTaskModal } from '../components/AssignTaskModal';
+import { ClarificationForm } from '../components/ClarificationForm';
 import { WorkspacePicker } from '../components/WorkspacePicker';
 import { readWorkspace, workspaceLabel } from '../utils/workspace';
 import { RunDetailPanel } from '../components/RunDetailPanel';
@@ -39,7 +40,7 @@ import type {
   ScheduleRecord,
   TaskPriority,
 } from '../types/domain';
-import { formatDuration, getAgentStatus, isActiveRunState } from '../utils/performance';
+import { currentClarification, formatDuration, getAgentStatus, isActiveRunState } from '../utils/performance';
 import { nextOccurrence, scheduleWeekday, weekdays } from '../utils/schedule';
 
 function defaultScheduleTime(next = new Date(Date.now() + 3_600_000)) {
@@ -157,6 +158,8 @@ export const WorkCenterPage: React.FC = () => {
     openRunInWorkCenter,
     watchRun,
     cancelRun,
+    runnerApi,
+    refreshFromBackend,
     saveSchedule,
     toggleScheduleEnabled,
     deleteSchedule,
@@ -602,6 +605,7 @@ export const WorkCenterPage: React.FC = () => {
                   const latestEvent = run.events[run.events.length - 1];
                   const isSelected = selectedCurrentId === run.id;
                   const isExpanded = isSelected || openTraces.includes(run.id);
+                  const clarification = currentClarification(run);
                   const canCancel =
                     run.state === 'queued' ||
                     run.state === 'running' ||
@@ -694,7 +698,16 @@ export const WorkCenterPage: React.FC = () => {
                         </div>
                       </div>
 
-                      {run.state === 'waiting' && run.dispatch?.approval && (
+                      {clarification && (
+                        <section className="banner banner-warning" style={{ marginTop: 12 }} aria-label="Clarification needed">
+                          <ClarificationForm key={`${clarification.request.attempt.attemptId}:${clarification.request.number}`}
+                            clarification={clarification} onRespond={async answer => {
+                              await runnerApi.answerClarification(clarification.request, answer);
+                              await refreshFromBackend();
+                            }} />
+                        </section>
+                      )}
+                      {run.state === 'waiting' && run.dispatch?.approval && !run.dispatch.approval.consumed && (
                         <ApprovalPanel key={run.dispatch.approval.request.digest} approval={run.dispatch.approval} />
                       )}
                       <div className="row active-run-meta">

@@ -612,6 +612,154 @@ public sealed class OrchestratorBehaviorTests : IDisposable
         return (grant, new() { AgentId = agent.Id, Objective = "Report", RuntimeId = grant.RuntimeId, Workspace = "demo" });
     }
 
+    private static async Task<RunnerJob> StartClarifyingAsync(TaskOrchestratorService orch, RunnerProfile profile)
+    {
+        var (grant, template) = await EnrollAsync(orch, profile);
+        var started = await orch.StartTaskAsync(template with
+        {
+            Workspace = profile.Delegated ? RunnerProfile.Scratch : "demo", DelegatedReport = profile.Delegated ? "local" : null,
+            Inputs = "Report by region", Priority = "high"
+        });
+        Assert.True(started.Ok, started.Error);
+        var job = (await orch.PulseAsync(grant.RuntimeId, new(profile, [], true), default))!.Job!;
+        Assert.True(job.SupportsClarification);
+        Assert.NotNull(await orch.ReportAsync(grant.RuntimeId, new(job.Attempt, 1, [new("started", "Ready")]), default));
+        return job;
+    }
+
+    [Fact]
+    public async Task Clarification_Is_Durable_Attempt_Bound_And_Independent_Of_Permission_Decisions()
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = (Profile with { Type = "local_pc" }).AsDelegated(false);
+        var attempt = (await StartClarifyingAsync(orch, profile)).Attempt;
+        var runId = attempt.RunId;
+        var id = (await store.GetRunAsync(runId))!.RuntimeId;
+        var question = new ClarificationRequest(attempt, 1, "Which scope?", ["All", "One"], clock.Now.AddMinutes(15));
+        var action = new ActionRequest(attempt, 1, RunnerActions.CopilotPermission, "Publish", new string('A', 64));
+        Assert.Null(await orch.RequestClarificationAsync(id, question with { Choices = ["One", "one"] }, default));
+        Assert.Null(await orch.RequestClarificationAsync(id, question with { Number = 2 }, default));
+        Assert.Null((await orch.RequestClarificationAsync(id, question, default))!.Answer);
+        var waiting = (await store.GetRunAsync(runId))!;
+        Assert.Equal("waiting", waiting.State);
+        Assert.Equal(question.Choices, Assert.Single(waiting.Dispatch!.Clarifications!).Request.Choices);
+        Assert.Null(await orch.RequestApprovalAsync(id, action, default));
+        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("completed", "Done")]), default));
+        Assert.Null(await orch.ReportAsync(id, new(attempt, 2, [new("blocked", "Other")]), default));
+        await Assert.ThrowsAsync<ArgumentException>(() => orch.MarkStandupReadAsync(runId, "activity", $"waiting:{waiting.Events[^1].Id}"));
+        var (restarted, _) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        Assert.Null((await restarted.RequestClarificationAsync(id, question, default))!.Answer);
+        Assert.Equal(waiting.Revision, (await store.GetRunAsync(runId))!.Revision);
+        Assert.Null(await restarted.RequestClarificationAsync(id, question with { Choices = ["Other"] }, default));
+        for (var minute = 0; minute < 11; minute++)
+        {
+            clock.Now = clock.Now.AddMinutes(1);
+            await restarted.PulseAsync(id, new(profile, [attempt], false), default);
+            await restarted.ReconcileDevicesAsync(default);
+        }
+        var answer = new ClarificationAnswer(attempt, 1, "All except draft");
+        Assert.False(await restarted.AnswerClarificationAsync(runId, answer with { Answer = " " }, default));
+        Assert.False(await restarted.AnswerClarificationAsync(runId, answer with { Attempt = attempt with { AttemptId = "old" } }, default));
+        Assert.True(await restarted.AnswerClarificationAsync(runId, answer, default));
+        Assert.False(await restarted.AnswerClarificationAsync(runId, answer, default));
+        Assert.Null(await restarted.RequestClarificationAsync("other", question, default));
+        Assert.Equal(answer.Answer, (await restarted.RequestClarificationAsync(id, question, default))!.Answer);
+        Assert.Equal(answer.Answer, (await restarted.RequestClarificationAsync(id, question, default))!.Answer);
+        var resumed = (await store.GetRunAsync(runId))!;
+        Assert.Equal("running", resumed.State);
+        Assert.Single(resumed.Events, e => e.Type == "clarification_consumed");
+        Assert.DoesNotContain(resumed.Logs, log => log.Contains(answer.Answer));
+        var next = question with { Number = 2, Question = "What format?", Choices = [] };
+        Assert.Null((await restarted.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.Null(await restarted.RequestClarificationAsync(id, next, default));
+        Assert.Null(await restarted.ReportAsync(id, new(attempt, 2, [new("blocked", ClarificationRequest.TimeoutMessage)]), default));
+        Assert.True(await restarted.DecideApprovalAsync(runId, new(action, true), default));
+        Assert.True((await restarted.RequestApprovalAsync(id, action, default))!.Approved);
+        Assert.Null((await restarted.RequestClarificationAsync(id, next, default))!.Answer);
+        Assert.False(await restarted.AnswerClarificationAsync(runId, answer, default));
+        Assert.Null(await restarted.RequestClarificationAsync(id, question, default));
+        Assert.True(await restarted.AnswerClarificationAsync(runId, new(attempt, 2, "Summary"), default));
+        Assert.Equal("Summary", (await restarted.RequestClarificationAsync(id, next, default))!.Answer);
+        Assert.Null(await restarted.RequestApprovalAsync(id, action, default));
+        Assert.Null(await restarted.ReportAsync(id, new(attempt, 2, [new("completed", "Done", "PRIVATE")]), default));
+        Assert.NotNull(await restarted.ReportAsync(id, new(attempt, 2, [new("completed", "Done")]), default));
+        Assert.Null(await restarted.RequestClarificationAsync(id, next, default));
+        Assert.Empty((await store.GetRunAsync(runId))!.Artifacts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Clarification_Deadline_Blocks_And_Retry_Adds_Context_Only_To_A_New_Run(bool workCenter)
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = Profile with { ManagedTools = [], ExecutionProtocol = "acp" };
+        if (workCenter) profile = (profile with { Type = "local_pc" }).AsDelegated(true, workCenter: true);
+        var job = await StartClarifyingAsync(orch, profile);
+        var attempt = job.Attempt;
+        var runId = attempt.RunId;
+        var id = (await store.GetRunAsync(runId))!.RuntimeId;
+        var question = new ClarificationRequest(attempt, 1, "Which regions?", [], clock.Now.AddMinutes(1));
+        Assert.NotNull(await orch.RequestClarificationAsync(id, question, default));
+        Assert.False((await orch.RetryRunAsync(runId, clarification: "East")).Ok);
+        clock.Now = question.ExpiresAt;
+        Assert.False(await orch.AnswerClarificationAsync(runId, new(attempt, 1, "Late"), default));
+        var report = $"## Blocked: {ClarificationRequest.TimeoutMessage}";
+        var note = Worker.TaskReport(job, report, null, AgencyAcp.BlockedReason(report));
+        Assert.NotNull(await orch.ReportAsync(id, new(attempt, 2, [note]), default));
+        var blocked = (await store.GetRunAsync(runId))!;
+        Assert.Equal("blocked", blocked.State);
+        Assert.Equal(question.Question, Assert.Single(blocked.Dispatch!.Clarifications!).Request.Question);
+        Assert.Equal(workCenter, blocked.Artifacts.Count == 0);
+        Assert.False((await orch.RetryRunAsync(runId, clarification: " ")).Ok);
+        Assert.False((await orch.RetryRunAsync(runId, clarification: new string('x', 4001))).Ok);
+        var retry = await orch.RetryRunAsync(runId, clarification: " East and West ");
+        Assert.True(retry.Ok, retry.Error);
+        Assert.Equal(runId, retry.Run!.RetryOf);
+        Assert.NotEqual(runId, retry.Run.Id);
+        Assert.Null(retry.Run.Dispatch!.Clarifications);
+        Assert.Equal(workCenter, retry.Run.Dispatch.LocalReportOnly);
+        Assert.Equal(job.RepositoryBinding, retry.Task!.RepositoryBinding);
+        Assert.Equal("high", retry.Task.Priority);
+        Assert.Equal("Report by region\n\nOwner clarification: East and West", retry.Task.Inputs);
+        Assert.Equal("Report by region", (await store.GetTaskAsync(blocked.TaskId))!.Inputs);
+        Assert.Equal(blocked.Revision, (await store.GetRunAsync(runId))!.Revision);
+        Assert.True((await orch.CancelRunAsync(retry.Run.Id)).Ok);
+        var unchanged = await orch.RetryRunAsync(runId);
+        Assert.True(unchanged.Ok, unchanged.Error);
+        Assert.Equal(job.Inputs, unchanged.Task!.Inputs);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Clarification_Cannot_Resume_After_Stop_Or_Lease_Loss(bool stop)
+    {
+        var clock = new Clock();
+        var (orch, store) = await CreateOrchestratorAsync(false, RunnerExecutionMode.HostedSimulation, clock);
+        var profile = Profile with { ExecutionProtocol = "acp", ManagedTools = [] };
+        var attempt = (await StartClarifyingAsync(orch, profile)).Attempt;
+        var id = (await store.GetRunAsync(attempt.RunId))!.RuntimeId;
+        var question = new ClarificationRequest(attempt, 1, "Which task?", [], clock.Now.AddMinutes(10));
+        Assert.NotNull(await orch.RequestClarificationAsync(id, question, default));
+        if (stop)
+        {
+            Assert.True((await orch.CancelRunAsync(attempt.RunId)).Ok);
+            Assert.True((await orch.RequestClarificationAsync(id, question, default))!.Cancel);
+        }
+        else
+        {
+            clock.Now = clock.Now.AddSeconds(91);
+            Assert.Null(await orch.RequestClarificationAsync(id, question, default));
+            await orch.ReconcileDevicesAsync(default);
+        }
+        Assert.False(await orch.AnswerClarificationAsync(attempt.RunId, new(attempt, 1, "All"), default));
+        Assert.Equal(stop ? "cancelling" : "interrupted", (await store.GetRunAsync(attempt.RunId))!.State);
+    }
+
     [Fact]
     public async Task Delegated_Upgrade_Preserves_Agent_And_Requires_Owner_And_Device_Agreement()
     {

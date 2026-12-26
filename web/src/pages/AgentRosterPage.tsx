@@ -36,7 +36,7 @@ import type { AgentDefinition, AgentLifecycle } from '../types/domain';
 import { computeAgentPerformance, formatRelative } from '../utils/performance';
 
 type RosterSortKey = 'performance' | 'deliverables' | 'speed' | 'name';
-const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 'blocked', 'cancelling',
+const statusFilters = ['available', 'queued', 'running', 'waiting', 'approval', 'clarification', 'blocked', 'cancelling',
   'online', 'offline', 'unknown', 'unready', 'failed', 'last_blocked', 'interrupted'] as const;
 
 export const AgentRosterPage: React.FC = () => {

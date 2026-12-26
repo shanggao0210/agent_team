@@ -495,7 +495,7 @@ export function PairedRunners({ open, onClose }: { open: boolean; onClose: () =>
                 <div className="field-hint">
                   <strong>Requirements on this {request.type === 'devbox' ? 'Dev Box' : 'PC'}</strong>
                   <p>Install Agency, sign in to Copilot and open PowerShell in the published Windows runner folder. Use your regular Windows account and allow outbound HTTPS.</p>
-                  <p>Redaction is best effort. {!workCenter && 'Scratch reports stay on the device. '}Task descriptions, inputs, status and approval metadata are always hosted.</p>
+                  <p>Redaction is best effort. {!workCenter && 'Scratch reports stay on the device. '}Task descriptions, inputs, status, approval metadata and clarifications are always hosted.</p>
                   {!delegated && request.type === 'local_pc' && <p>Managed runs deny ambient tools. Use <code>inspect FILE</code> to review a trusted capability file before starting with <code>run --capabilities=FILE</code>.</p>}
                   {actions !== 'none' && <>
                     <p>Granted checks run automatically in the checkout. Project code can access files and services with your Windows permissions, even without an edit grant.</p>

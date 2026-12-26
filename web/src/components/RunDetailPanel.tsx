@@ -19,6 +19,7 @@ import type { ArtifactRecord, RunRecord } from '../types/domain';
 import { formatDuration } from '../utils/performance';
 import { isPrivateReport, workspaceLabel } from '../utils/workspace';
 import { AgentAvatar } from './AgentAvatar';
+import { ClarificationForm } from './ClarificationForm';
 import { CopyRunLink, RunLogs } from './RunTools';
 import { ConnectivityBadge, LifecycleBadge, RunStateBadge } from './StatusBadge';
 
@@ -43,7 +44,7 @@ function ArtifactPreview({ artifact }: { artifact: ArtifactRecord }) {
 }
 
 function nextStep(run: RunRecord, offline: boolean) {
-  if (run.state === 'blocked') return 'Review the report and resolve the blocker before retrying.';
+  if (run.state === 'blocked') return 'Add missing information below or resolve the blocker before retrying.';
   if (run.state === 'interrupted') return 'Check the device for partial changes before retrying. The previous attempt may have executed.';
   if (offline) return 'Reconnect the runner in Execution Environments and check its status before retrying.';
   if (/rate limit|429|too many requests/i.test(run.errorMessage ?? '')) return 'Wait for the service rate limit to reset, then retry. Reduce the batch size if it happens again.';
@@ -119,6 +120,9 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState('');
   const blocked = run.state === 'blocked';
+  const originalRunId = run.retryOf;
+  const clarifications = run.dispatch?.clarifications;
+  const lastQuestion = clarifications?.at(-1);
   const needsRetry = blocked || run.state === 'failed' || run.state === 'interrupted';
 
   const task = tasks.find((t) => t.id === run.taskId);
@@ -169,12 +173,12 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
     ? Math.max(1000, new Date(run.endedAt).getTime() - new Date(run.startedAt).getTime())
     : null;
 
-  const handleRetry = async () => {
+  const handleRetry = async (clarification?: string) => {
     if (run.state === 'interrupted' && !window.confirm('The previous attempt may have executed. Check the device before starting another run. Continue?')) return;
     setRetrying(true);
     setRetryError('');
     try {
-      const res = await retryRun(run.id);
+      const res = await retryRun(run.id, clarification);
       if (!res.ok) setRetryError(res.error);
       else onRetryStarted?.(res.run);
     } catch (error) {
@@ -185,7 +189,7 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
   };
 
   const retryButton = (
-    <button type="button" className={`btn ${needsRetry ? 'btn-primary' : 'btn-sm'}`} onClick={handleRetry} disabled={retrying}>
+    <button type="button" className={`btn ${needsRetry ? 'btn-primary' : 'btn-sm'}`} onClick={() => void handleRetry()} disabled={retrying}>
       <RefreshCw size={13} aria-hidden="true" /> {retrying ? 'Starting…' : needsRetry ? 'Retry' : 'Re-run'}
     </button>
   );
@@ -227,6 +231,9 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
 
           <div className="row">
             <CopyRunLink runId={run.id} />
+            {originalRunId && <button type="button" className="btn btn-sm" onClick={() => openRunInWorkCenter(originalRunId)}>
+              View original run
+            </button>}
             {!needsRetry && retryButton}
             {deliverableArtifacts.length === 1 && (
               <button type="button" className="btn btn-primary" onClick={() => void handleDownload(deliverableArtifacts[0])}>
@@ -323,6 +330,25 @@ export const RunDetailPanel: React.FC<RunDetailPanelProps> = ({
               {needsRetry && retryButton}
             </div>
           </div>
+        )}
+        {!!clarifications?.length && (
+          <details className="memory-usage" open={blocked && !lastQuestion?.consumed}>
+            <summary>Clarifications ({clarifications.length})</summary>
+            {clarifications.map(({ request, answer, consumed }) => (
+              <div className="clarification-history" key={request.number}>
+                <strong>{request.question}</strong>
+                <div>{answer ?? 'No answer received.'}</div>
+                {answer && !consumed && <span className="field-hint">The runner did not acknowledge this answer.</span>}
+              </div>
+            ))}
+          </details>
+        )}
+        {blocked && (
+          <details className="clarified-retry">
+            <summary className="btn btn-sm">Provide clarification &amp; retry</summary>
+            <ClarificationForm retry clarification={lastQuestion?.consumed ? undefined : lastQuestion}
+              disabled={retrying} onRespond={handleRetry} />
+          </details>
         )}
         {retryError && <p className="banner banner-danger" role="alert">{retryError}</p>}
 

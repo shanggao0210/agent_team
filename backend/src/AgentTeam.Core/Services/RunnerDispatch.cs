@@ -174,7 +174,8 @@ public sealed partial class TaskOrchestratorService
         };
         return new(attempt, rt.Type, task.Workspace!, version.Name, version.Role, version.Version,
             version.Instructions, tools, task.Objective, task.Inputs, rt.RunTimeoutMinutes!.Value,
-            task.Repositories, task.RepositoryBinding, memory, SupportsBlocked: true, Delegated: run.Dispatch.Delegated);
+            task.Repositories, task.RepositoryBinding, memory, SupportsBlocked: true, Delegated: run.Dispatch.Delegated,
+            SupportsClarification: rt.Device.Profile.ExecutionProtocol == "acp");
     }
 
     public async Task<RunnerReceipt?> ReportAsync(string id, RunnerBatch batch, CancellationToken ct)
@@ -203,7 +204,9 @@ public sealed partial class TaskOrchestratorService
                     return null;
                 if (note.Kind == "cancelled" && run.State != "cancelling") return null;
                 var hasAnswer = note.Kind is "completed" or "blocked";
-                if (hasAnswer && (updated.State == "waiting" || dispatch.Approval?.Approved == false)) return null;
+                var blockedOnInput = note.Kind == "blocked" && note.Message == ClarificationRequest.TimeoutMessage &&
+                    dispatch.Clarifications?.LastOrDefault() is { Consumed: false } && dispatch.Approval is not { Consumed: false };
+                if (hasAnswer && (updated.State == "waiting" && !blockedOnInput || dispatch.Approval?.Approved == false)) return null;
                 if (RunRecord.IsTerminal(note.Kind) && i != batch.Notes.Length - 1) return null;
                 if (note.Kind == "started" && updated.Dispatch!.Sequence != 0) return null;
                 if (updated.State == "queued" && note.Kind is not ("started" or "failed" or "interrupted")) return null;
@@ -252,8 +255,8 @@ public sealed partial class TaskOrchestratorService
         var state = terminal ? kind : kind switch
         {
             "started" when run.State != "cancelling" => "running",
-            "approval_requested" => "waiting",
-            "approval_consumed" => "running",
+            "approval_requested" or "clarification_requested" => "waiting",
+            "approval_consumed" or "clarification_consumed" => "running",
             "cancel_requested" => "cancelling",
             _ => run.State
         };

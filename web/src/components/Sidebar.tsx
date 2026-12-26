@@ -17,7 +17,7 @@ import {
 import { useAppStore } from '../store/AppStore';
 import { hosted, signOut } from '../api/hostedAccess';
 import type { NavScreen } from '../types/domain';
-import { isActiveRunState, needsApproval } from '../utils/performance';
+import { isActiveRunState, needsApproval, needsInput } from '../utils/performance';
 import { AgentAvatar } from './AgentAvatar';
 import { AgentStatusBadges } from './StatusBadge';
 
@@ -192,6 +192,7 @@ export const Sidebar: React.FC = () => {
   const activeAgents = agents.filter((a) => a.lifecycle === 'active');
   const runningCount = runs.filter((r) => isActiveRunState(r.state)).length;
   const approvals = runs.filter(needsApproval);
+  const questions = runs.filter(needsInput);
 
   const navItems: Array<{
     id: NavScreen;
@@ -265,6 +266,13 @@ export const Sidebar: React.FC = () => {
               </button>
             );
           })}
+          {questions.length > 0 && (
+            <button type="button" className="nav-item nav-approvals" title="Needs your input"
+              aria-label={`Needs your input ${questions.length}`} onClick={() => openRunInWorkCenter(questions[0])}>
+              <span className="nav-item-left"><Bell size={17} /><span>Needs your input</span></span>
+              <span className="nav-count">{questions.length}</span>
+            </button>
+          )}
           {approvals.length > 0 && (
             <button type="button" className="nav-item nav-approvals" title="Pending approvals"
               aria-label={`Pending approvals ${approvals.length}`} onClick={() => openRunInWorkCenter(approvals[0])}>

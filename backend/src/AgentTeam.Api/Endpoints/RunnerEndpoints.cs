@@ -53,6 +53,12 @@ public static class RunnerEndpoints
             await service.DecideApprovalAsync(id, decision, ct) ? Results.Ok() :
                 Results.Conflict(new { error = "This approval is no longer pending. Refresh and check the run." }));
 
+        api.MapPost("/runs/{id}/clarification", async (string id, ClarificationAnswer answer,
+            TaskOrchestratorService service, CancellationToken ct) =>
+            await service.AnswerClarificationAsync(id, answer, ct) ? Results.Ok() :
+                Results.Conflict(new { error = "Answer must be 1-4000 characters and the question must still be pending. Refresh and check the run." }))
+            .WithMetadata(new RequestSizeLimitAttribute(32768));
+
         // A one-use invitation is the only credential accepted before owner approval.
         api.MapPost("/runner/pair", async (RunnerProfile profile, HttpContext context, TaskOrchestratorService service, CancellationToken ct) =>
         {
@@ -64,6 +70,11 @@ public static class RunnerEndpoints
         }).AllowAnonymous().WithMetadata(new RequestSizeLimitAttribute(65536));
 
         var devices = api.MapGroup("/runner/{id}").RequireAuthorization("DeviceOnly");
+        devices.MapPost("/clarification", async (string id, ClarificationRequest request, TaskOrchestratorService service, CancellationToken ct) =>
+        {
+            var reply = await service.RequestClarificationAsync(id, request, ct);
+            return reply is null ? Results.Conflict() : Results.Ok(reply);
+        }).WithMetadata(new RequestSizeLimitAttribute(24576));
         devices.MapPost("/approval", async (string id, ActionRequest request, TaskOrchestratorService service, CancellationToken ct) =>
         {
             var reply = await service.RequestApprovalAsync(id, request, ct);

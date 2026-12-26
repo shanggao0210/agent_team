@@ -9,7 +9,7 @@ import type {
   RunRecord,
   RuntimeConnectivity,
 } from '../types/domain';
-import { isActiveRunState, needsApproval, type AgentStatus } from '../utils/performance';
+import { isActiveRunState, needsApproval, needsInput, type AgentStatus } from '../utils/performance';
 import { agentIndicators, indicators } from './agentIndicators';
 
 function Indicator({ kind, title }: { kind: keyof typeof indicators; title: string }) {
@@ -41,7 +41,7 @@ export function AgentStatusBadges({ status, compact }: { status: AgentStatus; co
 
 export const RunStateBadge: React.FC<{ run: RunRecord }> = ({ run }) => {
   if (isActiveRunState(run.state)) {
-    return <Indicator kind={needsApproval(run) ? 'approval' : run.state} title="Run state" />;
+    return <Indicator kind={needsInput(run) ? 'clarification' : needsApproval(run) ? 'approval' : run.state} title="Run state" />;
   }
   switch (run.state) {
     case 'completed':

@@ -211,7 +211,7 @@ interface AppContextValue {
   providerMismatch: string | null;
   providerStatus: ProviderStatusDto | null;
   isHostedBackend: boolean;
-  runnerApi: Pick<ReturnType<typeof createApiClient>, 'inviteDevice' | 'manageDevice' | 'reviewRepository' | 'decideApproval' | 'baseUrl'>;
+  runnerApi: Pick<ReturnType<typeof createApiClient>, 'inviteDevice' | 'manageDevice' | 'reviewRepository' | 'decideApproval' | 'answerClarification' | 'baseUrl'>;
   refreshFromBackend: () => Promise<PersistedState | undefined>;
   runtimeTypeLabels: Record<RuntimeType, string>;
   retryConnection: () => void;
@@ -242,7 +242,7 @@ interface AppContextValue {
   ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
   cancelRun: (runId: string) => Promise<{ ok: boolean; message: string }>;
   retryRun: (
-    runId: string
+    runId: string, clarification?: string
   ) => Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }>;
   saveSchedule: (input: CreateScheduleInput, scheduleId?: string) => Promise<ScheduleRecord>;
   toggleScheduleEnabled: (scheduleId: string) => Promise<void>;
@@ -1064,6 +1064,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: taskId,
       workspace: input.workspace,
       repositories: input.repositories,
+      delegatedReport: input.delegatedReport,
       objective: input.objective.trim(),
       inputs: input.inputs.trim(),
       agentId: agent.id,
@@ -1144,10 +1145,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const retryRun = async (
-    runId: string
+    runId: string, clarification?: string
   ): Promise<{ ok: true; run: RunRecord } | { ok: false; error: string }> => {
     if (appMode !== 'simulate') {
-      const res = await activeClient.retryRun(runId);
+      const res = await activeClient.retryRun(runId, clarification);
       if (!res.ok || !res.run) {
         return { ok: false, error: res.error ?? 'Failed to retry run.' };
       }
@@ -1157,10 +1158,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const run = state.runs.find((r) => r.id === runId);
     const task = run ? state.tasks.find((t) => t.id === run.taskId) : undefined;
     if (!task) return { ok: false, error: 'Original task not found.' };
+    if (clarification !== undefined && (run?.state !== 'blocked' || !clarification.trim() || clarification.length > 4000)) {
+      return { ok: false, error: 'Provide 1–4000 characters of clarification for a blocked run.' };
+    }
     return startTask({
       objective: task.objective,
-      inputs: task.inputs,
+      inputs: clarification === undefined ? task.inputs : `${task.inputs}\n\nOwner clarification: ${clarification.trim()}`.trimStart(),
       workspace: task.workspace,
+      delegatedReport: task.delegatedReport,
       repositories: task.repositories,
       agentId: task.agentId,
       runtimeId: task.runtimeId,
@@ -1433,7 +1438,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const run = state.runs.find(r => r.id === runId);
       const activity = run && standupActivity(run, watchedUpdates[runId]);
       if (!activity?.canRead || activity.update !== item.activity) {
-        throw new Error('Watch the latest task update or respond to the pending approval first.');
+        throw new Error('Watch the latest task update or respond to the pending request first.');
       }
     }
     if (appMode !== 'simulate') {

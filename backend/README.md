@@ -133,6 +133,14 @@ The `agentteam-perform` tool connects through a per-attempt, current-user Window
 
 **Direct Local mode** is separate. New direct registrations default to ACP with explicit filesystem and shell grants only. Existing JSONL registrations and legacy named-profile and base-config presets retain JSONL. For managed tools and approvals use a paired runner. ACP captures the final response as a deliverable rather than relying on CLI transcript or usage files.
 
+### V2.3.3 Interactive clarification
+
+- **Work Center → Active:** select **Needs your input** to see the question. Choose a suggestion and edit it, or type a custom answer (up to 4,000 characters). **Respond and continue** sends the answer into the same Copilot session. It is task context, not an action approval. Existing permissions, validation requirements, action budgets and the task clock do not reset.
+- **Deadline:** the runner keeps its slot and renews its lease while waiting. The earlier of the hosted and local task limits applies, not the ten-minute approval timer. If the runner times out waiting for input, the run becomes **Blocked**. Stop, lease loss and revocation still end execution. A late answer cannot revive that session.
+- **Work Center → History → Blocked:** **Provide clarification & retry** adds context to a new run linked to the original. Review any prior actions before retrying. The original task, report and schedule are unchanged. **Retry** still uses the original inputs. This also works for older blocked runs.
+- **Privacy:** the workspace stores questions, suggested answers and owner replies even when reports stay local. The runner filters questions and choices using the report redaction rules before sending them. Redaction is best effort; do not enter secrets or restricted data. The question exchange does not upload local reports or the Copilot transcript.
+- **Rollout:** update the API, web app and paired runner. Managed, classic Delegated and Work Center automation support live clarification over ACP. The agent ends a turn with `## Clarification needed: <question>` followed by zero to six `- <choice>` lines. Only a complete question turn triggers the exchange. Older APIs, JSONL compatibility mode, direct Local, simulation and historical Ask Agent do not use this live protocol.
+
 **Learning.** In **Agent Roster → View details**, rate finished work and add feedback. Under **Memory → Learning**, inspect the source runs, dismiss a suggestion, or edit and accept it. Learning is derived on demand from retained history outside the delivery path; no model invocation, training job, or new database migration is required.
 
 - Two or more consecutive, distinct successful tasks in the last 90 days can supply an automatic lesson for the same agent version, normalized objective, runner, workspace and repository binding. Validation checks must agree. Only recorded outcomes and check names form the suggestion, never commands from reports. A retry, blocker, failure, interruption, cancellation, rating below four, written feedback or attention note breaks the sequence. A change of scope or version prevents reuse.
@@ -243,7 +251,7 @@ Each execution session has its own bounded context. The runner executes managed 
 
 `@scratch` is a reserved workspace for V2 tasks and schedules with **no repository selection and no native grants**. A new temporary directory is removed after execution, including cancellation. The worker keeps private reports in `%LOCALAPPDATA%\AgentTeam\Runner\ScratchReports\<run-id>.md`. Startup and daily idle cleanup use the current runner policy (`scratchReportDays` 1–365, default 30); cleanup waits while the runner is stopped. This policy does not delete shared reports, Copilot's own session data, logs or external service records.
 
-The API stores agent configuration, objectives, inputs, status, approval metadata and timing even for scratch runs. Only [Work Center automation](#work-center-automation) supports shared scratch reports with consent. Copilot and selected servers still process task data. **Local report does not mean offline execution.** Use only approved organizations, accounts and data. Reports may include MCP-derived information.
+The API stores agent configuration, objectives, inputs, status, clarifications, approval metadata and timing even for scratch runs. Only [Work Center automation](#work-center-automation) supports shared scratch reports with consent. Copilot and selected servers still process task data. **Local report does not mean offline execution.** Use only approved organizations, accounts and data. Reports may include MCP-derived information.
 
 ### Development permissions and action profiles
 

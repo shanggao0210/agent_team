@@ -6,6 +6,8 @@ namespace AgentTeam.Api.Endpoints;
 
 public static class TaskAndRunEndpoints
 {
+    public sealed record ClarifiedRetry(string Answer);
+
     public static RouteGroupBuilder MapTaskAndRunEndpoints(this RouteGroupBuilder api)
     {
         api.MapPost("/tasks", async (CreateTaskRequest req, TaskOrchestratorService orchestrator, CancellationToken ct) =>
@@ -36,6 +38,12 @@ public static class TaskAndRunEndpoints
             var result = await orchestrator.RetryRunAsync(id, ct);
             return result.Ok ? Results.Created($"/api/runs/{result.Run!.Id}", result) : Results.BadRequest(result);
         });
+
+        runs.MapPost("/{id}/clarify-and-retry", async (string id, ClarifiedRetry request, TaskOrchestratorService orchestrator, CancellationToken ct) =>
+        {
+            var result = await orchestrator.RetryRunAsync(id, ct, request.Answer ?? "");
+            return result.Ok ? Results.Created($"/api/runs/{result.Run!.Id}", result) : Results.BadRequest(result);
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(32768));
 
         runs.MapPut("/{id}/rating", async (string id, RateRunRequest req, TaskOrchestratorService orchestrator, CancellationToken ct) =>
         {

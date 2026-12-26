@@ -272,7 +272,8 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             : new RunnerNote("failed", "Execution failed. Review the local report on the runner.");
         if (note.Kind != "completed" || blocker == null) return note;
 
-        var reason = localOnly ? "Review the local report on the runner." : LocalPcRuntimeAdapter.RedactReport(blocker);
+        var reason = localOnly && blocker != ClarificationRequest.TimeoutMessage
+            ? "Review the local report on the runner." : LocalPcRuntimeAdapter.RedactReport(blocker);
         // Older APIs reject unknown terminal kinds, including the attached report.
         return job.SupportsBlocked
             ? note with { Kind = "blocked", Message = reason }
@@ -315,12 +316,40 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 return;
             }
             await Report(new("started", "Device accepted assignment."));
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(Math.Min(job.TimeoutMinutes, device.TimeoutMinutes)));
+            var duration = TimeSpan.FromMinutes(Math.Min(job.TimeoutMinutes, device.TimeoutMinutes));
+            var deadline = DateTimeOffset.UtcNow.Add(duration);
+            using var timeout = new CancellationTokenSource(duration);
             using var running = CancellationTokenSource.CreateLinkedTokenSource(lease, active.Cancel.Token, timeout.Token);
             var events = Channel.CreateBounded<RunnerNote>(64);
             var cleanupWarning = scratch ? "Cleanup warning: a temporary scratch directory may remain. Check the runner console." :
                 "Cleanup warning: a temporary checkout or its directory may remain. Check the runner console and git worktree list before retrying.";
             var cleanupFailed = false;
+            var waitingForInput = false;
+            var questionNumber = 0;
+            async Task<string> Ask(string question, string[] choices, CancellationToken ct)
+            {
+                waitingForInput = true;
+                var request = new ClarificationRequest(job.Attempt, ++questionNumber, question, choices, deadline);
+                while (true)
+                {
+                    var reply = await SendAsync<ClarificationReply>("clarification", () => request, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (reply?.Cancel == true)
+                    {
+                        active.Cancel.Cancel();
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    if (reply == null || reply.Answer != null && !ClarificationRequest.ValidAnswer(reply.Answer))
+                        throw new ActionDeniedException("Clarification expired or no longer valid. Review the task before retrying.");
+                    if (reply.Answer != null)
+                    {
+                        waitingForInput = false;
+                        return reply.Answer;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                }
+            }
+            AskForClarification? ask = job.SupportsClarification && execute == null ? Ask : null;
             async Task<RunnerNote> Run()
             {
                 DevelopmentBroker? broker = null;
@@ -364,10 +393,10 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                         var directory = temporary?.FullName ?? path!;
                         WorkspaceFiles.CheckRoot(directory, root, null);
                         report = await LocalPcRuntimeAdapter.ExecuteDelegatedAsync(job, directory, Publish,
-                            session.ApproveCopilotAsync, running.Token);
+                            session.ApproveCopilotAsync, running.Token, ask);
                     }
                     else if (execute == null)
-                        (report, failure) = await session.RunAcpAsync(temporary!.FullName, broker, running.Token);
+                        (report, failure) = await session.RunAcpAsync(temporary!.FullName, broker, running.Token, ask);
                     else if (broker != null)
                         (report, failure) = await broker.RunAsync(session.AskAsync, running.Token);
                     else report = await session.AskAsync(temporary?.FullName ?? path!, null, running.Token);
@@ -385,7 +414,9 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                 }
                 catch (OperationCanceledException) when (timeout.IsCancellationRequested)
                 {
-                    failure = "Local execution timeout reached.";
+                    if (waitingForInput)
+                        report = $"## Blocked: {ClarificationRequest.TimeoutMessage}" + broker?.ActionSummary();
+                    else failure = "Local execution timeout reached.";
                 }
                 catch (ActionDeniedException ex)
                 {
@@ -497,7 +528,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
             ct.ThrowIfCancellationRequested();
             var body = request();
             // Idle polls wait up to 20s and report uploads can be large. Keep active renewals and small receipts short.
-            var urgent = body is RunnerPulse { Active.Length: > 0 } or RunnerBatch { Notes: [{ Report: null }] };
+            var urgent = body is RunnerPulse { Active.Length: > 0 } or RunnerBatch { Notes: [{ Report: null }] } or ClarificationRequest;
             try
             {
                 using var deadline = urgent ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;

@@ -25,7 +25,7 @@ import { useAppStore } from '../store/AppStore';
 import { EmptyTeam } from '../components/EmptyTeam';
 import { StandupItem, type StandupEntry } from '../components/StandupItem';
 import type { AgentDefinition } from '../types/domain';
-import { computeAgentPerformance, formatDuration, formatRelative, isActiveRunState, needsApproval, standupActivity } from '../utils/performance';
+import { computeAgentPerformance, currentClarification, formatDuration, formatRelative, isActiveRunState, needsApproval, needsInput, standupActivity } from '../utils/performance';
 
 export const TeamDashboardPage: React.FC = () => {
   const {
@@ -117,6 +117,15 @@ export const TeamDashboardPage: React.FC = () => {
                 runId: run.id,
               });
             }
+          } else if (needsInput(run)) {
+            issues.unshift({
+              id: `clarification-${run.id}`,
+              tone: 'warn',
+              title: `Waiting for your input: ${taskTitle}`,
+              detail: currentClarification(run)!.request.question,
+              runId: run.id,
+              needsInput: true,
+            });
           } else if (needsApproval(run)) {
             issues.unshift({
               id: `approval-${run.id}`,

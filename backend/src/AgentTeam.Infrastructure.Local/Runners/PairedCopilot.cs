@@ -128,7 +128,7 @@ public sealed partial class LocalPcRuntimeAdapter
     }
 
     public static Task<string> ExecuteDelegatedAsync(RunnerJob job, string directory, Action<RunnerNote> publish,
-        Func<AcpPermission, CancellationToken, Task> approveOnce, CancellationToken ct)
+        Func<AcpPermission, CancellationToken, Task> approveOnce, CancellationToken ct, AskForClarification? ask = null)
     {
         if (!job.Delegated || approveOnce == null) throw new ArgumentException("A delegated job and approval handler are required.");
         var text = $"""
@@ -143,19 +143,19 @@ public sealed partial class LocalPcRuntimeAdapter
             Return a standalone Markdown report of actual results. Do not include secrets or credentials.
             {AgencyAcp.OutcomeInstruction}
             """;
-        return RunAcpAsync(DelegatedStartInfo(directory), text, directory, publish, [], null, approveOnce, ct);
+        return RunAcpAsync(DelegatedStartInfo(directory), text, directory, publish, [], null, approveOnce, ct, ask);
     }
 
     public static async Task<string> ExecuteAcpAsync(RunnerJob job, string directory, Action<RunnerNote> publish,
-        PairedPrompt prompt, object[] servers, Func<string?>? pendingChecks, CancellationToken ct)
+        PairedPrompt prompt, object[] servers, Func<string?>? pendingChecks, CancellationToken ct, AskForClarification? ask = null)
     {
         var (info, text) = PairedStartInfo(job with { Tools = [] }, directory, false, prompt, true, servers.Length > 0);
-        return await RunAcpAsync(info, text!, directory, publish, servers, pendingChecks, null, ct);
+        return await RunAcpAsync(info, text!, directory, publish, servers, pendingChecks, null, ct, ask);
     }
 
     private static async Task<string> RunAcpAsync(ProcessStartInfo info, string text, string directory,
         Action<RunnerNote> publish, object[] servers, Func<string?>? pendingChecks,
-        Func<AcpPermission, CancellationToken, Task>? approveOnce, CancellationToken ct)
+        Func<AcpPermission, CancellationToken, Task>? approveOnce, CancellationToken ct, AskForClarification? ask)
     {
         info.FileName = FindAgency() ?? throw new InvalidOperationException("Install agency.exe on PATH.");
         if (approveOnce == null) info.WorkingDirectory = Path.GetDirectoryName(info.FileName)!;
@@ -165,9 +165,9 @@ public sealed partial class LocalPcRuntimeAdapter
         {
             await client.OpenAsync(directory, servers, ct);
             initializing = false;
-            var report = await client.PromptAsync(text, ct);
+            var report = await client.PromptForReportAsync(text, ask, ct);
             if (pendingChecks?.Invoke() is { } reminder)
-                report = await client.PromptAsync(reminder, ct);
+                report = await client.PromptForReportAsync(reminder, ask, ct);
             return report;
         }
         catch (TimeoutException ex) when (initializing)

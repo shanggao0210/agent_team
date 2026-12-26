@@ -20,6 +20,7 @@ export const indicators = {
   running: { label: 'Running', Icon: Activity, tone: 'info' },
   waiting: { label: 'Waiting', Icon: Clock, tone: 'warning' },
   approval: { label: 'Waiting for approval', Icon: Clock, tone: 'warning' },
+  clarification: { label: 'Waiting for your input', Icon: CircleHelp, tone: 'warning' },
   blocked: { label: 'Blocked', Icon: AlertTriangle, tone: 'danger' },
   cancelling: { label: 'Cancelling', Icon: Square, tone: 'neutral' },
   failed: { label: 'Last run failed', Icon: CircleX, tone: 'danger' },

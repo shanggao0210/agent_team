@@ -116,7 +116,8 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
 
     private sealed record ReadRequest(string Action, string Path, int Offset = 0);
 
-    public async Task<(string Report, string? Failure)> RunAcpAsync(string directory, DevelopmentBroker? broker, CancellationToken ct)
+    public async Task<(string Report, string? Failure)> RunAcpAsync(string directory, DevelopmentBroker? broker,
+        CancellationToken ct, AskForClarification? ask = null)
     {
         if (broker != null) await broker.OpenAsync(ct);
         var actions = job.Tools.Where(t => !RunnerActions.IsManaged(t)).ToList();
@@ -157,7 +158,7 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
             return result;
         }
         Task<string> Run(object[] servers, CancellationToken token) =>
-            LocalPcRuntimeAdapter.ExecuteAcpAsync(job, directory, publish, prompt, servers, () => broker?.PendingChecks(), token);
+            LocalPcRuntimeAdapter.ExecuteAcpAsync(job, directory, publish, prompt, servers, () => broker?.PendingChecks(), token, ask);
         var report = actions.Count == 0 ? await Run([], ct) :
             await CapabilityGateway.RunAsync(actions, Perform, Run, ct);
         return broker?.Finish(report) ?? (report, null);

@@ -16,8 +16,22 @@ export function needsApproval(run: RunRecord) {
   return run.state === 'waiting' && !!approval && !approval.consumed && approval.approved == null;
 }
 
+export function currentClarification(run: RunRecord) {
+  const last = run.dispatch?.clarifications?.at(-1);
+  return run.state === 'waiting' && last && !last.consumed ? last : undefined;
+}
+
+export function needsInput(run: RunRecord) {
+  const current = currentClarification(run);
+  return !!current && current.answer == null;
+}
+
+function needsResponse(run: RunRecord) {
+  return needsApproval(run) || needsInput(run);
+}
+
 export function standupActivity(run: RunRecord, watched?: string) {
-  if (!isActiveRunState(run.state) || needsApproval(run)) return;
+  if (!isActiveRunState(run.state) || needsResponse(run)) return;
   const latest = run.events.at(-1);
   // Heartbeats change the dispatch revision but not the update shown in Standup.
   const update = `${run.state}:${latest?.id ?? ''}`;
@@ -52,7 +66,7 @@ export function canAssignTask(runtime?: RuntimeInstance) {
 export interface AgentStatus {
   lifecycle: AgentLifecycle;
   connectivity: RuntimeConnectivity;
-  activity?: ActiveRunState | 'approval' | 'blocked' | 'available' | 'unready';
+  activity?: ActiveRunState | 'approval' | 'clarification' | 'blocked' | 'available' | 'unready';
   lastIssue?: 'failed' | 'interrupted' | 'last_blocked';
   activeRun?: RunRecord;
   lastFinished?: RunRecord;
@@ -69,7 +83,7 @@ export function getAgentStatus(
   const status: AgentStatus = { lifecycle, connectivity, activeRun, lastFinished };
   // A queued run can already be projected as running or waiting on the agent.
   if (activeRun && isActiveRunState(activeRun.state)) {
-    status.activity = needsApproval(activeRun) ? 'approval' : activeRun.state;
+    status.activity = needsInput(activeRun) ? 'clarification' : needsApproval(activeRun) ? 'approval' : activeRun.state;
   } else if (executionState === 'running' || executionState === 'waiting' || executionState === 'blocked') {
     status.activity = executionState;
   } else if (lifecycle === 'active' && connectivity === 'online') {
@@ -89,8 +103,8 @@ export function getTeamStatus(agents: AgentDefinition[], runtimes: RuntimeInstan
     const previous = group.get(run.agentId);
     if (previous) {
       // Prefer actionable work over a newer background run.
-      if (needsApproval(previous) && !needsApproval(run)) continue;
-      if (needsApproval(previous) === needsApproval(run) &&
+      if (needsResponse(previous) && !needsResponse(run)) continue;
+      if (needsResponse(previous) === needsResponse(run) &&
           Date.parse(previous.endedAt ?? previous.startedAt) >= Date.parse(run.endedAt ?? run.startedAt)) continue;
     }
     group.set(run.agentId, run);

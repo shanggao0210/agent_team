@@ -14,6 +14,7 @@ export interface StandupEntry {
   runId?: string;
   readItem?: StandupReadItem;
   canRetry?: boolean;
+  needsInput?: boolean;
 }
 
 export function StandupItem({ item }: { item: StandupEntry }) {
@@ -83,7 +84,7 @@ export function StandupItem({ item }: { item: StandupEntry }) {
         )}
         {runId && (
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => openRunInWorkCenter(runId)}>
-            {tone === 'live' ? 'Watch' : tone === 'ok' ? 'Details' : 'Inspect'}
+            {item.needsInput ? 'Respond' : tone === 'live' ? 'Watch' : tone === 'ok' ? 'Details' : 'Inspect'}
             <ArrowUpRight size={12} aria-hidden="true" />
           </button>
         )}

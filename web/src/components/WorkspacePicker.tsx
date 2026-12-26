@@ -31,7 +31,7 @@ function SessionPicker({ runtime, initial, scratch, share }: WorkspaceProps & { 
         <input type="checkbox" checked={!privateReport} onChange={e => setPrivateReport(!e.target.checked)} />
         Store the full redacted report in Work Center
       </label>}
-      <span className="field-hint">Task inputs, status and approval metadata are hosted. {policy === 'shared'
+      <span className="field-hint">Task inputs, status, approval metadata and clarifications are hosted. {policy === 'shared'
         ? 'Work Center receives a redacted report. Redaction is best effort.' : 'The report stays on the device.'}
         {center && !share && ' Enable report sharing in Agent Roster to see results here.'}</span>
       {initial && (initial.delegatedReport !== policy || (center && initial.repositoryBinding !== profile.executionProfile)) && <label className="row">
@@ -51,7 +51,7 @@ function SessionPicker({ runtime, initial, scratch, share }: WorkspaceProps & { 
       <span className="field-hint">
         A temporary folder on {runtime.name} is removed after the task.
         {policy === 'local' && ` Reports stay on the device for ${profile?.scratchReportDays ?? 30} days.`}
-        The objective, inputs, status and approval metadata are still hosted. Copilot and selected tools process task data.
+        The objective, inputs, status, approval metadata and clarifications are still hosted. Copilot and selected tools process task data.
         {runtime.connectivity !== 'online' && ' The runner is unavailable. Work queues for up to 24 hours.'}
       </span>
     </> : <RegisteredWorkspace runtime={runtime} initial={initial?.workspace === SCRATCH ? undefined : initial} />}

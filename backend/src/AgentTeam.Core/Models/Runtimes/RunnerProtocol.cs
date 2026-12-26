@@ -144,8 +144,26 @@ public sealed record RunnerDevice(string Status, DateTimeOffset PairUntil, strin
 
 public sealed record Dispatch(DateTimeOffset QueueUntil, string? AttemptId = null,
     DateTimeOffset? LeaseUntil = null, int Sequence = 0, RunApproval? Approval = null, bool LocalReportOnly = false,
-    bool Delegated = false);
+    bool Delegated = false, RunClarification[]? Clarifications = null);
 public sealed record Attempt(string RunId, string AttemptId);
+public sealed record ClarificationRequest(Attempt Attempt, int Number, string Question, string[] Choices, DateTimeOffset ExpiresAt)
+{
+    public const string TimeoutMessage = "Task timed out waiting for your input. Provide clarification and retry.";
+
+    public bool Matches(ClarificationRequest other) => Attempt == other.Attempt && Number == other.Number &&
+        Question == other.Question && ExpiresAt == other.ExpiresAt && Choices.SequenceEqual(other.Choices);
+
+    public static bool ValidQuestion(string? question, string[]? choices) =>
+        question is { Length: <= 1024 } && !string.IsNullOrWhiteSpace(question) && !question.Any(char.IsControl) &&
+        choices is { Length: <= 6 } && choices.All(c => c is { Length: <= 256 } && !string.IsNullOrWhiteSpace(c) && !c.Any(char.IsControl)) &&
+        choices.Distinct(StringComparer.OrdinalIgnoreCase).Count() == choices.Length;
+
+    public static bool ValidAnswer(string? text) => text is { Length: <= 4000 } && !string.IsNullOrWhiteSpace(text) &&
+        !text.Any(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t'));
+}
+public sealed record RunClarification(ClarificationRequest Request, string? Answer = null, bool Consumed = false);
+public sealed record ClarificationAnswer(Attempt Attempt, int Number, string Answer);
+public sealed record ClarificationReply(string? Answer = null, bool Cancel = false);
 public sealed record ActionRequest(Attempt Attempt, int Number, string Tool, string Description, string Digest,
     string? Repository = null, string? Details = null)
 {
@@ -159,7 +177,7 @@ public sealed record RunnerPulse(RunnerProfile Profile, Attempt[] Active, bool R
 public sealed record RunnerJob(Attempt Attempt, string Type, string Workspace, string Name, string Role,
     int Version, string Instructions, string[] Tools, string Objective, string Inputs, int TimeoutMinutes,
     string[]? Repositories = null, string? RepositoryBinding = null, string? MemoryContext = null,
-    bool SupportsBlocked = false, bool Delegated = false)
+    bool SupportsBlocked = false, bool Delegated = false, bool SupportsClarification = false)
 {
     public bool WorkCenter => Delegated && RepositoryBinding == RunnerProfile.WorkCenterProfile;
 }

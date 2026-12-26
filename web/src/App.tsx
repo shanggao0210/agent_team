@@ -9,7 +9,7 @@ import { TeamDashboardPage } from './pages/TeamDashboardPage';
 import { WorkCenterPage } from './pages/WorkCenterPage';
 import { AppProvider, useAppStore } from './store/AppStore';
 import type { NavScreen } from './types/domain';
-import { formatRelative, needsApproval } from './utils/performance';
+import { formatRelative, needsApproval, needsInput } from './utils/performance';
 
 const SCREEN_META: Record<NavScreen, { title: string; subtitle: string }> = {
   team: {
@@ -107,6 +107,7 @@ const Shell: React.FC = () => {
   } = useAppStore();
   const meta = SCREEN_META[activeScreen];
   const pending = runs.filter(needsApproval);
+  const questions = runs.filter(needsInput);
 
   return (
     <div className="app-shell">
@@ -118,6 +119,12 @@ const Shell: React.FC = () => {
             <p>{meta.subtitle}</p>
           </div>
           <div className="topbar-actions">
+            {questions.length > 0 && (
+              <button className="btn btn-sm" onClick={() => openRunInWorkCenter(questions[0].id)} aria-live="polite">
+                <AlertTriangle size={15} aria-hidden="true" />
+                Needs your input ({questions.length})
+              </button>
+            )}
             {pending.length > 0 && (
               <button className="btn btn-sm" onClick={() => openRunInWorkCenter(pending[0].id)} aria-live="polite">
                 <AlertTriangle size={15} aria-hidden="true" />

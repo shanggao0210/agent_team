@@ -113,6 +113,21 @@ public sealed class ManagedSessionTests
               }
               const update = (sessionUpdate, text, sessionId='isolated') => emit({method:'session/update',
                 params:{sessionId,update:{sessionUpdate,content:{type:'text',text}}}});
+              if (question.startsWith('clarify-') || question.startsWith('Owner clarification')) {
+                const finish = text => {
+                  update('agent_message_chunk',text);
+                  emit({id,result:{stopReason:'end_turn'}});
+                };
+                const marker = '## Clarification needed: ';
+                if (question.startsWith('clarify-unsafe')) return finish(marker + 'Token: PRIVATE');
+                if (question.startsWith('clarify-invalid')) return finish(marker + 'Scope?\nreport text');
+                if (question.startsWith('clarify-quoted')) return finish('Example:\n' + marker + 'Scope?');
+                if (turns++ === 0 && question.includes(marker)) return finish(marker + 'Scope?\n- All\n- One\n- secret=PRIVATE');
+                if (turns === 2 && question.includes('"All"')) return finish(marker + 'Which format?');
+                if (turns !== 3 || !question.includes('"Summary"')) process.exit(4);
+                pending = id;
+                return requestBoard('ask-1','wit_update_work_item','edit',{project:'Demo',id:42});
+              }
               if (question === 'permission') return emit({id:43,method:'session/request_permission',params:{sessionId:'isolated'}});
               if (question.startsWith('ask')) {
                 pending = id;
@@ -407,6 +422,57 @@ public sealed class ManagedSessionTests
 
         Assert.Contains("code 7", (await Assert.ThrowsAnyAsync<IOException>(() => Run("bad-exit"))).Message);
         Assert.Contains("did not complete", (await Assert.ThrowsAsync<InvalidOperationException>(() => Run("partial"))).Message);
+    }
+
+    [Fact]
+    public async Task Acp_Clarifications_Continue_In_One_Session_Without_Granting_A_Tool_Permit()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var notes = new List<RunnerNote>();
+        var approvals = new List<ActionRequest>();
+        var session = new ExecutionSession(_job with { Delegated = true }, new(), null, notes.Add,
+            (request, _) => { approvals.Add(request); return Task.CompletedTask; });
+        Assert.Equal(1, session.NextApproval());
+        await using var client = ScriptedAcp(fixture, notes.Add, session.ApproveCopilotAsync);
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        var questions = new List<string>();
+        var report = await client.PromptForReportAsync("clarify-report", (question, choices, _) =>
+        {
+            questions.Add(question);
+            Assert.Empty(approvals);
+            if (questions.Count == 1) Assert.Equal(["All", "One"], choices);
+            else Assert.Empty(choices);
+            return Task.FromResult(questions.Count == 1 ? "All" : "Summary");
+        }, timeout.Token);
+        Assert.Equal(["Scope?", "Which format?"], questions);
+        Assert.Equal(2, Assert.Single(approvals).Number);
+        Assert.Equal("executed once", report);
+        Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(notes));
+    }
+
+    [Fact]
+    public async Task Acp_Clarification_Requires_A_Safe_Whole_Turn_And_Can_Be_Cancelled_While_Waiting()
+    {
+        using var fixture = new ManagedToolFixture();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var client = ScriptedAcp(fixture, _ => { });
+        await client.OpenAsync(fixture.Root, [], timeout.Token);
+        Task<string> Reject(string question, string[] choices, CancellationToken ct) =>
+            throw new InvalidOperationException("Unexpected owner prompt.");
+        foreach (var scenario in new[] { "clarify-invalid", "clarify-unsafe" })
+        {
+            var result = await client.PromptForReportAsync(scenario, Reject, timeout.Token);
+            Assert.NotNull(AgencyAcp.BlockedReason(result));
+            Assert.DoesNotContain("PRIVATE", result);
+        }
+        Assert.StartsWith("Example:", await client.PromptForReportAsync("clarify-quoted", Reject, timeout.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.PromptForReportAsync("clarify-report", (_, _, ct) =>
+            {
+                timeout.Cancel();
+                return Task.FromCanceled<string>(ct);
+            }, timeout.Token));
     }
 
     [Fact]

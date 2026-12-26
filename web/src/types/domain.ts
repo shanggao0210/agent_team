@@ -82,6 +82,9 @@ export type EventType =
   | 'approval_approved'
   | 'approval_rejected'
   | 'approval_consumed'
+  | 'clarification_requested'
+  | 'clarification_answered'
+  | 'clarification_consumed'
   | 'interrupted'
   | 'blocked'
   | 'completed'
@@ -269,11 +272,32 @@ export interface RunApproval {
   consumed: boolean;
 }
 
+export interface RunClarification {
+  request: {
+    attempt: ActionRequest['attempt'];
+    number: number;
+    question: string;
+    choices: string[];
+    expiresAt: string;
+  };
+  answer?: string | null;
+  consumed: boolean;
+}
+
 export type StandupReadItem = 'result' | 'follow-up' | { activity: string };
 
 export interface RunRecord {
   id: string;
-  dispatch?: { queueUntil: string; attemptId?: string; leaseUntil?: string; sequence: number; approval?: RunApproval; localReportOnly?: boolean; delegated?: boolean };
+  dispatch?: {
+    queueUntil: string;
+    attemptId?: string;
+    leaseUntil?: string;
+    sequence: number;
+    approval?: RunApproval;
+    clarifications?: RunClarification[];
+    localReportOnly?: boolean;
+    delegated?: boolean;
+  };
   taskId: string;
   agentId: string;
   agentVersion: number;

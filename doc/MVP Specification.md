@@ -86,6 +86,11 @@ Deliver as a browser-based, desktop-first web application (not a native desktop 
 - With [Work Center automation](../backend/README.md#work-center-automation), verified routine reads and creation of new scratch notes proceed once without interruption. Other prompts show the operation, reason and a redacted preview for a one-time decision. Unknown tools, commands, destructive actions and external changes cannot receive automatic approval.
 - With runner and agent consent, Work Center stores the complete redacted report, including scratch outcomes and blockers. Tasks and schedules can opt out. Existing registrations, private runs, retries and schedules cannot silently gain authority or report sharing.
 
+### V2.3.3 — Interactive clarification
+- On paired ACP tasks, **Waiting for your input** is distinct from **Waiting for approval**. Work Center, the header, sidebar, standup and roster surface unanswered questions. Watching a run cannot dismiss a question.
+- A suggestion or freeform answer continues the same attempt and Copilot session without granting permissions or resetting budgets. The hosted history retains filtered questions, choices and owner answers even for private reports. Reject stale or duplicate owner responses.
+- Waiting consumes the existing task timeout. Unanswered work becomes **Blocked** at timeout. **Provide clarification & retry** adds context to a linked run without changing the original or its schedule. Ordinary retry remains available. See [interactive clarification](../backend/README.md#v233-interactive-clarification).
+
 ### US-04 Safe cancellation
 **As a user**, I cancel a running task.
 - Control plane sends cancellation if runtime supports it and reports acknowledgment or limitation.

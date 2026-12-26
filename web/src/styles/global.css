@@ -2534,6 +2534,33 @@ tbody tr:hover {
   margin: 6px 0 0;
 }
 
+.clarification-form,
+.clarification-history {
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.clarified-retry,
+.clarified-retry .clarification-form {
+  margin-top: 12px;
+}
+
+.clarification-history {
+  margin-top: 10px;
+  white-space: pre-wrap;
+}
+
+.clarification-form .btn {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.clarification-form .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .log-search,
 .preview-modes {
   margin-bottom: 10px;
