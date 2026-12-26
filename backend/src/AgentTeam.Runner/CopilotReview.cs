@@ -96,6 +96,9 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
     private static bool BoardsTool(string? qualified, string tool) =>
         qualified == $"azure-devops-{tool}" || qualified == $"azureDevOps-{tool}" || qualified == $"ado-{tool}";
 
+    private static bool SelectOnly(string? query) => query != null &&
+        Regex.IsMatch(query, @"\A\s*SELECT\s+[^;]+\z", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
+
     private static bool BoardRead(string? qualified, string? title, JsonElement input)
     {
         static bool Positive(JsonElement number) =>
@@ -108,8 +111,13 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
             input.TryGetProperty("top", out var top) && !Positive(top)) return false;
         var action = Text(input, "action");
         if (BoardsTool(qualified, "wit_query") && title is "Get and run work item queries" or "wit_query")
-            return action == "wiql" && Only("wiql", "top") && Text(input, "wiql") is { } query &&
-                Regex.IsMatch(query, @"\A\s*SELECT\s+[^;]+\z", RegexOptions.IgnoreCase | RegexOptions.NonBacktracking);
+        {
+            if (action == "get")
+                return Only("query", "expand") && Text(input, "query") is { Length: 36 } queryId &&
+                    Guid.TryParseExact(queryId, "D", out var id) && id != Guid.Empty &&
+                    (!input.TryGetProperty("expand", out _) || Text(input, "expand") is "None" or "Wiql" or "Clauses" or "All" or "Minimal");
+            return action == "wiql" && Only("wiql", "top") && SelectOnly(Text(input, "wiql"));
+        }
 
         if (!BoardsTool(qualified, "wit_work_item") || title is not ("Get work items" or "wit_work_item")) return false;
         if (input.TryGetProperty("expand", out _) && Text(input, "expand") is not ("All" or "Fields" or "Links" or "None" or "Relations"))
@@ -129,8 +137,40 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
         };
     }
 
+    // These are vetoes, never evidence of a read. Do not interpret free-form search text as an operation.
+    internal static bool ConflictingEffect(string name) => Regex.IsMatch(
+        Regex.Replace(name, "([a-z0-9])([A-Z])", "$1_$2"),
+        @"(?:^|[^a-z0-9])(?:add|append|apply|approve|assign|cancel|commit|create|delete|deploy|drop|edit|grant|" +
+        @"insert|invite|merge|modify|move|patch|post|publish|push|put|remove|rename|replace|revoke|send|set|" +
+        @"submit|update|upload|upsert|write|bash|cmd|command|exec|execute|powershell|pwsh|script|shell)(?:$|[^a-z0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    internal static bool ConflictingInput(JsonElement input)
+    {
+        if (input.ValueKind == JsonValueKind.Array) return input.EnumerateArray().Any(ConflictingInput);
+        if (input.ValueKind != JsonValueKind.Object) return false;
+        foreach (var field in input.EnumerateObject())
+        {
+            switch (field.Name.ToLowerInvariant())
+            {
+                case "body" or "patch" or "command" or "script" or "shell" or "powershell" or "cmd":
+                    return true;
+                case "action" or "operation" or "method":
+                    if (Text(input, field.Name) is not { Length: > 0 and <= 128 } action || ConflictingEffect(action)) return true;
+                    break;
+                case "wiql":
+                    if (!SelectOnly(Text(input, field.Name))) return true;
+                    break;
+                default:
+                    if (ConflictingInput(field.Value)) return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
     public static async Task<CopilotReview> InspectAsync(AcpPermission permission, bool scratch, CancellationToken ct,
-        string? copilotHome = null)
+        string? copilotHome = null, bool allMcpReads = false)
     {
         var call = permission.Frame.GetProperty("params").GetProperty("toolCall");
         var start = permission.ToolStart ?? default;
@@ -147,6 +187,20 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
             return new("Run a command. Shell access can change files or external systems.", CommandPreview(Text(input, "command")));
         }
 
+        var sameArguments = matched && JsonElement.DeepEquals(start.GetProperty("rawInput"), input);
+        var localRead = !allMcpReads || qualified == title;
+        if (allMcpReads && sameArguments && kind is "other" or "read" or "search" &&
+            Text(start, "kind") is "other" or "read" or "search" && SafeLabel(qualified) && title is { Length: > 0 and <= 256 })
+        {
+            var evidence = await CopilotReadEvidence.CheckAsync(permission.Frame.GetProperty("params"), qualified!, copilotHome, ct, allMcpReads: true);
+            if (evidence == CopilotReadEvidence.Source.VerifiedMcpRead)
+                return new($"Verified MCP read: {qualified}", Target(input), true);
+            if (kind == "other")
+                return new($"{qualified}: could not verify a read-only MCP operation. Review the effect before approving.", Target(input));
+            // A provider's file-shaped call must not fall through to the native file rules.
+            localRead = evidence == CopilotReadEvidence.Source.LocalTool;
+        }
+
         if (kind is "read" or "search" or "edit" or "delete" or "move")
         {
             var path = Text(input, "fileName") ?? Text(input, "path");
@@ -157,7 +211,7 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
             if (relative != null && path != null && matched && SingleLocation(call, path) && SingleLocation(start, path))
             {
                 var source = start.GetProperty("rawInput");
-                if (kind is "read" or "search" && Text(start, "kind") is "read" or "search" &&
+                if (localRead && kind is "read" or "search" && Text(start, "kind") is "read" or "search" &&
                     title is "Read file" or "Read directory" or "Search files" &&
                     JsonElement.DeepEquals(input, source) && input.EnumerateObject().All(p => p.Name is "path" or "pattern" or "view_range") &&
                     (!input.TryGetProperty("pattern", out _) || Text(input, "pattern") is { Length: <= 256 } pattern &&
@@ -181,11 +235,11 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
             }, path == null ? Target(input) : target);
         }
 
-        var sameArguments = matched && JsonElement.DeepEquals(start.GetProperty("rawInput"), input);
-        if (sameArguments && kind == "other" && Text(start, "kind") is "other" or "read" && BoardRead(qualified, title, input))
+        if (!allMcpReads && sameArguments && kind == "other" && Text(start, "kind") is "other" or "read" && BoardRead(qualified, title, input))
         {
             var operation = $"{qualified} ({Text(input, "action")})";
-            if (await CopilotReadEvidence.ConfirmedAsync(permission.Frame.GetProperty("params"), qualified!, copilotHome, ct))
+            if (await CopilotReadEvidence.CheckAsync(permission.Frame.GetProperty("params"), qualified!, copilotHome, ct)
+                == CopilotReadEvidence.Source.VerifiedMcpRead)
                 return new($"Azure DevOps read: {operation}", Target(input), true);
             return new($"{operation}: could not confirm read-only permission with local Copilot.", Target(input));
         }
@@ -193,7 +247,7 @@ internal sealed record CopilotReview(string Description, string Details, bool Ro
         var identified = sameArguments && SafeLabel(title) && SafeLabel(qualified) &&
             qualified!.EndsWith("-" + title, StringComparison.Ordinal);
         var name = identified ? qualified : SafeLabel(title) ? title : "Unidentified tool";
-        var read = identified && kind == "other" && Text(start, "kind") == "read" && ManagedCatalog.IsBoardQuery(title!) &&
+        var read = !allMcpReads && identified && kind == "other" && Text(start, "kind") == "read" && ManagedCatalog.IsBoardQuery(title!) &&
             BoardsTool(qualified, title!) &&
             !input.EnumerateObject().Any(p => p.Name is "action" or "operation" or "method" or "body" or "patch" or "script" or "command");
         if (read) return new($"Azure DevOps read: {title}", Target(input), true);

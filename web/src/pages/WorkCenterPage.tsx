@@ -85,8 +85,14 @@ function formatFrequencyLabel(freq: ScheduleFrequency): string {
   }
 }
 
-export function ApprovalReview({ approval }: { approval: RunApproval }) {
-  const { request, approved } = approval;
+export function ApprovalReview({ approval, busy, submitted, onDecide }: {
+  approval: RunApproval;
+  busy: boolean;
+  submitted?: boolean;
+  onDecide: (allow: boolean) => void;
+}) {
+  const { request } = approval;
+  const approved = approval.approved ?? submitted;
   const preview = request.tool === 'copilot_permission' && request.details;
   return <>
     <strong>{request.repository && `${request.repository} · `}{getToolLabel(request.tool)} · Approval #{request.number}</strong>
@@ -102,21 +108,31 @@ export function ApprovalReview({ approval }: { approval: RunApproval }) {
       <code>SHA-256: {request.digest}</code>
       {approved == null && <span>Verify the operation and digest on the device. Reject if you cannot verify them.</span>}
     </>}
-    {approved == null && <span>Expires {new Date(approval.expiresAt).toLocaleString()}.</span>}
+    {approved == null ? <>
+      <span>Expires {new Date(approval.expiresAt).toLocaleString()}.</span>
+      <div className="row">
+        <button className="btn btn-sm" disabled={busy} onClick={() => onDecide(false)}>Reject #{request.number}</button>
+        <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => onDecide(true)}>Approve once · #{request.number}</button>
+      </div>
+    </> : <span role="status">{approved ? 'Approved' : 'Rejected'} #{request.number} · Waiting for runner acknowledgement</span>}
   </>;
 }
 
 function ApprovalPanel({ approval }: { approval: RunApproval }) {
   const { runnerApi, refreshFromBackend } = useAppStore();
   const [busy, setBusy] = useState(false);
+  const [submitted, setSubmitted] = useState<boolean>();
   const [error, setError] = useState('');
   const { request, approved } = approval;
   const decide = async (allow: boolean) => {
+    if (busy || submitted != null || approved != null) return;
     setBusy(true);
     setError('');
     try {
       await runnerApi.decideApproval(request, allow);
-      await refreshFromBackend();
+      // A concurrent live update can supersede the refresh while the old request is still visible.
+      setSubmitted(allow);
+      void refreshFromBackend();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to confirm approval. Refresh to check the run.');
     } finally { setBusy(false); }
@@ -124,13 +140,7 @@ function ApprovalPanel({ approval }: { approval: RunApproval }) {
   return (
     <section className="banner banner-warning" style={{ marginTop: 12 }} aria-label="Action approval">
       <div className="form-grid" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-        <ApprovalReview approval={approval} />
-        {approved == null ? <>
-          <div className="row">
-            <button className="btn btn-sm" disabled={busy} onClick={() => void decide(false)}>Reject</button>
-            <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void decide(true)}>Approve once</button>
-          </div>
-        </> : <span>{approved ? 'Approved' : 'Rejected'} · Waiting for runner acknowledgement</span>}
+        <ApprovalReview approval={approval} busy={busy} submitted={submitted} onDecide={decide} />
         {error && <div role="alert">{error}</div>}
       </div>
     </section>
@@ -606,6 +616,7 @@ export const WorkCenterPage: React.FC = () => {
                   const isSelected = selectedCurrentId === run.id;
                   const isExpanded = isSelected || openTraces.includes(run.id);
                   const clarification = currentClarification(run);
+                  const approval = run.dispatch?.approval;
                   const canCancel =
                     run.state === 'queued' ||
                     run.state === 'running' ||
@@ -707,8 +718,9 @@ export const WorkCenterPage: React.FC = () => {
                             }} />
                         </section>
                       )}
-                      {run.state === 'waiting' && run.dispatch?.approval && !run.dispatch.approval.consumed && (
-                        <ApprovalPanel key={run.dispatch.approval.request.digest} approval={run.dispatch.approval} />
+                      {run.state === 'waiting' && approval && !approval.consumed && (
+                        <ApprovalPanel key={`${approval.request.attempt.attemptId}:${approval.request.number}:${approval.request.digest}`}
+                          approval={approval} />
                       )}
                       <div className="row active-run-meta">
                         <RunDuration startedAt={run.startedAt} />

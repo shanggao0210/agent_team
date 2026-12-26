@@ -230,6 +230,13 @@ public sealed class ManagedSessionTests
         Add(new { project = "Demo", action = "list_revisions", workItemId = 2, top = 200 });
         Add(new { project = "Demo", action = "get_type", workItemType = "Task" });
         Add(new { project = "Demo", action = "wiql", wiql = "SELECT [System.Id] FROM WorkItems WHERE [System.Title] = 'PRIVATE'", top = 1000 }, true);
+        var query = Guid.NewGuid().ToString();
+        Add(new { project = "Demo", action = "get", query }, true);
+        Add(new { project = "Demo", action = "get", query, expand = "Wiql" }, true);
+        var routineCount = requests.Count;
+        Add(new { project = "Demo", action = "get", query = "PRIVATE" }, true);
+        Add(new { project = "Demo", action = "get", query, expand = "Unknown" }, true);
+        Add(new { project = "Demo", action = "get", query, patch = "PRIVATE" }, true);
         Add(new { project = "Demo", action = "update", id = 42 });
         Add(new { project = "Demo", action = "get", id = 42, patch = "PRIVATE" });
         Add(new { project = "Demo", action = "get_batch", ids = new object[] { 42, new { id = 1 } } });
@@ -243,9 +250,13 @@ public sealed class ManagedSessionTests
         for (var i = 1; i < requests.Count; i++)
         {
             var review = await Review(requests[i].Permission);
-            Assert.Equal(i < 6, review.Routine);
+            Assert.Equal(i < routineCount, review.Routine);
             Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(review));
         }
+
+        var savedQuery = requests[routineCount - 1];
+        File.WriteAllText(path, savedQuery.Event.Replace("\"readOnly\":true", "\"readOnly\":false") + "\n");
+        Assert.False((await Review(savedQuery.Permission)).Routine);
 
         var (permission, evidence) = requests[0];
         foreach (var invalid in new[]
@@ -262,6 +273,119 @@ public sealed class ManagedSessionTests
             Assert.False(review.Routine);
             Assert.Contains("could not confirm", review.Description);
         }
+    }
+
+    [Fact]
+    public async Task WorkCenter_All_Mcp_Reads_Requires_Consistent_Local_Inventory_Prompt_And_Permission()
+    {
+        using var fixture = new ManagedToolFixture();
+        var sessionId = Guid.NewGuid().ToString();
+        var directory = Directory.CreateDirectory(Path.Combine(fixture.Root, "session-state", sessionId));
+        var path = Path.Combine(directory.FullName, "events.jsonl");
+
+        async Task<bool> Routine(string server, string name, object args, bool enabled = true,
+            string? origin = null, bool readOnly = true, bool allowed = true, string? startKind = null,
+            object? promptArgs = null, bool completed = false, bool destructive = false, string originKind = "mcp")
+        {
+            var toolName = $"{server}-{name}";
+            var toolTitle = name == "wit_query" ? "Get and run work item queries" : "Find documents";
+            var toolCallId = Guid.NewGuid().ToString();
+            var toolCall = new { toolCallId, kind = "other", status = "pending", title = toolTitle, rawInput = args };
+            var frame = JsonSerializer.SerializeToElement(new { @params = new { sessionId, toolCall } });
+            var start = JsonSerializer.SerializeToElement(toolCall with { title = toolName, kind = startKind ?? "other" });
+            var toolOrigins = new Dictionary<string, object> { [toolName] = new { kind = originKind, server = origin ?? server } };
+            var permissionRequest = new { kind = "mcp", toolCallId, serverName = server, toolName, toolTitle, args, readOnly, destructiveHint = destructive };
+            var promptRequest = new { kind = "mcp", toolCallId, serverName = server, toolName = name, toolTitle, args = promptArgs ?? args };
+            var data = new { ownerSessionId = sessionId, permissionRequest, promptRequest, approvalPolicy = new { hostAutoApprovalAllowed = allowed } };
+            File.WriteAllLines(path, [
+                JsonSerializer.Serialize(new { type = "session.start", data = new { sessionId } }),
+                JsonSerializer.Serialize(new { type = "session.tool_baseline", data = new { toolOrigins } }),
+                JsonSerializer.Serialize(new { type = "permission.requested", data })
+            ]);
+            if (completed)
+                File.AppendAllText(path, JsonSerializer.Serialize(new { type = "permission.completed", data = new { toolCallId } }) + "\n");
+            var review = await CopilotReview.InspectAsync(new(frame, "once", start, fixture.Root), true,
+                CancellationToken.None, fixture.Root, enabled);
+            Assert.DoesNotContain("PRIVATE", JsonSerializer.Serialize(review));
+            return review.Routine;
+        }
+
+        var results = new { action = "get_results", project = "Demo", id = Guid.NewGuid().ToString(), top = 200 };
+        Assert.False(await Routine("ado", "wit_query", results, enabled: false));
+        Assert.True(await Routine("ado", "wit_query", results));
+        var search = new { query = "PRIVATE", action = "find_related" };
+        Assert.True(await Routine("new-provider", "lookup", search));
+        Assert.False(await Routine("new-provider", "lookup", search, enabled: false));
+        Assert.False(await Routine("new-provider", "lookup", search, origin: "different"));
+        Assert.False(await Routine("new-provider", "lookup", search, originKind: "local"));
+        Assert.False(await Routine("new-provider", "lookup", search, readOnly: false));
+        Assert.False(await Routine("new-provider", "lookup", search, allowed: false));
+        Assert.False(await Routine("new-provider", "lookup", search, destructive: true));
+        Assert.False(await Routine("new-provider", "lookup", search, promptArgs: new { query = "different" }));
+        Assert.False(await Routine("new-provider", "lookup", search, completed: true));
+        Assert.False(await Routine("new-provider", "lookup", search, startKind: "edit"));
+        Assert.False(await Routine("new-provider", "deleteRecord", search));
+        Assert.False(await Routine("new-provider", "run_command", search));
+        Assert.False(await Routine("new-provider", "lookup", new { action = "create_item" }));
+        Assert.False(await Routine("new-provider", "lookup", new { requests = new[] { new { operation = "sendMessage" } } }));
+        Assert.False(await Routine("new-provider", "lookup", new { method = "POST" }));
+        Assert.False(await Routine("new-provider", "lookup", new { script = "PRIVATE" }));
+        Assert.False(await Routine("ado", "wit_query", new { action = "wiql", wiql = "SELECT A FROM B; PRIVATE" }));
+    }
+
+    [Fact]
+    public async Task WorkCenter_Does_Not_Treat_An_Unverified_Mcp_Search_As_A_Local_File_Search()
+    {
+        using var fixture = new ManagedToolFixture();
+        var sessionId = Guid.NewGuid().ToString();
+        var directory = Directory.CreateDirectory(Path.Combine(fixture.Root, "session-state", sessionId));
+        var path = fixture.Root;
+        var toolCall = new { toolCallId = "search", kind = "search", status = "pending", title = "Search files",
+            rawInput = new { path, pattern = "*.md" }, locations = new[] { new { path } } };
+        var toolOrigins = new { glob = new { kind = "local" }, provider_search = new { kind = "mcp", server = "provider" } };
+        File.WriteAllLines(Path.Combine(directory.FullName, "events.jsonl"), [
+            JsonSerializer.Serialize(new { type = "session.start", data = new { sessionId } }),
+            JsonSerializer.Serialize(new { type = "session.tool_baseline", data = new { toolOrigins } }),
+            JsonSerializer.Serialize(new { type = "permission.requested", data = new {
+                ownerSessionId = sessionId, permissionRequest = new { toolCall.toolCallId, kind = "mcp", readOnly = false }
+            } })
+        ]);
+
+        Task<CopilotReview> Review(string name)
+        {
+            var call = toolCall with { toolCallId = name == "glob" ? "local" : toolCall.toolCallId };
+            var frame = JsonSerializer.SerializeToElement(new { @params = new { sessionId, toolCall = call } });
+            return CopilotReview.InspectAsync(new(frame, "once", JsonSerializer.SerializeToElement(call with { title = name }),
+                fixture.Root), false, CancellationToken.None, fixture.Root, allMcpReads: true);
+        }
+        Assert.False((await Review("provider_search")).Routine);
+        Assert.False((await Review("unknown")).Routine);
+        Assert.True((await Review("glob")).Routine);
+    }
+
+    [Fact]
+    public async Task WorkCenter_Mcp_Read_Opt_In_Is_Local_Reversible_And_Does_Not_Change_Pairing()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var fixture = new ManagedToolFixture();
+        var file = Path.Combine(fixture.Root, "device.bin");
+        var device = new Registration(new("https://example.invalid/api/"), "local_pc", new() { ["demo"] = fixture.Root },
+            false, 1, 60, new("fixture", "synthetic", "fingerprint"), Delegated: true);
+        Task<int> Change(string policy) => AgentTeam.Runner.Program.RunAsync(["mcp-reads", policy], fixture.Root);
+        AgentTeam.Runner.Program.Write(file, device);
+        Assert.Equal(1, await Change("all"));
+        device = device with { WorkCenter = true, ShareReports = true };
+        AgentTeam.Runner.Program.Write(file, device);
+        var pending = Path.Combine(fixture.Root, "fixture-run.pending");
+        File.WriteAllText(pending, "pending");
+        Assert.Equal(1, await Change("all"));
+        File.Delete(pending);
+        Assert.Equal(0, await Change("all"));
+        var saved = AgentTeam.Runner.Program.Read<Registration>(file);
+        Assert.Equal(device.Workspaces, saved.Workspaces);
+        Assert.Equal(device with { Workspaces = saved.Workspaces, AllMcpReads = true }, saved);
+        Assert.Equal(0, await Change("standard"));
+        Assert.False(AgentTeam.Runner.Program.Read<Registration>(file).AllMcpReads);
     }
 
     [Fact]

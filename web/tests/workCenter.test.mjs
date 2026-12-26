@@ -224,7 +224,7 @@ test('Work Center binds owner replies to the attempt and question and leaves ord
 test('Work Center shows the redacted operation in place and keeps classic verification for older requests', async t => {
   const vite = await componentServer(t);
   const { ApprovalReview } = await vite.ssrLoadModule('/src/pages/WorkCenterPage.tsx');
-  const render = details => renderToStaticMarkup(createElement(ApprovalReview, { approval: {
+  const render = details => renderToStaticMarkup(createElement(ApprovalReview, { busy: false, onDecide() {}, approval: {
     request: { number: 1, tool: 'copilot_permission', description: 'Run a command', details, digest: 'abc' },
     expiresAt: '2026-12-26T10:00:00Z',
   } }));
@@ -233,6 +233,25 @@ test('Work Center shows the redacted operation in place and keeps classic verifi
   assert.match(preview, /<details>.*SHA-256: abc.*<\/details>/);
   assert.doesNotMatch(preview, /Verify the operation.*device/);
   assert.match(render(), /Verify the operation.*device/);
+});
+
+test('a submitted approval or rejection stays locked while the workspace still reports it pending', async t => {
+  const vite = await componentServer(t);
+  const { ApprovalReview } = await vite.ssrLoadModule('/src/pages/WorkCenterPage.tsx');
+  const approval = {
+    request: { number: 3, tool: 'copilot_permission', description: 'Read', digest: 'abc' },
+    approved: null, expiresAt: '2100-01-01T00:00:00Z',
+  };
+  const render = (submitted, busy = false) => renderToStaticMarkup(createElement(ApprovalReview, {
+    approval, submitted, busy, onDecide() {},
+  }));
+  assert.match(render(), /Reject #3.*Approve once · #3/);
+  assert.equal(render(undefined, true).match(/<button[^>]+disabled/g)?.length, 2);
+  for (const decision of [true, false]) {
+    const receipt = render(decision);
+    assert.match(receipt, decision ? /Approved #3/ : /Rejected #3/);
+    assert.doesNotMatch(receipt, /<button|Expires|Verify the operation/);
+  }
 });
 
 test('Work Center shares scratch by default with consent and preserves an explicitly private schedule', async t => {

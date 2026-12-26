@@ -9,7 +9,7 @@ internal delegate Task<string> InvokeCopilot(RunnerJob job, string directory, bo
 
 // One permission snapshot, operation sequence and bounded local context per attempt.
 internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, InvokeCopilot? execute,
-    Action<RunnerNote> publish, Func<ActionRequest, CancellationToken, Task> approve)
+    Action<RunnerNote> publish, Func<ActionRequest, CancellationToken, Task> approve, bool allMcpReads = false)
 {
     private sealed record Proposal(string Action, string? Tool = null, JsonElement Arguments = default, string? Report = null);
     private readonly string[] _managed = job.Tools.Where(RunnerActions.IsManaged).ToArray();
@@ -25,7 +25,7 @@ internal sealed class ExecutionSession(RunnerJob job, ManagedCatalog catalog, In
         ct.ThrowIfCancellationRequested();
         var (frame, optionId, start, _) = permission;
         var review = job.WorkCenter
-            ? await CopilotReview.InspectAsync(permission, job.Workspace == RunnerProfile.Scratch, ct)
+            ? await CopilotReview.InspectAsync(permission, job.Workspace == RunnerProfile.Scratch, ct, allMcpReads: allMcpReads)
             : null;
         if (review is { Routine: true })
         {

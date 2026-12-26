@@ -21,7 +21,7 @@ namespace AgentTeam.Runner;
 internal sealed record Registration(Uri Api, string Type, Dictionary<string, string> Workspaces,
     bool AllowRead, int Slots, int TimeoutMinutes, DeviceGrant Grant,
     bool AllowWrite = false, ExecutionPolicy? Policy = null, WorkspaceDiscovery? Discovery = null,
-    bool Delegated = false, bool ShareReports = false, bool WorkCenter = false)
+    bool Delegated = false, bool ShareReports = false, bool WorkCenter = false, bool AllMcpReads = false)
 {
     public RunnerProfile Profile()
     {
@@ -57,6 +57,8 @@ internal static class Program
         Use --mode=delegated --work-center for verified routine operations, redacted approvals and optional hosted reports.
         Classic --mode=delegated --share-reports permits redacted workspace reports only. Both require agent opt-in for uploads.
         agentteam-runner delegate [--share-reports | --work-center]  (after changing a stopped device in Execution Environments)
+        agentteam-runner mcp-reads all|standard
+        Stopped Work Center runner only. Trust verified read-only calls from all local MCP integrations, or restore standard checks.
         Managed only: [--read] [--write] [--checks | --profile=FILE]. Registered workspace reports are shared.
         For automatic child checkout discovery add --git instead of --profile. --write enables approved commits.
         Add --publish with --git --write for approved pushes and PRs. Optional --overrides=FILE stays outside the workspace.
@@ -256,6 +258,15 @@ internal static class Program
                     Write(config, upgrade);
                     Console.WriteLine("Registration upgraded in place. Start agentteam-runner run.");
                     break;
+                case ["mcp-reads", "all" or "standard"]:
+                    if (!device.Delegated || !device.WorkCenter)
+                        throw new InvalidOperationException("Verified MCP reads require Work Center automation.");
+                    if (Directory.EnumerateFiles(runnerData, device.Grant.RuntimeId + "-*.pending").Any())
+                        throw new InvalidOperationException("Finish pending delivery before changing MCP read policy.");
+                    var updatedReads = device with { AllMcpReads = args[1] == "all" };
+                    Write(config, updatedReads);
+                    ShowPolicy(updatedReads, updatedReads.Profile());
+                    break;
                 case ["status"]:
                     var profile = device.Profile();
                     Console.WriteLine($"{device.Api} {device.Type} | Agency: {profile.AgencyVersion} | Local prerequisites ready: {profile.Ready}");
@@ -454,6 +465,10 @@ internal static class Program
             Console.WriteLine(profile.WorkCenter
                 ? "Work Center: verified routine actions proceed automatically. Redacted approval previews are hosted. Redacted reports, including scratch, require agent opt-in."
                 : profile.ShareReports ? "Workspace report upload requires agent opt-in. Scratch stays local." : "Reports stay local.");
+            if (profile.WorkCenter)
+                Console.WriteLine(device.AllMcpReads
+                    ? "MCP reads: all local integrations, including future ones. Trust their read-only declarations when verified by Copilot. Commands and changes require review."
+                    : "MCP reads: standard Azure Boards checks.");
             return;
         }
         Console.WriteLine($"Managed | Read: {device.AllowRead} | Workspace reports shared | Scratch reports local");

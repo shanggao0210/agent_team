@@ -368,7 +368,7 @@ internal sealed class Worker(Registration device, HttpClient client, string root
                                 new("message", "Copilot session progressed.");
                         if (!events.Writer.TryWrite(note)) omitted++;
                     }
-                    var session = new ExecutionSession(job, _catalog, execute, Publish, RequestApprovalAsync);
+                    var session = new ExecutionSession(job, _catalog, execute, Publish, RequestApprovalAsync, device.AllMcpReads);
                     var native = job.Tools.Where(t => !RunnerActions.IsManaged(t)).ToArray();
                     if (scratch || !job.Delegated && execute == null)
                     {
